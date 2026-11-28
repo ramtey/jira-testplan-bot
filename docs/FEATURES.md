@@ -106,7 +106,7 @@ Written against SK-2719 (plan 1) and SK-2889 (plan 2); the regression fixtures a
 |---|---|
 | `code_review_checks` | Cases the plan concluded no tester can produce through the product (critic verdict, the generator's `reachable: false`, or the rule-L wording), and the generator's own `code_review_checks`. Each carries `why_not_uat`, `what_to_verify`, `suggested_test`, `code_refs`. |
 | `pre_existing_behaviour` | Cases with `pre_existing: true` (rule H) and regression lines labelled pre-existing. |
-| `regression_low_confidence` | Regression lines that cite no changed file, no class named after one, no module the diff references, and no call site the explorer found. |
+| `regression_low_confidence` | Regression lines that cite no changed file, no class named after one, no module the diff references, and no call site the explorer found; and (rule AO, `src/app/regression_call_paths.py`) lines whose area does not reach the changed symbol they are "at risk via" — it calls an unchanged sibling, a chain hop does not call the next, or no caller chain was given or found. |
 
 None of these lists is in `progress_key.CHECKLIST_KEYS`, so they are outside the case count, the progress key and the UAT runner's case ids; they render after Needs-spec in the UI, the Jira comment, the CLI and MCP. New bodies carry `"plan_shape": 2`. **Compatibility:** a stored plan (no `plan_shape`) is untouched and keeps its key byte for byte — SK-2889 plan 2 is still `6-6-5-14`. A *regeneration* of it produces the v2 shape (`6-3-5-13`); `progress_remap` reports each moved case with status `code_review`, `pre_existing` or `low_confidence` instead of `gone`. Cases QA already passed in the previous version are never moved.
 

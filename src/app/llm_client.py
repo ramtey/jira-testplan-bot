@@ -1711,8 +1711,9 @@ session file under cache/sentry/ after relaunch", "event `doc_opened` in
 Amplitude within 5 minutes", "no row in `uploads` for this id". When the
 expected UI is brief (a toast, snackbar or alert that disappears after a few
 seconds), say so in `expected` and tell the tester to record the screen.
-Regression lines use the form "<area> — at risk via <file>. Steps: 1. … 2. …
-Expected: <one observable result>. Check: <where to look>."
+Regression lines use the form "<area> — at risk via <file>:<line> (<changed
+symbol>). Chain: <entry file>:<line> → … → <file>:<line>. Steps: 1. … 2. …
+Expected: <one observable result>. Check: <where to look>." (rule AO)
 
 **Y. Use the repo's real commands and identifiers.** Read the COMMAND FACTS
 (build config per repo, at the commit under test) before writing any command.
@@ -2766,6 +2767,29 @@ src/serializers/order.ts:12, which this PR changed"). A line that can cite
 neither is a guess about adjacency: leave it out. Downstream code moves any line
 without such a citation out of the core checklist into a low-confidence list.
 
+**AO. A feature is at risk only if it reaches the changed symbol.** Citing a
+changed file is not enough: the area must CALL the part of it that changed.
+For every regression line:
+1. Name the changed symbol (the function, method or property whose lines the
+   diff changed — check the diff) and give the caller chain from the area's
+   entry point to it, one `<file>:<line>` per hop: "<area> — at risk via
+   <changed file>:<line> (<changed symbol>). Chain: <entry file>:<line> → … →
+   <changed file>:<line>. Steps: …". When the changed file IS the area's own
+   code, the chain is that one file.
+2. If the area calls an UNCHANGED sibling instead — the helper a changed
+   wrapper now delegates to, another function in the same file or validator
+   family — the change cannot reach it: leave the line out. Sharing a helper,
+   a file or a rule with changed code is not a call path.
+3. If you cannot trace the chain, never write the line at 🔴. Leave it out, or
+   write it at 🟢 with "Untraced: missing hop <the hop you could not find>".
+Code re-checks every chain before save against the PR diff and the files at
+the PR head: a line naming an unchanged symbol, a hop that does not call the
+next one, an area that calls only an unchanged sibling, and a line with no
+chain whose area's files do not call the changed symbol all leave the core
+checklist for the low-confidence list.
+❌ BAD: "🔴 Bulk Fill contacts email validation — at risk via App/Models/String+Additions.swift:131, which now uses the same FieldValidator.validateEmail rule." — the PR changed `String.isValidEmail` to delegate to `FieldValidator.validateEmail`; Bulk Fill calls `FieldValidator.validateEmail` directly (ContactsFieldView.swift:101), and the PR did not change `validateEmail`, so nothing Bulk Fill runs changed.
+✅ GOOD: "🔴 Sign-up email validation — at risk via App/Models/String+Additions.swift:131 (isValidEmail). Chain: App/Features/Signup/SignupFormViewModel.swift:42 → App/Models/String+Additions.swift:131. Steps: 1. … Expected: … Check: …", and no line for Bulk Fill.
+
 ❌ DO NOT INCLUDE build-time validations:
 - "TypeScript compilation completes without errors"
 - "ESLint validation passes"
@@ -2945,6 +2969,7 @@ Before generating each section, mentally sort your tests:
 ✅ Does every case have a `verification_channel`, and does every `unit_test_only` case name its test? (AE)
 ✅ Does every case list the accounts and data it needs in `required_setup`, and is a case whose setup is not confirmed marked `blocked_by_setup`? (AF)
 ✅ Does every case have a title and steps? Is every claim about a repo's scripts or tests read from its package.json or build files? (AG)
+✅ Does every regression line name the changed symbol and a caller chain (`<file>:<line>` per hop) from its area's entry point to it? Does the area call the CHANGED symbol, not an unchanged sibling it shares a file or helper with? Untraced → leave it out, or 🟢 with the missing hop named, never 🔴 (AO)
 ✅ Does every case and regression line that sends an HTTP request say who it runs as and with what auth? Traced edge → proxy → hooks (auth, host) → handler: does any earlier layer answer this input before the check Expected names? Host-header/spoofing cases behind a CDN/WAF that cannot be ruled out: which layer answers from outside, and which unit test asserts the app's own answer? Outage-only triggers: which test asserts it, or which team runs it manually? (AM)
 
 Generate the test plan now. Remember: SORT BY PRIORITY FIRST and ONLY TEST WHAT IS EXPLICITLY MENTIONED."""
@@ -5813,7 +5838,7 @@ SUBMIT_TEST_PLAN_TOOL = {
             },
             "regression_checklist": {
                 "type": "array",
-                "description": "Runtime behaviour adjacent to the change that must still work. Every line cites the changed file or the call site of changed code that puts it at risk, as `<path>[:<line>]`; a line without one is moved out of the core checklist as low-confidence. A line that sends an HTTP request says 'Runs as: <principal>. Auth: <…>.' before its Steps, and expects the answer of the first layer that answers it (rule AM).",
+                "description": "Runtime behaviour adjacent to the change that must still work. Every line cites the changed file or the call site of changed code that puts it at risk, as `<path>[:<line>]`; a line without one is moved out of the core checklist as low-confidence. Rule AO: name the changed symbol and the caller chain from the area's entry point to it ('at risk via <file>:<line> (<symbol>). Chain: <entry file>:<line> → … → <file>:<line>.'); an area that calls only an unchanged sibling of the changed code is not at risk and gets no line; an untraced line is never 🔴. A line that sends an HTTP request says 'Runs as: <principal>. Auth: <…>.' before its Steps, and expects the answer of the first layer that answers it (rule AM).",
                 "items": {"type": "string"},
             },
             "superseded_acs": {

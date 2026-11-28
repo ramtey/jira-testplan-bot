@@ -226,6 +226,8 @@ def route_out_of_uat(test_plan: Any, *, dev_infos: Iterable[dict | None] = (),
     files are known: with no file list there is nothing to check against, and
     "could not check" never demotes a line.
     """
+    from .regression_call_paths import MOVED_RE
+
     dev_infos = list(dev_infos)
     out: dict[str, list] = {CODE_REVIEW_KEY: [], PRE_EXISTING_KEY: [], LOW_CONFIDENCE_KEY: [], "moved": []}
     for item in getattr(test_plan, CODE_REVIEW_KEY, None) or []:
@@ -271,6 +273,11 @@ def route_out_of_uat(test_plan: Any, *, dev_infos: Iterable[dict | None] = (),
                 out[PRE_EXISTING_KEY].append({"title": line, "origin_section": "regression_checklist",
                                               "note": line, "code_refs": cited_paths(line)[:4]})
                 out["moved"].append(f"regression_checklist:{i}")
+            elif MOVED_RE.match(line):
+                # Rule AO (src/app/regression_call_paths.py): the line's feature does
+                # not reach the changed symbol, or no caller chain was traced.
+                out[LOW_CONFIDENCE_KEY].append({"line": line, "why": MOVED_RE.match(line).group(1)})
+                out["moved"].append(f"regression_checklist:{i}")
             elif changed and not regression_anchor(line, changed, sites, patches):
                 out[LOW_CONFIDENCE_KEY].append({
                     "line": line,
@@ -298,7 +305,8 @@ CODE_REVIEW_BLURB = ("Not UAT cases. The plan found that a tester cannot grade t
 PRE_EXISTING_BLURB = ("Behaviour that existed before this change and that it did not touch. Shown for context; "
                       "a result here is not a pass or fail for this ticket.")
 LOW_CONFIDENCE_BLURB = ("Regression ideas that cite no file the change touched and no call site of changed "
-                        "code. Kept out of the core checklist; check one only if you know why it is at risk.")
+                        "code, or whose feature does not reach the code the change touched. Kept out of the core "
+                        "checklist; check one only if you know why it is at risk.")
 
 
 def render_out_of_uat_lines(plan: dict, markdown: bool = True) -> list[str]:

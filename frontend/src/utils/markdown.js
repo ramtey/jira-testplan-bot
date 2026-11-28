@@ -1039,7 +1039,7 @@ export const CODE_REVIEW_BLURB =
 export const PRE_EXISTING_BLURB =
   'Behaviour that existed before this change and that it did not touch. Shown for context; a result here is not a pass or fail for this ticket.'
 export const LOW_CONFIDENCE_BLURB =
-  'Regression ideas that cite no file the change touched and no call site of changed code. Kept out of the core checklist; check one only if you know why it is at risk.'
+  'Regression ideas that cite no file the change touched and no call site of changed code, or whose feature does not reach the code the change touched. Kept out of the core checklist; check one only if you know why it is at risk.'
 
 const titleText = (t) => (typeof t === 'string' ? t : JSON.stringify(t))
 

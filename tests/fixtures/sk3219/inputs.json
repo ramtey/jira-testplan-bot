@@ -1,0 +1,25 @@
+{
+ "_note": "Synthetic, sanitized reproduction of SK-3219 plan 798 v1 (regression_checklist:0). A wrapper String.isValidEmail now delegates to an unchanged FieldValidator.validateEmail; Sign-up calls the wrapper, Bulk Fill calls validateEmail directly. No customer data, tokens or internal hosts.",
+ "ticket_key": "SK-3219",
+ "summary": "Use one email validation rule across contact forms",
+ "description": "Email addresses accepted in one place are rejected in another: Sign-up, Edit Contact and the Bulk Fill contacts fields each check email their own way.\n\nAC1: Editing a contact validates email with the shared email rule.\nAC2: String.isValidEmail uses the shared FieldValidator rule, so every form that calls it validates the same way.",
+ "issue_type": "Story",
+ "repository": "acme/ios-app",
+ "pull_request": {
+  "repository": "acme/ios-app",
+  "number": 101,
+  "title": "SK-3219 Use the shared email rule in contact forms",
+  "url": "https://github.com/acme/ios-app/pull/101",
+  "state": "merged",
+  "merged": true,
+  "merged_at": "2026-11-20T18:00:00Z",
+  "head_sha": "f3055fd7aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "base_sha": "8b81a48daaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "body": "Point String.isValidEmail and the contact form at FieldValidator.validateEmail."
+ },
+ "patches": {
+  "App/Models/Extensions/String+Additions.swift": "@@ -7,6 +7,5 @@ extension String {\n \n     var isValidEmail: Bool {\n-        let pattern = \"[A-Z0-9a-z._%+-]+@[A-Za-z0-9.-]+\\\\.[A-Za-z]{2,}\"\n-        return range(of: pattern, options: .regularExpression) != nil\n+        return FieldValidator.validateEmail(self)\n     }\n }",
+  "App/Features/Contacts/EditContactFormViewModel.swift": "@@ -2,7 +2,7 @@ final class EditContactFormViewModel {\n     var email = \"\"\n \n     func validate() -> String? {\n-        if !email.isEmpty && email.range(of: \"@\") == nil {\n+        if !email.isEmpty && !email.isValidEmail {\n             return \"Enter a valid email address\"\n         }\n         return nil"
+ },
+ "deploy_state": []
+}

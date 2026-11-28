@@ -982,7 +982,7 @@ async def recheck_before_routing(llm: Any, github: Any, test_plan: Any, dev_info
                                  index=None, exploration: dict | None = None,
                                  bases: dict[str, dict] | None = None,
                                  protected_titles: frozenset[str] = frozenset()) -> list[str]:
-    """Rules AK, U, Q, T, then AG, AE, AC, AA, AB. Returns gap sentences for checks that could not run."""
+    """Rules AK, U, AO, Q, T, then AG, AE, AC, AA, AB. Returns gap sentences for checks that could not run."""
     gaps = []
     # Rule AK first, so the trace critic sees each internal-path claim as a note to trace (kind 4).
     from .observable_expected import check_observable_expected
@@ -994,6 +994,17 @@ async def recheck_before_routing(llm: Any, github: Any, test_plan: Any, dev_info
     except Exception as e:
         logger.warning("rule U check failed: %s", e, exc_info=True)
         gaps.append(f"the graded-scope re-check could not run ({type(e).__name__})")
+    # Rule AO: a regression line's feature must reach the changed symbol it is
+    # "at risk via" (src/app/regression_call_paths.py). Marks lines that
+    # route_out_of_uat then moves to the low-confidence list.
+    from .regression_call_paths import check_regression_call_paths
+
+    try:
+        report["call_paths"] = await check_regression_call_paths(
+            test_plan, dev_infos, report, index=index, github=github, protected_titles=protected_titles)
+    except Exception as e:
+        logger.warning("rule AO check failed: %s", e, exc_info=True)
+        gaps.append(f"the regression caller-chain re-check (rule AO) could not run ({type(e).__name__})")
     gap = await run_trace_critic(llm, github, test_plan, dev_infos, report, bases=bases,
                                  protected_titles=protected_titles)
     if gap:
