@@ -1015,7 +1015,7 @@ async def recheck_before_routing(llm: Any, github: Any, test_plan: Any, dev_info
 
 def recheck_before_save(test_plan: Any, report: dict, *, repo_evidence: list[dict] | None = None,
                         index=None, deploy_context: dict | None = None) -> None:
-    """Rules Q (no correction beside its claim; whole names), AK, S, R, Q (first rejecting check), AM, X, Y,
+    """Rules Q (no correction beside its claim; whole names), AK, S, R, Q (first rejecting check), AM, AN, X, Y,
     AD–AG, Z — code only, marks in place."""
     from .build_commands import check_commands
     from .first_rejection import check_pinned_messages
@@ -1036,6 +1036,12 @@ def recheck_before_save(test_plan: Any, report: dict, *, repo_evidence: list[dic
     from .request_layers import check_request_layers
 
     check_request_layers(test_plan, report, index, repo_evidence)
+    # Rule AN (src/app/test_data_literals.py): a test-data table whose inputs
+    # collapsed into placeholders, or whose rows repeat an input with a
+    # different expected result, is not runnable as written.
+    from .test_data_literals import check_test_data_literals
+
+    check_test_data_literals(test_plan, report)
     check_runnable(test_plan, report)
     for f in check_commands(test_plan, repo_evidence):
         report.setdefault("findings", []).append({

@@ -64,7 +64,6 @@ from .shared_component_fanout import detect_fanout, render_fanout_guidance
 _VALID_FIX_STATUSES = ("not_fixed", "in_testing", "fixed")
 
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
-_PII_PLACEHOLDER = "<test-account>"
 
 _TICKET_KEY_NUM_RE = re.compile(r"(\d+)\s*$")
 
@@ -89,24 +88,71 @@ def _sort_tickets_newest_first(tickets: list[dict]) -> list[dict]:
     )
 
 
-def _scrub_emails(text: Any) -> Any:
-    """Replace any email-shaped substring with a generic test-account placeholder.
+# Domains that can never be a real mailbox: RFC 2606 / RFC 6761 reserved names,
+# and any "example.<anything>" a plan writes as a format sample (example.c is the
+# 1-letter-TLD boundary row, not a person).
+_RESERVED_TLDS = frozenset({"example", "test", "invalid", "localhost", "local"})
+_RESERVED_SLDS = frozenset({"example", "test", "invalid", "localhost"})
+
+
+def _is_synthetic_email(address: str) -> bool:
+    """True when ``address`` cannot identify a real person or account.
+
+    Synthetic: a reserved domain (example.com/.org/.net, example.c, *.example,
+    *.test, *.invalid, *.localhost) or a shape no mail system delivers to — the
+    malformation is what the case tests (a 1-letter or numeric TLD, a label
+    starting or ending with '-', a local part starting or ending with '.' or
+    holding '..').
+    """
+    local, _, domain = address.rpartition("@")
+    labels = domain.lower().split(".")
+    tld = labels[-1]
+    if tld in _RESERVED_TLDS or any(label in _RESERVED_SLDS for label in labels[:-1]):
+        return True
+    if len(tld) < 2 or tld.isdigit():
+        return True
+    if any(label.startswith("-") or label.endswith("-") for label in labels):
+        return True
+    return local.startswith(".") or local.endswith(".") or ".." in local
+
+
+def _scrub_emails(text: Any, seen: dict[str, str] | None = None) -> Any:
+    """Replace a real-looking email address with a numbered test-account placeholder.
 
     Defense-in-depth against real customer/employee emails from Jira context
     leaking into rendered test steps despite the system-prompt guardrail.
+
+    Rule AN: test data whose exact characters are the point of a case is kept.
+    A synthetic or malformed address (``_is_synthetic_email``) is left as
+    written, so ``agent@example.c`` and ``agent@example.com`` stay two rows with
+    opposite outcomes instead of collapsing into one placeholder. A real
+    address becomes ``<test-account-N>``, numbered per distinct address across
+    the plan (``seen``), so two different addresses never render identical.
     """
     if not isinstance(text, str):
         return text
-    return _EMAIL_RE.sub(_PII_PLACEHOLDER, text)
+    seen = {} if seen is None else seen
+
+    def _sub(m: re.Match) -> str:
+        address = m.group(0)
+        if _is_synthetic_email(address):
+            return address
+        key = address.lower()
+        if key not in seen:
+            seen[key] = f"<test-account-{len(seen) + 1}>"
+        return seen[key]
+
+    return _EMAIL_RE.sub(_sub, text)
 
 
-def _scrub_test_case(case: Any) -> Any:
-    """Recursively scrub email-shaped PII from a test-case dict or list."""
+def _scrub_test_case(case: Any, seen: dict[str, str] | None = None) -> Any:
+    """Recursively scrub real email addresses from a test-case dict or list."""
+    seen = {} if seen is None else seen
     if isinstance(case, dict):
-        return {k: _scrub_test_case(v) for k, v in case.items()}
+        return {k: _scrub_test_case(v, seen) for k, v in case.items()}
     if isinstance(case, list):
-        return [_scrub_test_case(item) for item in case]
-    return _scrub_emails(case)
+        return [_scrub_test_case(item, seen) for item in case]
+    return _scrub_emails(case, seen)
 
 
 def _scrub_test_plan_data(test_plan_data: dict) -> dict:
@@ -120,7 +166,8 @@ def _scrub_test_plan_data(test_plan_data: dict) -> dict:
     """
     from .tool_markup import normalize_plan_fields
 
-    scrubbed = {key: _scrub_test_case(value) for key, value in test_plan_data.items()}
+    seen: dict[str, str] = {}
+    scrubbed = {key: _scrub_test_case(value, seen) for key, value in test_plan_data.items()}
     normalize_plan_fields(scrubbed, SUBMIT_TEST_PLAN_TOOL["input_schema"])
     return scrubbed
 
@@ -2082,6 +2129,14 @@ Jira ticket context (description, comments, bounce history, PR discussion, Slack
 **Read-only verification is the one exception** — it is acceptable to instruct the tester to *inspect* a real user's data (e.g., "verify in the admin panel that user X's duplicate rows were cleaned up") when the bug fix is specifically a backfill or repair for that user, AND the step does not write, modify, or trigger any action on the account. When in doubt, prefer a test account.
 
 **When the ticket requires a specific configuration** that a real user happens to have (e.g., a particular goal tier, account state, or feature flag), describe the *configuration* in test_data and instruct the tester to use a test account matching it. Do not name the real user as the way to obtain that configuration.
+
+**Rule AN — format and boundary test data stays literal.** The rule above is about real people, never about sample values. When the exact characters ARE the test (an email/phone/URL/ID format check, a boundary, input validation, a `suggested_test` table):
+- Write every input as a literal on a reserved domain: `agent@example.com`, `agent@example.c` (1-letter TLD), `agent @example.com`, `o'agent@example.com`, `agent@example..com`, `user@test.invalid`. These are kept as written; only an address that looks real is replaced, by a numbered `<test-account-N>`.
+- Two rows with different expected outcomes MUST have different input text. A row whose input is a bare placeholder (`<test-account>`, `<email>`) in a boundary or validation table is not runnable: the tester has to guess the value, and two runs test different things.
+- When a valid row needs a deliverable address (a mail must arrive), keep the shape and say who supplies it: `"tester supplies an address on a domain they control, e.g. <you>+qa@<your-domain>"`, and still give each invalid shape literally.
+- `suggested_test` and unit-test tables are code: literal, compilable values only (`("agent@example.c", false)`), never a placeholder.
+- ❌ BAD test_data: `| <test-account> | rejected (TLD of 1 letter) |` and `| <test-account> | accepted |`
+- ✅ GOOD test_data: `| agent@example.c | rejected (TLD of 1 letter) |` and `| agent@example.com | accepted |`
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 ⚠️ WHAT NOT TO TEST - BUILD-TIME vs RUNTIME
