@@ -1,0 +1,55 @@
+# Repeat-Failure Log
+
+> **Rule:** When an agent gets the same thing wrong twice, log it here and fix the **source** (prompt rule, `CLAUDE.md`/`AGENTS.md` context, skill, or code guardrail) instead of correcting it in chat.
+
+This log tracks recurring failure modes across Test Plan Bot, UAT runs, and repo agent workflows, along with the permanent source fix that closed each one.
+
+---
+
+## Entry Template
+
+```markdown
+### YYYY-MM-DD — Short failure title
+- **Symptom / repeat failure:** What the agent kept getting wrong.
+- **Examples:** Ticket / plan / run IDs where it showed up.
+- **Source fix type:** `Prompt rule` | `Code guardrail` | `Context (CLAUDE.md/AGENTS.md)` | `Skill`
+- **Fix:** Concrete change made at the source (file, rule ID, commit/PR).
+- **Status:** `Open` | `In progress` | `Fixed`
+```
+
+---
+
+## Open Repeat Failures
+
+### Extra per-ticket plans for related tickets across epics
+- **Symptom / repeat failure:** Related tickets that belong to different epics still get separate per-ticket plans and testing passes instead of a single combined plan/pass.
+- **Examples:** Multi-ticket mode (`POST /generate-test-plan/multi`) exists, but queue/auto-post still generates separate per-ticket plans when tickets span epics.
+- **Source fix type:** `Code guardrail` / watcher grouping
+- **Fix:** Pending — detect related tickets across epics before generating/auto-posting separate plans.
+- **Status:** `Open`
+
+---
+
+## Resolved Repeat Failures (Backfilled Nov 2026)
+
+| Date | Failure Pattern | Example / Trigger | Source Fix Type | Fix & Commit |
+|---|---|---|---|---|
+| 2026-11-28 | Multi-action AC lines collapsed into a single test case instead of one case per action | Base-form verb lists (`add, edit, or delete`), slash lists, and single combined cases passing coverage | `Prompt rule` + `Code guardrail` | `src/app/compound_ac_split.py` + `description_analyzer.py` + prompt/UI updates (`4cb316b`) |
+| 2026-11-25 | Regression "at risk via" lines did not trace a real caller chain to the changed symbol | Regression risk section citing unrelated callers | `Prompt rule` + `Code guardrail` | Rule **AO**: regression lines must trace a caller chain to the changed symbol (`8816e30`) |
+| 2026-11-24 | Request steps omitted the caller principal or expected a downstream layer's response when an earlier layer answered first | Multi-layer HTTP/auth routes | `Prompt rule` + `Code guardrail` | Rule **AM**: state the principal on every request line and expect the first layer that answers (`f20e33c`) |
+| 2026-11-20 | Plans trusted stale deployment state from Jira ticket comments instead of the deployments repo | Ticket comments out of sync with live env | `Code guardrail` | Read deployment state from the deployments repo, never from a ticket comment (`23e7e05`) |
+| 2026-11-20 | Regenerating a plan posted a duplicate Jira comment; route prefixes missed the registration called by the entry point | Regenerated plans & mounted routers | `Code guardrail` | Update regenerated plan's Jira comment in place; read route prefixes from entry registration (`c3beb25`) |
+| 2026-11-19 | Mounted endpoints named by handler path instead of full mounted path | Sub-router API endpoints | `Prompt rule` + `Code guardrail` | Rule **AI**: name every endpoint by its full mounted path (`75d1b19`) |
+| 2026-11-19 | Facts marked "unverified" even when the code at the plan's commit already proved them | Grounding re-read false downgrades | `Code guardrail` | Never mark a fact unverified when the code at the plan's commit has it (`90f43ca`) |
+| 2026-11-18 | `Expected` asserted internal implementation paths instead of what a tester observes | Internal branch assertions in UAT steps | `Prompt rule` + `Code guardrail` | Rule **AK**: `Expected` asserts tester-observable behavior, never which internal path ran (`673f37f`) |
+| 2026-11-18 | Raw tool-call markup leaked into stored plan fields | Model output artifacts in plan JSON | `Prompt rule` + `Code guardrail` | Rule **AL**: strip/keep tool-call markup out of stored plan fields (`70db288`) |
+| 2026-11-18 | Lockfile install claims checked only one Dockerfile stage | Multi-stage Docker builds | `Code guardrail` | Read every Dockerfile stage before stating whether the image installs from the lockfile (`bd6f5a2`) |
+| 2026-11-18 | Contradicted `Expected` text was kept alongside its rule Q correction, making cases ungradeable | SK-3060 plan 721 (17 cases across 15 of last 400 plans) | `Prompt rule` + `Code guardrail` | Rule **Q**: replace contradicted `Expected` in place (or refit/split); never truncate cited names (`143f98d`) |
+| 2026-11-18 | Build checks and log steps targeted an internal worker/cron deployment instead of the public serving deployment | SK-3060 plan 721 (pointed at internal Agenda worker instead of public tRPC host) | `Prompt rule` + `Code guardrail` | Rule **AJ**: `deployment_roles.py` classifies `SERVING` vs `INTERNAL` copies and targets the serving copy (`12757a7`) |
+| 2026-11-18 | Plans posted with stale PR state (e.g., blocking runnable cases on a PR that had already merged) | SK-3084 plan 728 | `Code guardrail` | Re-check grounded PR state before save and every post; refresh in place or refuse with `409` (`07ab144`) |
+| 2026-11-09 | Plans predicted results invisible on the deployed environment (edge 404 vs handler 400, unbacked routes/fields, exact per-pod rate limits) | HTTP service plans on integ | `Prompt rule` + `Code guardrail` | Rules **AA–AH** + `src/app/deployed_env_checks.py` (`9069282`) |
+| 2026-11-09 | Plans quoted exact error text from a deep function instead of the first check that actually rejects the input | SK-2825 plan 673 (`method=PUT`, `[::1]`) | `Prompt rule` + `Code guardrail` | Rule **Q** ("first rejecting check") + `first_rejection.check_pinned_messages` (`fdd7d9b`) |
+| 2026-11-05 | Plans missed error paths, claimed unconsumed results were surfaced, or graded untouched code | Android UAT run | `Prompt rule` + `Code guardrail` | Rules **Q–Z**, `src/app/plan_recheck.py`, and `src/app/build_commands.py` (`74a5cc3`) |
+| 2026-11-04 | UI steps asked testers to enter inputs that the target surface doesn't have | SK-2948 (mobile case asked to "leave city blank" when mobile only allows autocomplete full address) | `Prompt rule` + `Code guardrail` | Rule **P** + `src/app/surface_inputs.py` critic (`1c88640`) |
+| 2026-11-03 | Bug Lens blamed a ticket's own fix commit as the cause; `had_figma` always read 0 | Bug Lens & plan metrics | `Code guardrail` | Fixed `had_figma` and excluded the ticket's own fix from Bug Lens (`07ba656`) |
+| *In branch* | Boundary test inputs collapsed into `<test-account>` placeholders, breaking test data | Plan redaction/placeholder pass | `Prompt rule` + `Code guardrail` | Rule **AN** on `plan-fix/test-data-placeholders-must-stay-distinct` (`bd29a54`) |
