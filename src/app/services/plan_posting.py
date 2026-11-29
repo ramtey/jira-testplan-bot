@@ -68,7 +68,7 @@ def _coverage_line(coverage) -> str | None:
         + (
             f"no case asserts where it lands: {u['missing_destination']}"
             if u.get("missing_destination")
-            else "partly covered: " + ", ".join(u.get("missing_actions") or [])
+            else _partial_gap_text(u)
         )
         + ")"
         for u in under
@@ -76,6 +76,15 @@ def _coverage_line(coverage) -> str | None:
     if gaps:
         line += " **Gaps:** " + "; ".join(gaps) + "."
     return line
+
+
+def _partial_gap_text(u: dict) -> str:
+    parts = []
+    if u.get("missing_actions"):
+        parts.append("partly covered: " + ", ".join(u["missing_actions"]))
+    if u.get("collapsed_actions"):
+        parts.append("no case of its own: " + ", ".join(u["collapsed_actions"]))
+    return "; ".join(parts) or "partly covered"
 
 
 def _pointer_text(host_key: str, covered_keys: list[str], coverage=None) -> str:

@@ -56,6 +56,7 @@ from ..evidence_checks import (
 )
 from ..flag_state import LaunchDarklyReader, read_flag_state
 from ..code_exploration import explore, repair_dropped_findings, summary_line
+from ..compound_ac_split import split_collapsed_cases
 from ..deliverable_classifier import (
     aggregate_deliverables_for_critique,
     format_deliverable_hint,
@@ -1032,6 +1033,30 @@ async def generate_single(
                 "development_info": request.development_info,
             }
         ]
+        # Passed-case titles from the previous plan. Passes that rewrite or
+        # split a case leave these alone: a recorded result keeps describing
+        # the case it was recorded on.
+        passed_titles = (
+            plan_revision.passed_titles(previous["body"], previous["checked_ids"])
+            if previous is not None else frozenset()
+        )
+        # One case per action, before the critics so the split cases are
+        # checked like any other: a case that walks through several actions of
+        # a compound AC is rewritten as one case per action
+        # (src/app/compound_ac_split.py). An incomplete split keeps the
+        # original, and compute_ac_coverage reports it as collapsed.
+        if settings.compound_ac_split_enabled:
+            split = await llm_usage.timed("compound_ac_split", split_collapsed_cases(
+                llm, test_plan, single_ticket_data, summary=request.summary,
+                protected_titles=passed_titles,
+            ))
+            if split:
+                provenance["compound_ac_split"] = split
+            if split.get("split_error"):
+                provenance.setdefault("critics_unavailable", []).append(
+                    "cases that perform several actions of one acceptance criterion "
+                    f"could not be split ({split['split_error']})"
+                )
         # Regression-grounding critic — the only pass that reads
         # `regression_checklist`. The four case critics below iterate exactly
         # happy_path / edge_cases / integration_tests and append to
@@ -1093,16 +1118,12 @@ async def generate_single(
         if critic_gaps:
             # The plan is still worth shipping — but a tester reading it must
             # know which safety nets were not in place when it was written.
-            provenance["critics_unavailable"] = critic_gaps
+            provenance.setdefault("critics_unavailable", []).extend(critic_gaps)
             logger.warning("critics unavailable for %s: %s",
                            request.ticket_key, "; ".join(critic_gaps))
         # Rule L, before the evidence checks: a UI case nothing in the app can
         # trigger is rewritten as unit coverage where a test asserts its
         # branch, and the rule C/D checks below then prove or revert that.
-        passed_titles = (
-            plan_revision.passed_titles(previous["body"], previous["checked_ids"])
-            if previous is not None else frozenset()
-        )
         await llm_usage.timed("reachability", _check_reachability(
             llm, test_plan, [request.development_info], provenance,
             repo_evidence=repo_evidence, exploration=exploration,
@@ -1788,6 +1809,18 @@ async def generate_multi(
             images=all_images,
             cross_project=cross_project_payload,
         ))
+        # See generate_single.
+        if settings.compound_ac_split_enabled:
+            split = await llm_usage.timed("compound_ac_split", split_collapsed_cases(
+                llm, test_plan, tickets_data, summary="batch plan",
+            ))
+            if split:
+                provenance["compound_ac_split"] = split
+            if split.get("split_error"):
+                provenance.setdefault("critics_unavailable", []).append(
+                    "cases that perform several actions of one acceptance criterion "
+                    f"could not be split ({split['split_error']})"
+                )
 
         multi_ticket_dev_info = [
             {
@@ -1824,7 +1857,7 @@ async def generate_multi(
         finally:
             multi_critic_gaps += [g for g in [await regression_critic] if g]
         if multi_critic_gaps:
-            provenance["critics_unavailable"] = multi_critic_gaps
+            provenance.setdefault("critics_unavailable", []).extend(multi_critic_gaps)
             logger.warning("critics unavailable: %s", "; ".join(multi_critic_gaps))
         # Rule L; see generate_single.
         await llm_usage.timed("reachability", _check_reachability(

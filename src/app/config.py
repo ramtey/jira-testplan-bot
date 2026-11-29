@@ -93,6 +93,12 @@ class Settings(BaseSettings):
     # persistence checks the PR's own component tests already covered.
     copy_only_rule_enabled: bool = True
 
+    # One case per action: a case that walks through several actions of one
+    # compound AC ("add, edit, or delete") is split by one model call before
+    # the critics (src/app/compound_ac_split.py). Off = report only, in
+    # ac_coverage's collapsed_actions.
+    compound_ac_split_enabled: bool = True
+
     # Bug Lens repo hints: maps a regex pattern (matched against summary + description + comments)
     # to one or more "owner/repo" strings to search when the ticket has no explicit GitHub links.
     # Set via env as JSON, e.g. BUG_LENS_REPO_HINTS='{"title.?rep|folders": ["acme/mobile-app"]}'

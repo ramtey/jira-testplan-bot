@@ -212,7 +212,27 @@ _ACTION_WORD_RE = re.compile(r"^[a-z]{2,}(?:ing|ed)$")
 
 # A few high-frequency irregular action words that don't end in -ing/-ed but
 # routinely appear in enumerations alongside regular ones ("shared or sent").
-_IRREGULAR_ACTION_WORDS = {"sent", "sold", "set", "built", "kept", "drawn", "shown"}
+_IRREGULAR_ACTION_WORDS = {"sent", "sold", "set", "built", "kept", "drawn"}
+
+# Base-form action verbs. The suffix test above cannot see "User can add, edit,
+# or delete a contact" — the most common way an AC enumerates actions — so
+# without this list that line was read as ONE behaviour, got one case, and the
+# coverage check had nothing to hold it to. Each verb here is a distinct thing
+# a user does, with its own steps; verbs that describe an outcome (display,
+# show, load) are deliberately absent, because "loads and displays" is one
+# behaviour.
+_BASE_ACTION_VERBS = {
+    "add", "create", "edit", "update", "modify", "change", "delete", "remove",
+    "rename", "archive", "unarchive", "restore", "duplicate", "copy", "clone",
+    "move", "share", "send", "resend", "download", "upload", "print", "export",
+    "import", "open", "close", "reopen", "save", "submit", "approve", "reject",
+    "decline", "accept", "cancel", "sign", "void", "assign", "unassign",
+    "reassign", "invite", "enable", "disable", "activate", "deactivate",
+    "lock", "unlock", "publish", "unpublish", "attach", "detach", "link",
+    "unlink", "merge", "pin", "unpin", "favorite", "unfavorite", "sort",
+    "filter", "search", "reorder", "grant", "revoke", "view", "preview",
+    "email", "complete", "upgrade", "downgrade", "hide", "unhide",
+}
 
 # Auxiliary / linking words that match the -ing/-ed shape but are NOT actions.
 # Without this filter "a calculation being created" would yield two "facets"
@@ -221,24 +241,64 @@ _ACTION_STOPWORDS = {
     "being", "having", "doing", "used", "based", "related", "regarding",
     "concerning", "including", "involving", "resulting", "containing",
     "existing", "remaining", "corresponding", "following", "preceding",
-    "given", "added",  # "added going forward" — not an enumerated action here
+    "given",
+    # "added" used to be here for "added going forward". Runs now need a
+    # connector between members, so that phrase no longer forms one, and
+    # "added, edited, or deleted" keeps its first action.
+    # Outcome words: "is saved and displayed" states one action and what the
+    # user sees after it, not two actions.
+    "displayed", "displaying", "shown", "showing", "rendered", "rendering",
+    "reflected", "persisted", "recorded", "logged", "captured", "stored",
+    "retained", "preserved", "populated", "highlighted", "loaded", "loading",
+    "returned", "received", "visible", "prefilled", "prepopulated",
 }
+
+# A run right after one of these is a control's label ("click Save and Close",
+# "the Add and Remove buttons"), not an enumeration of actions.
+_LABEL_LEADS = {"click", "clicks", "clicking", "tap", "taps", "tapping",
+                "press", "presses", "pressing", "hit", "the", "a", "an"}
+_LABEL_TAILS = {"button", "buttons", "btn", "link", "links", "icon", "icons",
+                "option", "options", "menu", "tab", "tabs", "cta", "toggle"}
+
+# Pairs that name one combined control or flow, not two actions.
+_ONE_FLOW_PAIRS = {
+    frozenset({"save", "close"}), frozenset({"save", "continue"}),
+    frozenset({"save", "exit"}), frozenset({"sign", "send"}),
+    frozenset({"save", "send"}),
+}
+
+_CONNECTORS = {"or", "and", "&", "and/or", "nor"}
+
+
+def _base_verb(token: str) -> str | None:
+    """The base action verb a token is a form of ("adds" → "add"), or None."""
+    t = token.strip().strip(".,;:()").lower()
+    if t in _BASE_ACTION_VERBS:
+        return t
+    for suffix in ("es", "s"):  # pushes → push, adds → add
+        if t.endswith(suffix) and t[: -len(suffix)] in _BASE_ACTION_VERBS:
+            return t[: -len(suffix)]
+    return None
 
 
 def _is_action_word(token: str) -> bool:
     t = token.strip().strip(".,;:()").lower()
     if t in _ACTION_STOPWORDS:
         return False
-    return bool(_ACTION_WORD_RE.match(t)) or t in _IRREGULAR_ACTION_WORDS
+    return (
+        bool(_ACTION_WORD_RE.match(t))
+        or t in _IRREGULAR_ACTION_WORDS
+        or _base_verb(t) is not None
+    )
 
 
-def _parenthetical_variants(text: str) -> list[str]:
-    """Pull slash-separated variants out of a parenthetical, e.g.
-    "(email/PDF)" → ["email", "PDF"]. A comma-bearing parenthetical is a field
-    clarification ("(name, email, phone, state/county)"), not an enumeration of
-    distinct actions, so it is ignored.
+def _parenthetical_groups(text: str) -> list[list[str]]:
+    """Slash-separated variants in each parenthetical, e.g. "(email/PDF)" →
+    [["email", "PDF"]]. A comma-bearing parenthetical is a field clarification
+    ("(name, email, phone, state/county)"), not an enumeration of distinct
+    actions, so it is ignored.
     """
-    out: list[str] = []
+    out: list[list[str]] = []
     for inner in re.findall(r"\(([^)]*)\)", text):
         if "," in inner:
             continue
@@ -248,8 +308,133 @@ def _parenthetical_variants(text: str) -> list[str]:
         # Require every part to be a short single word — avoids splitting
         # phrases like "(per user / per account basis)".
         if len(parts) >= 2 and all(len(p.split()) == 1 and len(p) <= 12 for p in parts):
-            out.extend(parts)
+            out.append(parts)
     return out
+
+
+def _tokens_outside_parens(text: str) -> list[str]:
+    """Whitespace tokens with parentheticals removed and an all-action slash
+    token ("add/edit/delete") expanded into a comma enumeration."""
+    bare = re.sub(r"\([^)]*\)", " ", text)
+    out: list[str] = []
+    for tok in bare.split():
+        if tok.lower().strip(".,;:") == "and/or":
+            out.append("or")
+            continue
+        if "/" in tok:
+            trail = "," if tok.endswith(",") else ""
+            parts = [p for p in tok.strip(".,;:").split("/") if p]
+            if len(parts) >= 2 and all(_is_action_word(p) for p in parts):
+                out.extend(p + "," for p in parts[:-1])
+                out.append(parts[-1] + trail)
+                continue
+        out.append(tok)
+    return out
+
+
+def _verb_form(token: str) -> str:
+    """"base" (add, adds), "past" (added, sent), "ing" (adding) or "any".
+
+    A real enumeration is parallel — "add, edit, or delete", "created, updated,
+    or deleted". A run that mixes forms is usually adjectives ("open and closed
+    transactions"), so mixing forms ends the run.
+    """
+    t = token.strip().strip(".,;:()").lower()
+    if t in _IRREGULAR_ACTION_WORDS:
+        return "any"
+    if _base_verb(t) is not None:
+        return "base"
+    return "ing" if t.endswith("ing") else "past"
+
+
+def _action_runs(text: str) -> list[list[str]]:
+    """Runs of 2+ action words joined by connectors ("add, edit, or delete").
+
+    Every member after the first must be preceded by a connector — a comma, a
+    slash, "or"/"and". Two action words side by side are a phrase ("deleting
+    archived files", "click Save"), not an enumeration.
+    """
+    tokens = _tokens_outside_parens(text)
+    runs: list[list[str]] = []
+    run: list[str] = []
+    lead = ""            # the token before the run's first member
+    joined = False       # a connector has been seen since the last member
+    run_form = "any"
+    prev = ""
+
+    def _close(tail: str) -> None:
+        members = [m.strip(".,;:()") for m in run]
+        if len(members) < 2:
+            return
+        if lead.strip(".,;:()").lower() in _LABEL_LEADS:
+            return
+        if tail.strip(".,;:()").lower() in _LABEL_TAILS:
+            return
+        bases = {(_base_verb(m) or m.lower()) for m in members}
+        if len(members) == 2 and frozenset(bases) in _ONE_FLOW_PAIRS:
+            return
+        runs.append(members)
+
+    for tok in tokens:
+        bare = tok.strip(".,;:()").lower()
+        if _is_action_word(tok):
+            form = _verb_form(tok)
+            if run and joined and (form == "any" or run_form in ("any", form)):
+                run.append(tok)
+                if run_form == "any":
+                    run_form = form
+            else:
+                _close(tok)
+                run, lead, run_form = [tok], prev, form
+            joined = tok.endswith(",")
+        elif bare in _CONNECTORS and run:
+            joined = True
+        elif bare == "" and run:
+            pass
+        else:
+            _close(tok)
+            run, joined = [], False
+        prev = tok
+    _close("")
+    return runs
+
+
+def extract_ac_action_groups(ac_text: str) -> list[list[str]]:
+    """The enumerations in one AC bullet, as groups that each need one case
+    per member.
+
+    All action-verb enumerations form ONE group ("add or remove agents and
+    grant or revoke admin" is four distinct actions). Each slash parenthetical
+    is its own group: "shared or sent (email/PDF)" needs a case per action and
+    a case per channel, but the email case may also be the "sent" case — the
+    channel is a variant of an action, not a fifth action.
+
+    Returns ``[]`` when the AC describes a single behaviour.
+    """
+    if not ac_text:
+        return []
+    seen: set[str] = set()
+
+    def _dedupe(items) -> list[str]:
+        out = []
+        for raw in items:
+            cleaned = raw.strip().strip(".,;:()").strip()
+            if cleaned and cleaned.lower() not in seen:
+                seen.add(cleaned.lower())
+                out.append(cleaned)
+        return out
+
+    groups: list[list[str]] = []
+    actions = _dedupe(m for run in _action_runs(ac_text) for m in run)
+    if actions:
+        groups.append(actions)
+    for parts in _parenthetical_groups(ac_text):
+        variants = _dedupe(parts)
+        if variants:
+            groups.append(variants)
+    # Runs and parentheticals are 2+ members by construction; dedupe can only
+    # shrink a group that repeats a word another group already took.
+    return [g for g in groups if len(g) >= 2]
 
 
 def extract_ac_action_facets(ac_text: str) -> list[str]:
@@ -260,53 +445,7 @@ def extract_ac_action_facets(ac_text: str) -> list[str]:
     their own test case / assertion. Order-preserving and de-duplicated; the
     original surface form of each facet is kept (for display in the prompt).
     """
-    if not ac_text:
-        return []
-
-    facets: list[str] = []
-    seen: set[str] = set()
-
-    def _add(token: str) -> None:
-        cleaned = token.strip().strip(".,;:()").strip()
-        if not cleaned:
-            return
-        key = cleaned.lower()
-        if key in seen:
-            return
-        seen.add(key)
-        facets.append(cleaned)
-
-    # 1) Action-word enumeration: a run of 2+ action words joined by
-    #    ","/"or"/"and". We anchor on confirmed action words and pull in
-    #    immediate connector-siblings so irregulars ("sent") come along.
-    tokens = ac_text.split()
-    run: list[str] = []
-
-    def _flush_run() -> None:
-        # A real enumeration needs at least two action words.
-        action_members = [t for t in run if _is_action_word(t)]
-        if len(action_members) >= 2:
-            for t in action_members:
-                _add(t)
-    for raw_tok in tokens:
-        tok = raw_tok.strip()
-        bare = tok.strip(".,;:()").lower()
-        if _is_action_word(tok):
-            run.append(tok)
-        elif bare in {"or", "and", ""} or tok.endswith(","):
-            # Connector — keep the run open. A token like "sent," ends in a
-            # comma but is also an action word; handled above first.
-            continue
-        else:
-            _flush_run()
-            run = []
-    _flush_run()
-
-    # 2) Slash-separated parenthetical variants: "(email/PDF)" → email, PDF.
-    for variant in _parenthetical_variants(ac_text):
-        _add(variant)
-
-    # Only treat the AC as compound when ≥2 distinct facets were found.
+    facets = [f for g in extract_ac_action_groups(ac_text) for f in g]
     return facets if len(facets) >= 2 else []
 
 

@@ -351,16 +351,20 @@ def _format_ac_line(ac_id: str, text: str) -> str:
     captured" hides three distinct behaviours. Surfacing them inline — right
     where the model reads the AC — is the forcing function that makes it write
     one case per action instead of collapsing to a subset (the SK-2290 bug:
-    created+updated covered, deleted dropped)."""
+    created+updated covered, deleted dropped) or into one case that walks
+    through every action and reports a single verdict for all of them."""
     line = f"- {ac_id}: {text}\n"
     facets = extract_ac_action_facets(text)
     if facets:
         joined = " · ".join(facets)
         line += (
             f"    ↳ COMPOUND AC — enumerates {len(facets)} distinct actions: {joined}. "
-            f"Cover EACH one (a separate case, or one parameterized case with a row per "
-            f"action). Do NOT cover only a subset — every action above must be exercised "
-            f"by some case that tags {ac_id}.\n"
+            f"Write ONE CASE PER ACTION, each tagging {ac_id}, with its own title, steps "
+            f"and expected result for that action alone. Each action has its own steps "
+            f"and its own way to fail, so a parameterized row or one case that walks "
+            f"through several of them is still ONE case — it will be split after "
+            f"generation. Do NOT cover only a subset — every action above needs its own "
+            f"case.\n"
         )
     destination = extract_ac_destination(text)
     if destination:
@@ -2405,7 +2409,11 @@ values, generate one test per item.** Examples:
 **Self-check before submitting:** for each AC ID you tagged in `covers_acs`,
 count the enumerated items in that AC. If you wrote fewer tests than items
 AND did not put the items in a parameterized table inside `test_data`, you
-collapsed the AC — go back and split.
+collapsed the AC — go back and split. A parameterized table is only for
+items that share the same steps (surfaces, event names, state labels). An AC
+that enumerates ACTIONS ("add, edit, or delete", "created, updated, or
+deleted") needs one case per action, because each action has its own steps
+— never one case that performs them all in sequence.
 
 **This is in tension with the AVOID REDUNDANCY rule above. Resolve as
 follows:** "same behavior, different angles" → ONE test. "Different
@@ -3811,8 +3819,9 @@ TICKET INFORMATION
                     "single test legitimately exercises multiple ACs, list all of their IDs. "
                     "Do NOT drop ACs to reduce duplication — see the AC ENUMERATION rule for "
                     "how to split enumerated-list ACs into discrete tests. For any AC marked "
-                    "COMPOUND above, every listed action must be exercised — covering a "
-                    "subset is an under-coverage gap, not done.\n\n"
+                    "COMPOUND above, every listed action needs a case of its own — covering "
+                    "a subset, or several actions in one case, is an under-coverage gap, "
+                    "not done.\n\n"
                 )
 
         # Add linked issues context if available

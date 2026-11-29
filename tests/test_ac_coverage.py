@@ -764,6 +764,32 @@ def test_coverage_flags_compound_ac_missing_action():
 
 
 def test_coverage_compound_ac_fully_covered_not_flagged():
+    """One case per action — the shape the AC asks for."""
+    tickets = [{
+        "ticket_key": "SK-2290",
+        "acceptance_criteria": ["A calculation being created, updated, or deleted is captured"],
+    }]
+    plan = _TestPlan(
+        happy_path=[
+            {"title": "Creating a calculation is logged", "steps": ["Create a calc"],
+             "covers_acs": ["SK-2290-AC1"]},
+            {"title": "Updating a calculation is logged", "steps": ["Update a calc"],
+             "covers_acs": ["SK-2290-AC1"]},
+            {"title": "Deleting a calculation is logged",
+             "preconditions": "A created calculation exists",
+             "steps": ["Delete the calc"], "covers_acs": ["SK-2290-AC1"]},
+        ],
+        edge_cases=[], integration_tests=[], regression_checklist=[],
+    )
+    cov = _compute_ac_coverage(plan, tickets)
+    assert cov["under_covered_total"] == 0
+    assert cov["tickets"]["SK-2290"]["under_covered"] == []
+
+
+def test_coverage_compound_ac_collapsed_into_one_case_is_flagged():
+    """The multi-action collapse: one case walks through all three actions.
+    Every action word is present, so the old union-of-text check read it as
+    fully covered — but a tester gets one verdict for three behaviours."""
     tickets = [{
         "ticket_key": "SK-2290",
         "acceptance_criteria": ["A calculation being created, updated, or deleted is captured"],
@@ -777,8 +803,11 @@ def test_coverage_compound_ac_fully_covered_not_flagged():
         edge_cases=[], integration_tests=[], regression_checklist=[],
     )
     cov = _compute_ac_coverage(plan, tickets)
-    assert cov["under_covered_total"] == 0
-    assert cov["tickets"]["SK-2290"]["under_covered"] == []
+    assert cov["tickets"]["SK-2290"]["covered"] == ["SK-2290-AC1"]
+    assert cov["under_covered_total"] == 1
+    uc = cov["tickets"]["SK-2290"]["under_covered"][0]
+    assert uc["missing_actions"] == []
+    assert uc["collapsed_actions"] == ["updated", "deleted"]
 
 
 def test_coverage_compound_ac_synonym_counts_as_covered():
@@ -789,9 +818,9 @@ def test_coverage_compound_ac_synonym_counts_as_covered():
     }]
     plan = _TestPlan(
         happy_path=[
-            {"title": "Calc lifecycle logged",
-             "steps": ["Create a calc", "Update a calc", "Remove a calc"],
-             "covers_acs": ["SK-2290-AC1"]},
+            {"title": "Create a calc", "steps": ["Create a calc"], "covers_acs": ["SK-2290-AC1"]},
+            {"title": "Edit a calc", "steps": ["Edit a calc"], "covers_acs": ["SK-2290-AC1"]},
+            {"title": "Remove a calc", "steps": ["Remove a calc"], "covers_acs": ["SK-2290-AC1"]},
         ],
         edge_cases=[], integration_tests=[], regression_checklist=[],
     )

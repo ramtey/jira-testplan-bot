@@ -36,7 +36,14 @@ from ..code_grounding_critic import (
 )
 from ..github_client import GitHubSearchThrottled
 from ..config import settings
-from ..description_analyzer import extract_ac_action_facets, extract_ac_destination
+# Matching lives with the split pass so the coverage check and the split
+# agree on what "this case covers that action" means.
+from ..compound_ac_split import case_text_blob, match_actions
+from ..description_analyzer import (
+    extract_ac_action_facets,
+    extract_ac_action_groups,
+    extract_ac_destination,
+)
 from ..fix_scope_critic import (
     apply_scope_verdicts,
     build_case_scope_inputs,
@@ -146,71 +153,6 @@ def normalize_grounding_warnings(
             normalized["code_evidence"] = code_evidence
         out.append(normalized)
     return out
-
-
-def _facet_stem(word: str) -> str:
-    """Crude morphological stem so "deleted"/"delete"/"deletion" collapse to a
-    common root for facet matching. Not linguistically perfect — good enough to
-    match an AC's enumerated action verb against the wording of a test case."""
-    w = re.sub(r"[^a-z]", "", word.lower())
-    for suf in ("ing", "ed", "es", "s"):
-        if w.endswith(suf) and len(w) - len(suf) >= 3:
-            w = w[: -len(suf)]
-            break
-    # Collapse a doubled final consonant ("resett" → "reset") so the stem of an
-    # inflected form lines up with the bare verb.
-    if len(w) >= 4 and w[-1] == w[-2]:
-        w = w[:-1]
-    return w
-
-
-# Facets whose verbs are commonly expressed with a different root in a test
-# step than in the AC ("deleted" vs "removed", "sent" vs "send/email").
-_FACET_SYNONYM_STEMS: dict[str, set[str]] = {
-    "delet": {"delet", "remov", "destroy"},
-    "remov": {"remov", "delet"},
-    "sent": {"sent", "send", "email"},
-    "send": {"send", "sent", "email"},
-    "shar": {"shar", "send", "sent"},
-}
-
-
-def _case_text_blob(case: dict) -> str:
-    """Flatten every string value in a test case (title, steps, expected,
-    test_data, preconditions, …) into one lowercase blob for keyword matching."""
-    parts: list[str] = []
-
-    def _walk(v):
-        if isinstance(v, str):
-            parts.append(v)
-        elif isinstance(v, dict):
-            for vv in v.values():
-                _walk(vv)
-        elif isinstance(v, (list, tuple)):
-            for vv in v:
-                _walk(vv)
-
-    # Don't recurse into covers_acs / grounded_in — those are IDs, not behaviour.
-    for key, value in case.items():
-        if key in ("covers_acs", "grounded_in"):
-            continue
-        _walk(value)
-    return " ".join(parts).lower()
-
-
-def _facet_is_covered(facet: str, text_stems: set[str]) -> bool:
-    """True if the AC action `facet` is mentioned anywhere in the covering
-    cases' text (matched on stems, with a small synonym set)."""
-    fstem = _facet_stem(facet)
-    if len(fstem) < 3:
-        # Too short to match reliably; treat as covered to avoid noise.
-        return True
-    candidates = _FACET_SYNONYM_STEMS.get(fstem, {fstem})
-    for cand in candidates:
-        for ts in text_stems:
-            if ts == cand or ts.startswith(cand) or cand.startswith(ts):
-                return True
-    return False
 
 
 def compute_ac_coverage(test_plan, tickets_data: list[dict]) -> dict:
@@ -348,7 +290,7 @@ def compute_ac_coverage(test_plan, tickets_data: list[dict]) -> dict:
                         continue
                     declared.add(trimmed)
                     kept.append(trimmed)
-                    cases_by_ac.setdefault(trimmed, []).append(_case_text_blob(case))
+                    cases_by_ac.setdefault(trimmed, []).append(case_text_blob(case))
                     assertion_types_by_ac.setdefault(trimmed, set()).add(
                         str(case.get("assertion_type") or "").strip().lower()
                     )
@@ -377,15 +319,19 @@ def compute_ac_coverage(test_plan, tickets_data: list[dict]) -> dict:
                 covered.append(ac_id)
                 # The AC ID is tagged, but if the AC enumerates multiple
                 # discrete actions (e.g. "created, updated, or deleted"),
-                # confirm EACH action is actually exercised by some covering
-                # case. A subset (only created+updated) ships the rest
-                # untested while the bullet-level check reads as fully covered.
+                # confirm EACH action has a case of its own. A subset (only
+                # created+updated) ships the rest untested; one case walking
+                # through all three reports one verdict for three behaviours.
+                # Both read as covered at the bullet level.
                 facets = extract_ac_action_facets(text)
                 missing: list[str] = []
+                collapsed: list[str] = []
                 if facets:
-                    blob = " ".join(cases_by_ac.get(ac_id, []))
-                    text_stems = {_facet_stem(w) for w in re.findall(r"[a-z]+", blob)}
-                    missing = [f for f in facets if not _facet_is_covered(f, text_stems)]
+                    matched = match_actions(
+                        extract_ac_action_groups(text), cases_by_ac.get(ac_id, [])
+                    )
+                    missing = matched["missing"]
+                    collapsed = [c["action"] for c in matched["collapsed"]]
                 # An AC that says where a control takes the user is covered
                 # only by a case asserting that destination. A case proving
                 # the user can reach the target some other way is an access
@@ -398,7 +344,7 @@ def compute_ac_coverage(test_plan, tickets_data: list[dict]) -> dict:
                     and "destination" not in assertion_types_by_ac.get(ac_id, set())
                     else None
                 )
-                if missing or missing_destination:
+                if missing or collapsed or missing_destination:
                     entry = {
                         "id": ac_id,
                         "text": text,
@@ -407,6 +353,10 @@ def compute_ac_coverage(test_plan, tickets_data: list[dict]) -> dict:
                         "actions": (facets or [])
                         + ([f"destination: {destination}"] if destination else []),
                     }
+                    if collapsed:
+                        # Exercised, but only inside a case that is already
+                        # another action's case — no verdict of its own.
+                        entry["collapsed_actions"] = collapsed
                     if missing_destination:
                         entry["missing_destination"] = missing_destination
                     under_covered.append(entry)

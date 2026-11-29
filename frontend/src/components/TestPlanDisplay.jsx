@@ -1116,9 +1116,16 @@ function AcCoveragePanel({ coverage }) {
                   {info.under_covered.map((u) => (
                     <li key={u.id} style={{ display: 'flex', alignItems: 'center', gap: 'var(--s-3)', flexWrap: 'wrap' }}>
                       <ACTag>{stripKeyPrefix(u.id, key)}</ACTag>
-                      <span style={{ fontSize: 'var(--t-xs)', color: 'var(--warning)' }}>
-                        missing: {(u.missing_actions || []).join(', ')}
-                      </span>
+                      {(u.missing_actions || []).length > 0 && (
+                        <span style={{ fontSize: 'var(--t-xs)', color: 'var(--warning)' }}>
+                          missing: {u.missing_actions.join(', ')}
+                        </span>
+                      )}
+                      {(u.collapsed_actions || []).length > 0 && (
+                        <span style={{ fontSize: 'var(--t-xs)', color: 'var(--warning)' }}>
+                          no case of its own: {u.collapsed_actions.join(', ')}
+                        </span>
+                      )}
                       <span style={{ fontSize: 'var(--t-xs)', color: 'var(--fg-muted)' }} title={u.text}>
                         — enumerates {(u.actions || []).join(' · ')}
                       </span>
