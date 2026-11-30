@@ -296,6 +296,22 @@ class Settings(BaseSettings):
     # within this window. Stops a ticket that fails every cycle — a timeout,
     # a malformed description — from burning a call every interval.
     watch_retry_cooldown_hours: int = 6
+    # One plan for related tickets (src/app/services/related_tickets.py). The
+    # sweep groups the queue's unplanned tickets that share a PR, a source
+    # branch, a Jira issue link or a (non-epic) parent, whatever epic each sits
+    # under, and writes one multi-ticket plan per group instead of one per
+    # ticket. Off: every ticket is planned alone, as before.
+    watch_group_related: bool = True
+    # Which relations count, comma separated: shared_pr, shared_branch,
+    # issue_link, parent_child. Changed files are deliberately not offered.
+    watch_group_signals: str = "shared_pr,shared_branch,issue_link,parent_child"
+    # A group bigger than this is not merged: each ticket is planned alone.
+    watch_group_max_tickets: int = 6
+    # A ticket whose merged PR names another ticket that has no plan and has
+    # not reached the queue yet waits up to this long after entering the
+    # queue, so the two are planned together rather than one now and one on a
+    # later sweep. After that it is planned alone. 0 never waits.
+    watch_group_wait_minutes: int = 60
     # Post the ticket's plan as its Jira comment when the ticket enters this
     # status — from Pull to testing at once, from a board drag on the next
     # sweep. Empty disables both.

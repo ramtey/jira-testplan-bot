@@ -102,6 +102,10 @@ separately configurable (all via env):
 | `WATCH_MAX_PER_CYCLE` | `5` | Cap on plans per sweep — bounds a surprise when a sprint's worth of tickets moves at once |
 | `WATCH_REQUIRE_MERGED_PR` | `true` | Require at least one **merged** PR. Merge state, not just existence — a plan written against an open PR describes code that is still changing, and the watcher never regenerates, so that plan would outlive the code it came from |
 | `WATCH_RETRY_COOLDOWN_HOURS` | `6` | Don't re-attempt a ticket attempted this recently, so one that fails every cycle doesn't burn a call every interval |
+| `WATCH_GROUP_RELATED` | `true` | Plan related tickets together: one multi-ticket plan, one Jira post, one UAT run (see below) |
+| `WATCH_GROUP_SIGNALS` | `shared_pr,shared_branch,issue_link,parent_child` | What makes two queued tickets related. Epic membership and overlapping files are deliberately not signals |
+| `WATCH_GROUP_MAX_TICKETS` | `6` | A related component bigger than this is not merged; each ticket is planned alone |
+| `WATCH_GROUP_WAIT_MINUTES` | `60` | How long a ticket waits after entering the queue for an unplanned sibling its merged PR names (title or branch) that hasn't reached the queue yet. `0` never waits |
 
 **What the tester sees.** Opening a watcher-prepared ticket loads the stored
 plan as the live plan, and a stored Bug Lens analysis with it. Pull-to-Testing
@@ -109,6 +113,23 @@ still auto-generates only when no run exists, so it correctly reuses the
 watcher's plan rather than paying twice — and now *shows* it, instead of
 leaving a collapsed history banner where the plan used to appear. The banner
 keeps its real job: older versions.
+
+**Related tickets get one plan, whatever epic they sit under.** Before
+generating, the sweep groups the queue's unplanned tickets that share a PR,
+a (non-default) source branch, a Jira issue link of any type, or a non-epic
+parent, and writes one multi-ticket plan per group
+(`src/app/services/related_tickets.py`). The epic is not a signal: related
+work routinely spans epics, and one epic holds plenty of unrelated tickets.
+The plan is recorded with the watcher trigger and a host ticket (the
+existing batch host rules), which is what lets auto-post put it on the host
+with a pointer on every other member, and lets `UAT_AUTO_QUEUE` queue a
+single run on the host (members get `covered_by_group`, not a run of their
+own). A batch a person puts together in the UI keeps the old behaviour: it
+is not auto-posted and gets no unattended run. A group counts once against
+`WATCH_MAX_PER_CYCLE`. Only tickets with no plan yet are grouped — a ticket
+already planned is never regenerated into a group, so a related ticket that
+reaches the queue after its sibling was planned is planned alone unless the
+wait above caught it.
 
 **Held tickets are always skipped**, whatever the hold reason. A hold is a
 human saying the ticket isn't ready to be worked on, and `code-review`

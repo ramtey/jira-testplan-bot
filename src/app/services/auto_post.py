@@ -22,7 +22,13 @@ Update Jira button does. Everything else is left to a person:
 * **A plan comment the app did not record** — in the slot with no record, or
   not the comment recorded for the live plan. Never overwritten.
 * **No plan of its own** — still generating, never generated, or covered only
-  by a batch plan, whose host is the tester's call.
+  by a batch plan a person put together, whose host is the tester's call.
+  A *group* plan the watcher formed for related tickets
+  (`related_tickets.is_watcher_group`) is the exception: the bot chose and
+  recorded its host, so it posts it — to the host, with a pointer on every
+  other ticket in the group — from whichever member reaches a posting status
+  first, under the host's lease so two members cannot post it twice. It is
+  never posted over a batch or pointer comment already on any of them.
 * **A plan with no cases** — this repo's recurring failure is a transient
   error saved as a plan (an empty tool_use, an off-VPN run). Posting it would
   put that failure on the ticket looking like a finished plan.
@@ -52,10 +58,15 @@ from pathlib import Path
 
 from src.app.config import settings
 from src.app.db.mongo import get_db
-from src.app.jira_client import JiraClient, PlanCommentKind, _comment_marker_kind
+from src.app.jira_client import (
+    JiraClient,
+    PlanCommentKind,
+    _comment_marker_kind,
+    _is_legacy_batch_comment,
+)
 from src.app.repositories import auto_post_repository, plan_repository
 from src.app.pr_state_recheck import PHASE_POST, recheck_pr_states
-from src.app.services import plan_posting, plan_service
+from src.app.services import plan_posting, plan_service, related_tickets
 from src.app.source_grounding import PR_STATE_MERGED, classify_pr_state
 from src.app import uat_readiness
 
@@ -85,6 +96,8 @@ SKIP_POST_IN_PROGRESS = "post_in_progress"
 CLAIM_LEASE_SECONDS = 300
 # A POSTED outcome that edited the live older version's comment in place.
 POSTED_UPDATED = "updated"
+# A POSTED outcome that put a watcher group plan on its host, with pointers.
+POSTED_GROUP = "group"
 
 _FORMATTER = (
     Path(__file__).resolve().parents[3] / "frontend" / "scripts" / "format-plan-jira.mjs"
@@ -306,6 +319,19 @@ def _own_plan_row(ticket_key: str, rows: list[dict]) -> dict | None:
     return None
 
 
+def _group_plan_row(ticket_key: str, rows: list[dict]) -> dict | None:
+    """The newest watcher group plan covering this ticket, if any.
+
+    Only consulted when the ticket has no plan of its own: an own plan, even
+    one a person generated after the group, is still what that ticket posts.
+    """
+    for row in rows:
+        keys = [str(k).upper() for k in row.get("ticket_keys") or []]
+        if ticket_key in keys and related_tickets.is_watcher_group(row):
+            return row
+    return None
+
+
 # Which door an auto-post came through, for `testplan auto-post`.
 TRIGGER_PULL = "pull_to_testing"
 TRIGGER_GENERATE = "generate"
@@ -369,7 +395,7 @@ async def auto_post_own_plan(
         logger.exception("auto-post: could not claim %s", key)
         return AutoPostOutcome(key, FAILED, "claim_failed", f"{type(exc).__name__}: {exc}")
     try:
-        outcome = await _decide_and_post(jira, key, dry_run=dry_run, seen=seen)
+        outcome = await _decide_and_post(jira, key, dry_run=dry_run, seen=seen, owner=owner)
     except Exception as exc:
         logger.exception("auto-post failed for %s", key)
         outcome = AutoPostOutcome(
@@ -451,12 +477,17 @@ def _alert(outcome: AutoPostOutcome) -> None:
 
 
 async def _decide_and_post(
-    jira: JiraClient, key: str, *, dry_run: bool, seen: dict
+    jira: JiraClient, key: str, *, dry_run: bool, seen: dict, owner: str | None = None
 ) -> AutoPostOutcome:
     db = get_db()
     rows = await plan_repository.list_runs_with_plans_by_ticket(db, ticket_key=key)
     row = _own_plan_row(key, rows)
     if row is None:
+        group = _group_plan_row(key, rows)
+        if group is not None:
+            return await _decide_and_post_group(
+                jira, key, group, dry_run=dry_run, seen=seen, owner=owner
+            )
         return AutoPostOutcome(key, SKIPPED, SKIP_NO_OWN_PLAN)
     plan_id = seen["plan_id"] = row["plan_id"]
 
@@ -577,6 +608,161 @@ async def _decide_and_post(
         )
     logger.info("auto-post: posted plan %s on %s", plan_id, key)
     return AutoPostOutcome(key, POSTED, None, f"plan {plan_id}", plan_id)
+
+
+async def _decide_and_post_group(
+    jira: JiraClient, key: str, row: dict, *, dry_run: bool, seen: dict, owner: str | None
+) -> AutoPostOutcome:
+    """Post a watcher group plan to its recorded host, under the host's lease.
+
+    `key` is whichever member was swept; the post is the same whichever it is.
+    The member's own lease is already held. The host's is taken too when the
+    member is not the host, so two members swept at once (or a member and the
+    host) cannot both find the plan unposted and post it twice.
+    """
+    host = str(row["batch_host_key"]).upper()
+    seen["plan_id"] = row["plan_id"]
+    if not owner or host == key:
+        return await _post_group(jira, key, host, row, dry_run=dry_run)
+    try:
+        claimed = await auto_post_repository.claim(
+            get_db(), ticket_key=host, owner=owner, lease_seconds=CLAIM_LEASE_SECONDS
+        )
+    except Exception as exc:
+        logger.exception("auto-post: could not claim %s for %s's group plan", host, key)
+        return AutoPostOutcome(key, FAILED, "claim_failed", f"{type(exc).__name__}: {exc}", row["plan_id"])
+    if not claimed:
+        return AutoPostOutcome(
+            key, SKIPPED, SKIP_POST_IN_PROGRESS,
+            f"{host}, which carries the group plan, is being posted by another process",
+            row["plan_id"],
+        )
+    try:
+        return await _post_group(jira, key, host, row, dry_run=dry_run)
+    finally:
+        try:
+            await auto_post_repository.release(get_db(), ticket_key=host, owner=owner)
+        except Exception:
+            logger.exception("auto-post: could not release the claim on %s", host)
+
+
+async def _post_group(
+    jira: JiraClient, key: str, host: str, row: dict, *, dry_run: bool
+) -> AutoPostOutcome:
+    """The group counterpart of the single-plan checks in `_decide_and_post`.
+
+    Same refusals, applied to every ticket in the group: a plan already live,
+    an empty plan, a plan comment the app did not write, grounding that moved,
+    and a merge newer than the plan on *any* member. No in-place regeneration
+    path: the watcher never regenerates, and a person's regeneration of a
+    group is a person's batch, which they post.
+    """
+    db = get_db()
+    plan_id = row["plan_id"]
+    members = [str(k).upper() for k in row.get("ticket_keys") or []]
+    others = [k for k in members if k != host]
+    group = f"group plan {plan_id} ({', '.join(members)})"
+
+    live = await plan_repository.list_live_plans_for_ticket(db, ticket_key=host)
+    live_batches = [p for run, p in live if len(run.ticket_keys or []) > 1]
+    if any(p.id == plan_id for p in live_batches):
+        return AutoPostOutcome(key, SKIPPED, SKIP_ALREADY_LIVE, f"{group} is already live on {host}", plan_id)
+    if live_batches:
+        # Posting would clear that plan's live mark (one live plan per slot)
+        # while its comment stays wherever it was posted.
+        return AutoPostOutcome(
+            key, SKIPPED, SKIP_COMMENT_EXISTS,
+            f"{host} is already covered by live batch plan {live_batches[0].id}; {group} not posted over it",
+            plan_id,
+        )
+    if not row.get("case_count"):
+        return AutoPostOutcome(key, SKIPPED, SKIP_EMPTY_PLAN, None, plan_id)
+
+    # post_batch deletes batch comments on the non-host tickets before writing
+    # their pointer, and adopts a pre-split batch comment on any of them. Both
+    # are right for a person re-posting their own batch, and wrong for an
+    # unattended post over a comment someone else put there.
+    for member in [host, *others]:
+        comments = await jira.get_comments(member)
+        foreign = [
+            str(c.get("id")) for c in comments
+            if _comment_marker_kind(c) in (PlanCommentKind.batch, PlanCommentKind.pointer)
+            or _is_legacy_batch_comment(c)
+        ]
+        if foreign:
+            return AutoPostOutcome(
+                key, SKIPPED, SKIP_COMMENT_EXISTS,
+                f"{member} already has a batch plan comment ({foreign[0]}); {group} not posted",
+                plan_id,
+            )
+
+    found = await plan_repository.get_plan_with_cases(db, plan_id=plan_id)
+    if found is None:
+        return AutoPostOutcome(key, FAILED, "plan_missing", f"plan {plan_id} not found", plan_id)
+    stored, _cases = found
+    body = json.loads(stored.body)
+    report = await recheck_pr_states(body, phase=PHASE_POST, created_at=stored.created_at)
+    if report["refuse"]:
+        return AutoPostOutcome(key, SKIPPED, SKIP_GROUNDING_MOVED, "; ".join(report["refuse"]), plan_id)
+    refreshed = {c["url"] for c in report["changes"]}
+
+    # Every member, not just the host: a PR merged into any of them after the
+    # plan was written leaves the plan describing code that moved.
+    for member in members:
+        serialized = plan_service.serialize_issue(await jira.get_issue(member))
+        problem = freshness_problem(serialized, stored.created_at, accounted_for=refreshed)
+        if problem:
+            action, reason, detail = problem
+            return AutoPostOutcome(key, action, reason, f"{member}: {detail}", plan_id)
+
+    if dry_run:
+        return AutoPostOutcome(
+            key, SKIPPED, "dry_run",
+            f"would post {group} on {host} with pointers on {', '.join(others)}", plan_id,
+        )
+    if report["modified"]:
+        await plan_repository.update_plan_body(db, plan_id=plan_id, body=json.dumps(body))
+    plan = {
+        **body,
+        "plan_id": stored.id,
+        "version": stored.version,
+        "created_at": stored.created_at.isoformat() if stored.created_at else None,
+    }
+    walkthrough = await uat_readiness.fetch_readiness(db, ticket_key=host)
+    text = await render_jira_text(plan, walkthrough)
+
+    result = await plan_posting.post_batch(
+        jira, plan_id=plan_id, comment_text=text, ticket_keys=members
+    )
+    posted_on = str(result.get("host_key") or host).upper()
+    host_result = result.get("host") or {}
+    parts = host_result.get("parts") or 1
+    posted_parts = host_result.get("posted_parts", parts)
+    if posted_parts < parts:
+        why = f" — {host_result['part_error']}" if host_result.get("part_error") else ""
+        return AutoPostOutcome(
+            key, FAILED, "partial",
+            f"only {posted_parts} of {parts} comments of {group} landed on {posted_on}{why}", plan_id,
+        )
+    if host_result.get("truncated"):
+        return AutoPostOutcome(key, FAILED, "truncated", f"{group} too long for Jira and cut short", plan_id)
+    if host_result.get("recorded") is False:
+        return AutoPostOutcome(
+            key, FAILED, "not_recorded",
+            f"{group} posted on {posted_on}, but {host_result.get('record_error')}", plan_id,
+        )
+    if result.get("pointer_errors"):
+        missing = ", ".join(e["issue_key"] for e in result["pointer_errors"])
+        return AutoPostOutcome(
+            key, FAILED, "pointer_failed",
+            f"{group} posted on {posted_on}, but the pointer to it did not land on {missing}", plan_id,
+        )
+    logger.info("auto-post: posted %s on %s", group, posted_on)
+    return AutoPostOutcome(
+        key, POSTED, POSTED_GROUP,
+        f"{group} posted on {posted_on}" + (f", pointers on {', '.join(others)}" if others else ""),
+        plan_id,
+    )
 
 
 def _version(v) -> str:

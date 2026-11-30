@@ -56,6 +56,28 @@ def team_jira_user_for_github_login(login: str) -> tuple[str, str] | None:
     return account_id, display_name
 
 
+def _issue_link_keys(issue_links) -> list[str]:
+    """Keys of every ticket in a raw ``issuelinks`` list, any link type, in order.
+
+    ``_get_linked_issues`` keeps only blocks/causes, and only five of each, for
+    the prompt. Grouping related tickets needs the rest ("relates to" is the
+    link teams actually use between a backend and a client ticket), so the
+    keys are read here, separately, and never reach the model.
+    """
+    keys: list[str] = []
+    for link in issue_links or []:
+        if not isinstance(link, dict):
+            continue
+        for side in ("inwardIssue", "outwardIssue"):
+            issue = link.get(side)
+            key = issue.get("key") if isinstance(issue, dict) else None
+            if isinstance(key, str) and key.strip():
+                key = key.strip().upper()
+                if key not in keys:
+                    keys.append(key)
+    return keys
+
+
 def is_blocked_bot_display_name(name: str | None) -> bool:
     """Return True if `name` matches a configured bot account (case-insensitive)."""
     if not name:
@@ -3324,6 +3346,7 @@ class JiraClient:
         *,
         within_hours: int,
         settle_minutes: int = 0,
+        within_minutes: int | None = None,
     ) -> list[str]:
         """Keys in `status_name` now that moved into it in the last `within_hours`.
 
@@ -3338,7 +3361,13 @@ class JiraClient:
         if not re.match(r"^[A-Z][A-Z0-9_]*$", project_key):
             raise ValueError(f"Invalid Jira project key: {project_key}")
         escaped = status_name.replace("\\", "\\\\").replace('"', '\\"')
-        hours = max(1, int(within_hours))
+        # `within_minutes`, when given, replaces the hour window: the watcher's
+        # related-ticket wait is measured in minutes.
+        window = (
+            f"{max(1, int(within_minutes))}m"
+            if within_minutes is not None
+            else f"{max(1, int(within_hours))}h"
+        )
         settle = (
             f'AND NOT status CHANGED TO "{escaped}" AFTER -{int(settle_minutes)}m '
             if settle_minutes > 0
@@ -3347,7 +3376,7 @@ class JiraClient:
         payload = {
             "jql": (
                 f'project = {project_key} AND status = "{escaped}" '
-                f'AND status CHANGED TO "{escaped}" AFTER -{hours}h '
+                f'AND status CHANGED TO "{escaped}" AFTER -{window} '
                 f"{settle}ORDER BY updated DESC"
             ),
             "fields": ["summary"],
@@ -3690,6 +3719,7 @@ class JiraClient:
         # These provide horizontal dependency context to complement parent hierarchy
         linked_issues = None
         issue_links = fields.get("issuelinks", [])
+        link_keys = _issue_link_keys(issue_links)
         if issue_links:
             linked_issues = await self._get_linked_issues(issue_links)
             if linked_issues:
@@ -3727,6 +3757,7 @@ class JiraClient:
             parent=parent_issue,
             children=children if children else None,
             linked_issues=linked_issues,
+            link_keys=link_keys or None,
             status=status_name,
             status_category=status_category,
             bounce_history=bounce_history if bounce_history else None,
@@ -4559,6 +4590,16 @@ class JiraClient:
 
     async def get_issue_status(self, issue_key: str) -> str | None:
         """Return the current status name of `issue_key`, or None if missing."""
+        return (await self._get_status_field(issue_key)).get("name")
+
+    async def get_issue_status_detail(self, issue_key: str) -> tuple[str | None, str | None]:
+        """`(status name, status category key)` — the key is "new",
+        "indeterminate" or "done", which a team's own status names are not."""
+        status = await self._get_status_field(issue_key)
+        category = status.get("statusCategory") or {}
+        return status.get("name"), (category.get("key") if isinstance(category, dict) else None)
+
+    async def _get_status_field(self, issue_key: str) -> dict:
         url = f"{self.base_url}/rest/api/3/issue/{issue_key}"
         params = {"fields": "status"}
         try:
@@ -4574,8 +4615,7 @@ class JiraClient:
             raise JiraAuthError(error_message, status_code=401, error_type=error_type)
         r.raise_for_status()
 
-        status_field = ((r.json().get("fields") or {}).get("status") or {})
-        return status_field.get("name")
+        return ((r.json().get("fields") or {}).get("status") or {})
 
     async def list_transitions(self, issue_key: str) -> list[dict]:
         """List available transitions from the issue's current status."""

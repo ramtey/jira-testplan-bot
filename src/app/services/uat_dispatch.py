@@ -141,7 +141,7 @@ async def claim(db: AsyncIOMotorDatabase, *, holder: dict, jira: JiraClient | No
             await uat_runs.cancel(db, run, reason=f"ticket moved to {status}")
             event(run, "cancelled", f"ticket moved to {status}")
             continue
-        live = await uat_runs._live_own_plan(db, run.ticket_key)
+        live = await uat_runs._live_run_plan(db, run.ticket_key)
         if live is None or live[1].id != run.plan_id:
             what = f"plan v{live[1].version} is live now" if live else "no plan is live"
             await uat_runs.cancel(db, run, reason=f"stale_plan: {what}", code="plan_changed")

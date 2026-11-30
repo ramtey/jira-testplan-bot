@@ -59,8 +59,18 @@ class _Harness:
         plan=None,
         generate_error=None,
         github_hold=None,
+        payloads=None,
+        serialized=None,
+        group_plan=None,
     ):
         self.queue = list(queue)
+        # Per-ticket overrides, for the related-ticket tests: a payload (PRs,
+        # parent) and the serialized extras (link_keys) for each key.
+        self.payloads = payloads or {}
+        self.serialized = serialized or {}
+        self.group_plan = group_plan
+        self.groups: list[list[str]] = []
+        self.noted: list[tuple[str, dict]] = []
         self.github_hold = github_hold
         self.screen = screen or {}
         self.payload = payload or _payload(pull_requests=[_merged_pr()])
@@ -84,6 +94,20 @@ class _Harness:
             self.triggers.append(kwargs.get("trigger"))
             return self.plan
 
+        async def _generate_multi(tickets, **kwargs):
+            if self.generate_error:
+                raise self.generate_error
+            keys = [t.ticket_key for t in tickets]
+            self.groups.append(keys)
+            self.triggers.append(kwargs.get("trigger"))
+            return self.group_plan or {
+                "ticket_keys": keys, "happy_path": [{"title": "t"}], "plan_id": 8,
+                "batch_host_key": keys[0],
+            }
+
+        async def _note(key, plan):
+            self.noted.append((key, plan))
+
         async def _hold():
             return self.github_hold
 
@@ -91,7 +115,15 @@ class _Harness:
             self.bug_lens_calls.append(payload["ticket_key"])
 
         def _prompt_payload(_serialized):
-            return {**self.payload, "ticket_key": _serialized["key"]}
+            key = _serialized["key"]
+            if key in self.payloads:
+                return {**self.payloads[key], "ticket_key": key}
+            # Each ticket its own PR by default: the same PR on two tickets
+            # makes them one piece of work, which these tests are not about.
+            dev = self.payload.get("development_info") or {}
+            prs = [{**pr, "url": f"{pr.get('url')}-{key}"} for pr in dev.get("pull_requests") or []]
+            return {**self.payload, "ticket_key": key,
+                    "development_info": {**dev, "pull_requests": prs}}
 
         self._patches = [
             patch.object(
@@ -107,10 +139,13 @@ class _Harness:
                 queue_watcher.plan_service,
                 "serialize_issue",
                 lambda issue: {"key": issue.key, "status": "Ready to Test",
-                               "status_category": "indeterminate"},
+                               "status_category": "indeterminate",
+                               **self.serialized.get(issue.key, {})},
             ),
             patch.object(queue_watcher.plan_service, "prompt_payload", _prompt_payload),
             patch.object(queue_watcher.plan_service, "generate_single", _generate),
+            patch.object(queue_watcher.plan_service, "generate_multi", _generate_multi),
+            patch.object(queue_watcher.auto_post, "note_watcher_plan", _note),
             patch.object(queue_watcher, "_dispatch_bug_lens", _bug_lens),
             patch.object(queue_watcher, "_github_hold_reason", _hold),
         ]
@@ -698,3 +733,362 @@ def test_quiet_log_has_one_line_per_skipped_ticket():
         "skipped SK-3211 no_source: generator found no PR — link it on the ticket or in a comment",
         "skipped SK-9 already_has_plan: already has a plan",
     ]
+
+
+# ---------------------------------------------------------------------------
+# Related tickets: one plan, whatever epic each sits under
+# ---------------------------------------------------------------------------
+
+
+def _related_payload(*urls, epic=None, issue_type="Story", title=None, parent=None):
+    p = _payload(
+        pull_requests=[{"url": u, "status": "MERGED", "title": title or "change"} for u in urls],
+        issue_type=issue_type,
+    )
+    if epic:
+        p["parent_info"] = {"key": epic, "issue_type": "Epic"}
+    if parent:
+        p["parent_info"] = {"key": parent, "issue_type": "Story"}
+    return p
+
+
+PR42 = "https://github.com/acme/api/pull/42"
+
+
+@pytest.fixture
+def grouping(monkeypatch):
+    monkeypatch.setattr(settings, "watch_group_related", True)
+    monkeypatch.setattr(settings, "watch_group_signals", "shared_pr,shared_branch,issue_link,parent_child")
+    monkeypatch.setattr(settings, "watch_group_max_tickets", 6)
+    # The sibling wait has its own tests; here nothing names a sibling anyway.
+    monkeypatch.setattr(settings, "watch_group_wait_minutes", 0)
+
+
+@pytest.mark.asyncio
+async def test_tickets_sharing_a_pr_under_different_epics_get_one_plan(grouping):
+    """The repeat failure: same PR, different epics, two plans and two passes."""
+    with _Harness(
+        queue=("SK-1", "SK-2"),
+        payloads={
+            "SK-1": _related_payload(PR42, epic="SK-100"),
+            "SK-2": _related_payload(PR42, epic="SK-200"),
+        },
+    ) as h:
+        result = await queue_watcher.sweep_once(projects=["SK"])
+    assert h.groups == [["SK-1", "SK-2"]]
+    assert h.generated == [], "no per-ticket plan beside the group plan"
+    assert h.triggers == ["watcher"]
+    assert [(o.ticket_key, o.action) for o in result.outcomes] == [
+        ("SK-1", "generated"), ("SK-2", "generated"),
+    ]
+    assert all("one plan for SK-1, SK-2" in o.detail and "hosted on SK-1" in o.detail
+               for o in result.outcomes)
+    # Posted once, through the host, not once per member.
+    assert [k for k, _ in h.noted] == ["SK-1"]
+
+
+@pytest.mark.asyncio
+async def test_tickets_linked_across_epics_get_one_plan(grouping):
+    with _Harness(
+        queue=("SK-1", "SK-2"),
+        payloads={
+            "SK-1": _related_payload("https://github.com/acme/api/pull/1", epic="SK-100"),
+            "SK-2": _related_payload("https://github.com/acme/app/pull/2", epic="SK-200"),
+        },
+        serialized={"SK-2": {"link_keys": ["SK-1"]}},
+    ) as h:
+        await queue_watcher.sweep_once(projects=["SK"])
+    assert h.groups == [["SK-1", "SK-2"]]
+    assert h.generated == []
+
+
+@pytest.mark.asyncio
+async def test_related_tickets_under_the_same_epic_get_one_plan(grouping):
+    with _Harness(
+        queue=("SK-1", "SK-2"),
+        payloads={
+            "SK-1": _related_payload(PR42, epic="SK-100"),
+            "SK-2": _related_payload(PR42, epic="SK-100"),
+        },
+    ) as h:
+        await queue_watcher.sweep_once(projects=["SK"])
+    assert h.groups == [["SK-1", "SK-2"]]
+
+
+@pytest.mark.asyncio
+async def test_unrelated_tickets_under_the_same_epic_stay_separate(grouping):
+    with _Harness(
+        queue=("SK-1", "SK-2"),
+        payloads={
+            "SK-1": _related_payload("https://github.com/acme/api/pull/1", epic="SK-100"),
+            "SK-2": _related_payload("https://github.com/acme/api/pull/2", epic="SK-100"),
+        },
+    ) as h:
+        await queue_watcher.sweep_once(projects=["SK"])
+    assert h.groups == []
+    assert h.generated == ["SK-1", "SK-2"]
+
+
+@pytest.mark.asyncio
+async def test_a_mixed_queue_groups_only_what_is_related(grouping):
+    with _Harness(
+        queue=("SK-1", "SK-2", "SK-3"),
+        payloads={
+            "SK-1": _related_payload(PR42),
+            "SK-2": _related_payload("https://github.com/acme/web/pull/7"),
+            "SK-3": _related_payload(PR42),
+        },
+    ) as h:
+        result = await queue_watcher.sweep_once(projects=["SK"])
+    assert h.groups == [["SK-1", "SK-3"]]
+    assert h.generated == ["SK-2"]
+    assert "one plan for" not in next(o.detail for o in result.outcomes if o.ticket_key == "SK-2")
+
+
+@pytest.mark.asyncio
+async def test_a_group_counts_once_against_the_cap(grouping):
+    with _Harness(
+        queue=("SK-1", "SK-2", "SK-3", "SK-4"),
+        payloads={
+            "SK-1": _related_payload(PR42),
+            "SK-2": _related_payload(PR42),
+            "SK-3": _related_payload("https://github.com/acme/api/pull/3"),
+            "SK-4": _related_payload("https://github.com/acme/api/pull/4"),
+        },
+    ) as h:
+        result = await queue_watcher.sweep_once(projects=["SK"], max_per_cycle=2)
+    assert h.groups == [["SK-1", "SK-2"]]
+    assert h.generated == ["SK-3"]
+    assert _reasons(result)["SK-4"] == queue_watcher.SKIP_CAP_REACHED
+
+
+@pytest.mark.asyncio
+async def test_a_capped_group_is_held_whole_never_split(grouping):
+    with _Harness(
+        queue=("SK-1", "SK-2", "SK-3"),
+        payloads={
+            "SK-1": _related_payload("https://github.com/acme/api/pull/1"),
+            "SK-2": _related_payload(PR42),
+            "SK-3": _related_payload(PR42),
+        },
+    ) as h:
+        result = await queue_watcher.sweep_once(projects=["SK"], max_per_cycle=1)
+    assert h.generated == ["SK-1"] and h.groups == []
+    assert _reasons(result)["SK-2"] == _reasons(result)["SK-3"] == queue_watcher.SKIP_CAP_REACHED
+
+
+@pytest.mark.asyncio
+async def test_a_ticket_that_already_has_a_plan_is_never_pulled_into_a_group(grouping):
+    """Never regenerate unattended, a group plan included."""
+    with _Harness(
+        queue=("SK-1", "SK-2"),
+        screen={"SK-1": queue_watcher.SKIP_ALREADY_PLANNED},
+        payloads={"SK-1": _related_payload(PR42), "SK-2": _related_payload(PR42)},
+    ) as h:
+        result = await queue_watcher.sweep_once(projects=["SK"])
+    assert h.groups == []
+    assert h.generated == ["SK-2"]
+    assert _reasons(result)["SK-1"] == queue_watcher.SKIP_ALREADY_PLANNED
+
+
+@pytest.mark.asyncio
+async def test_an_epic_in_the_queue_is_skipped_not_grouped(grouping):
+    with _Harness(
+        queue=("SK-100", "SK-1"),
+        payloads={
+            "SK-100": _related_payload(PR42, issue_type="Epic"),
+            "SK-1": _related_payload(PR42),
+        },
+    ) as h:
+        result = await queue_watcher.sweep_once(projects=["SK"])
+    assert h.groups == []
+    assert h.generated == ["SK-1"]
+    assert _reasons(result)["SK-100"] == queue_watcher.SKIP_NON_TESTABLE
+
+
+@pytest.mark.asyncio
+async def test_a_component_too_big_to_merge_is_planned_ticket_by_ticket(grouping, monkeypatch):
+    monkeypatch.setattr(settings, "watch_group_max_tickets", 2)
+    with _Harness(
+        queue=("SK-1", "SK-2", "SK-3"),
+        payloads={k: _related_payload(PR42) for k in ("SK-1", "SK-2", "SK-3")},
+    ) as h:
+        result = await queue_watcher.sweep_once(projects=["SK"])
+    assert h.groups == []
+    assert h.generated == ["SK-1", "SK-2", "SK-3"]
+    assert all("planned alone" in o.detail for o in result.outcomes)
+
+
+@pytest.mark.asyncio
+async def test_grouping_switched_off_plans_every_ticket_alone(grouping, monkeypatch):
+    monkeypatch.setattr(settings, "watch_group_related", False)
+    with _Harness(
+        queue=("SK-1", "SK-2"),
+        payloads={"SK-1": _related_payload(PR42), "SK-2": _related_payload(PR42)},
+    ) as h:
+        await queue_watcher.sweep_once(projects=["SK"])
+    assert h.groups == []
+    assert h.generated == ["SK-1", "SK-2"]
+
+
+@pytest.mark.asyncio
+async def test_a_dry_run_names_the_group_and_never_reaches_the_llm(grouping):
+    with _Harness(
+        queue=("SK-1", "SK-2"),
+        payloads={"SK-1": _related_payload(PR42), "SK-2": _related_payload(PR42)},
+    ) as h:
+        result = await queue_watcher.sweep_once(projects=["SK"], dry_run=True)
+    assert h.groups == [] and h.generated == [] and h.noted == []
+    assert [o.reason for o in result.outcomes] == ["dry_run", "dry_run"]
+    assert all("one plan for SK-1, SK-2" in o.detail for o in result.outcomes)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_group_fails_every_member_and_says_which_group(grouping):
+    with _Harness(
+        queue=("SK-1", "SK-2"),
+        payloads={"SK-1": _related_payload(PR42), "SK-2": _related_payload(PR42)},
+        generate_error=RuntimeError("model exploded"),
+    ) as h:
+        result = await queue_watcher.sweep_once(projects=["SK"])
+    assert [(o.action, o.reason) for o in result.outcomes] == [("failed", "generate_failed")] * 2
+    assert all("one plan for SK-1, SK-2" in o.detail and "model exploded" in o.detail
+               for o in result.outcomes)
+    assert h.noted == []
+
+
+@pytest.mark.asyncio
+async def test_a_group_the_generator_refuses_is_a_skip_for_every_member(grouping):
+    with _Harness(
+        queue=("SK-1", "SK-2"),
+        payloads={"SK-1": _related_payload(PR42), "SK-2": _related_payload(PR42)},
+        group_plan={"no_source": True, "happy_path": []},
+    ) as h:
+        result = await queue_watcher.sweep_once(projects=["SK"])
+    assert _reasons(result) == {"SK-1": queue_watcher.SKIP_NO_SOURCE, "SK-2": queue_watcher.SKIP_NO_SOURCE}
+    assert h.noted == []
+
+
+@pytest.mark.asyncio
+async def test_a_bug_in_a_group_still_gets_bug_lens(grouping):
+    with _Harness(
+        queue=("SK-1", "SK-2"),
+        payloads={"SK-1": _related_payload(PR42), "SK-2": _related_payload(PR42, issue_type="Bug")},
+    ) as h:
+        await queue_watcher.sweep_once(projects=["SK"])
+    assert h.bug_lens_calls == ["SK-2"]
+
+
+@pytest.mark.asyncio
+async def test_the_group_is_posted_through_its_recorded_host(grouping):
+    with _Harness(
+        queue=("SK-1", "SK-2"),
+        payloads={"SK-1": _related_payload(PR42), "SK-2": _related_payload(PR42)},
+        group_plan={"happy_path": [{"title": "t"}], "plan_id": 8, "batch_host_key": "SK-2"},
+    ) as h:
+        await queue_watcher.sweep_once(projects=["SK"])
+    assert [k for k, _ in h.noted] == ["SK-2"]
+
+
+# A sibling named by the PR that has not reached the queue yet --------------
+
+
+class _Siblings:
+    """Patches what `_hold_for_pending_siblings` reads: the sibling's plan and
+    status, and which queued tickets entered the queue recently."""
+
+    def __init__(self, *, has_plan=False, status=("In Progress", "indeterminate"),
+                 recent=("SK-1",), status_error=None):
+        self.status_reads: list[str] = []
+        self.has_plan = has_plan
+        self.status = status
+        self.recent = list(recent)
+        self.status_error = status_error
+
+    def __enter__(self):
+        async def _detail(_self, key):
+            self.status_reads.append(key)
+            if self.status_error:
+                raise self.status_error
+            return self.status
+
+        async def _recent(_self, project_key, status_name, **kw):
+            return self.recent
+
+        self._patches = [
+            patch.object(queue_watcher, "get_db", noop_get_db),
+            patch.object(queue_watcher.plan_repository, "has_successful_test_plan",
+                         AsyncMock(return_value=self.has_plan)),
+            patch.object(queue_watcher.JiraClient, "get_issue_status_detail", _detail),
+            patch.object(queue_watcher.JiraClient, "search_keys_entered_status", _recent),
+        ]
+        for p in self._patches:
+            p.start()
+        return self
+
+    def __exit__(self, *exc):
+        for p in self._patches:
+            p.stop()
+        return False
+
+
+def _names_sibling():
+    return {"SK-1": _related_payload(PR42, title="SK-1 SK-2: fix the order totals")}
+
+
+@pytest.mark.asyncio
+async def test_a_ticket_waits_for_a_sibling_its_pr_names_that_is_on_its_way(grouping, monkeypatch):
+    """SK-1 and SK-2 share a PR; SK-1 reached the queue first. Planned now,
+    SK-1 gets a plan of its own and SK-2 another on a later sweep."""
+    monkeypatch.setattr(settings, "watch_group_wait_minutes", 60)
+    with _Harness(payloads=_names_sibling()) as h, _Siblings() as s:
+        result = await queue_watcher.sweep_once(projects=["SK"])
+    assert h.generated == [] and h.groups == []
+    assert _reasons(result) == {"SK-1": queue_watcher.SKIP_AWAITING_RELATED}
+    assert "SK-2 (In Progress)" in result.outcomes[0].detail
+    assert s.status_reads == ["SK-2"]
+
+
+@pytest.mark.asyncio
+async def test_the_wait_ends_and_the_ticket_is_planned_alone(grouping, monkeypatch):
+    monkeypatch.setattr(settings, "watch_group_wait_minutes", 60)
+    with _Harness(payloads=_names_sibling()) as h, _Siblings(recent=()):
+        await queue_watcher.sweep_once(projects=["SK"])
+    assert h.generated == ["SK-1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "siblings",
+    [
+        {"has_plan": True},  # already planned: nothing to plan it with
+        {"status": ("Done", "done")},
+        {"status": ("In Testing", "indeterminate")},  # past the queue already
+        {"status_error": RuntimeError("jira down")},  # never wait on an error
+    ],
+)
+async def test_no_wait_for_a_sibling_that_is_not_coming(grouping, monkeypatch, siblings):
+    monkeypatch.setattr(settings, "watch_group_wait_minutes", 60)
+    with _Harness(payloads=_names_sibling()) as h, _Siblings(**siblings):
+        await queue_watcher.sweep_once(projects=["SK"])
+    assert h.generated == ["SK-1"]
+
+
+@pytest.mark.asyncio
+async def test_a_sibling_already_in_the_queue_is_grouped_not_waited_for(grouping, monkeypatch):
+    monkeypatch.setattr(settings, "watch_group_wait_minutes", 60)
+    with _Harness(
+        queue=("SK-1", "SK-2"),
+        payloads={**_names_sibling(), "SK-2": _related_payload(PR42)},
+    ) as h, _Siblings() as s:
+        await queue_watcher.sweep_once(projects=["SK"])
+    assert h.groups == [["SK-1", "SK-2"]]
+    assert s.status_reads == []
+
+
+@pytest.mark.asyncio
+async def test_the_wait_switched_off_reads_nothing(grouping):
+    with _Harness(payloads=_names_sibling()) as h, _Siblings() as s:
+        await queue_watcher.sweep_once(projects=["SK"])
+    assert h.generated == ["SK-1"]
+    assert s.status_reads == []

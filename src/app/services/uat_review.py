@@ -31,7 +31,7 @@ from ..db.models.uat_run import UatRun
 from ..jira_client import JiraClient
 from ..repositories import case_result_repository, plan_repository, uat_run_repository
 from . import uat_video
-from .uat_runs import RunRefused, _live_own_plan, _record, latest_by_case, run_view
+from .uat_runs import RunRefused, _live_run_plan, _record, latest_by_case, run_view
 
 logger = logging.getLogger(__name__)
 
@@ -91,7 +91,7 @@ def _media(run: UatRun) -> dict:
 
 
 async def _plan_live(db, run: UatRun) -> dict:
-    found = await _live_own_plan(db, run.ticket_key)
+    found = await _live_run_plan(db, run.ticket_key)
     if found is None:
         return {"live": False, "live_plan_id": None, "live_plan_version": None}
     _row, plan = found

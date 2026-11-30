@@ -38,6 +38,7 @@ from ..db.models.uat_run import NOT_RUN_CODES, RERUNNABLE_CODES, UatRun
 from ..jira_client import JiraClient
 from ..repositories import case_result_repository, plan_repository, uat_run_repository
 from . import progress_key as progress_key_service
+from . import related_tickets
 
 logger = logging.getLogger(__name__)
 
@@ -231,9 +232,47 @@ def route_cases(cases: list[dict], targets: list[dict], builds: list[dict],
 # ---------------------------------------------------------------------------
 
 
-async def _live_own_plan(db, ticket_key: str):
-    live = await plan_repository.list_live_plans_for_ticket(db, ticket_key=ticket_key)
-    return next(((r, p) for r, p in live if len(r.ticket_keys or []) == 1), None)
+async def _live_run_plan(db, ticket_key: str):
+    """`(run, plan)` a UAT run of `ticket_key` runs, or None.
+
+    The ticket's own live plan; failing that, a live watcher group plan the
+    ticket hosts (``related_tickets.is_watcher_group``), so related tickets
+    planned together are also tested in one run, on the host. A batch a
+    person put together is not picked up here: whether it replaces each
+    ticket's own testing is their call.
+    """
+    key = ticket_key.upper()
+    live = await plan_repository.list_live_plans_for_ticket(db, ticket_key=key)
+    own = next(((r, p) for r, p in live if len(r.ticket_keys or []) == 1), None)
+    if own is not None:
+        return own
+    return next(
+        ((r, p) for r, p in live
+         if related_tickets.is_watcher_group(r) and str(r.batch_host_key).upper() == key),
+        None,
+    )
+
+
+async def _refuse_without_live_plan(db, key: str) -> None:
+    """Raise the reason `key` has no run of its own to start.
+
+    A member of a watcher group whose plan is hosted on another ticket is
+    tested in the host's run: ``covered_by_group``, not a failure. Anything
+    else is still waiting for its plan to be posted.
+    """
+    live = await plan_repository.list_live_plans_for_ticket(db, ticket_key=key)
+    group = next(((r, p) for r, p in live if related_tickets.is_watcher_group(r)), None)
+    if group is not None:
+        run_row, plan = group
+        host = str(run_row.batch_host_key).upper()
+        raise RunRefused(
+            "covered_by_group",
+            f"{key} is tested in {host}'s run: group plan {plan.id} "
+            f"({', '.join(run_row.ticket_keys)}) is hosted there",
+            host_key=host,
+        )
+    raise RunRefused("waiting_for_plan_post",
+                     f"{key} has no plan of its own live in the tracker; post one first")
 
 
 async def queue_run(db: AsyncIOMotorDatabase, *, ticket_key: str, trigger: str = "sweep",
@@ -248,10 +287,9 @@ async def queue_run(db: AsyncIOMotorDatabase, *, ticket_key: str, trigger: str =
     review are superseded: the ticket has one review, the newest run's.
     """
     key = ticket_key.upper()
-    found = await _live_own_plan(db, key)
+    found = await _live_run_plan(db, key)
     if found is None:
-        raise RunRefused("waiting_for_plan_post",
-                         f"{key} has no plan of its own live in the tracker; post one first")
+        await _refuse_without_live_plan(db, key)
     run_row, plan = found
     prior = await db[UatRun.__collection__].find_one(
         {"ticket_key": key, "plan_id": plan.id, "status": {"$ne": "cancelled"}})
@@ -281,6 +319,10 @@ async def _create(db, key, run_row, plan, *, trigger, dry_run, budget_usd, statu
         ticket_key=key, plan_id=plan.id, plan_version=plan.version,
         progress_key=progress_key_service.build_progress_key(list(run_row.ticket_keys or []), plan.body),
         trigger=trigger, dry_run=dry_run, budget_usd=budget_usd, status=status,
+        covered_keys=(
+            [str(k).upper() for k in run_row.ticket_keys]
+            if related_tickets.is_watcher_group(run_row) else []
+        ),
     )
     try:
         run = await uat_run_repository.create(db, run)
@@ -307,10 +349,9 @@ async def start_run(db: AsyncIOMotorDatabase, *, ticket_key: str, trigger: str =
     run is active, or when the ticket cannot be read.
     """
     key = ticket_key.upper()
-    found = await _live_own_plan(db, key)
+    found = await _live_run_plan(db, key)
     if found is None:
-        raise RunRefused("waiting_for_plan_post",
-                         f"{key} has no plan of its own live in the tracker; post one first")
+        await _refuse_without_live_plan(db, key)
     run_row, plan = found
     existing = await uat_run_repository.active_for_ticket(db, ticket_key=key)
     if existing is not None:
@@ -605,7 +646,7 @@ async def should_continue(db: AsyncIOMotorDatabase, run: UatRun, *,
         return {"continue": False, "reason": run.status_reason or run.status, "checks": {}}
     checks: dict[str, Any] = {}
     try:
-        found = await _live_own_plan(db, run.ticket_key)
+        found = await _live_run_plan(db, run.ticket_key)
         live_id = found[1].id if found else None
         checks["plan_live"] = live_id == run.plan_id
         if live_id != run.plan_id:

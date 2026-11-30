@@ -59,17 +59,17 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .. import watch_schedule
-from ..config import settings
+from ..config import NON_TESTABLE_ISSUE_TYPES, settings
 from ..db.mongo import get_db
 from ..jira_client import JiraAuthError, JiraClient, JiraConnectionError
-from ..models import GenerateTestPlanRequest
+from ..models import GenerateTestPlanRequest, TicketInput
 from ..repositories import (
     plan_repository,
     ticket_hold_repository,
     watcher_heartbeat_repository,
 )
 from ..source_grounding import PR_STATE_MERGED, classify_pr_state
-from . import auto_post, plan_service
+from . import auto_post, plan_service, related_tickets
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +89,10 @@ SKIP_CAP_REACHED = "cycle_cap_reached"
 # GitHub refuses the bot (IP allow list, revoked token): a plan written now
 # would have no code. Nothing is recorded, so the next sweep retries it.
 SKIP_GITHUB_UNREADABLE = "github_unreadable"
+# Held for a sibling its merged PR names that has not reached the queue yet,
+# so the two are planned together (`_hold_for_pending_siblings`). Bounded by
+# WATCH_GROUP_WAIT_MINUTES; nothing is recorded, so the next sweep re-checks.
+SKIP_AWAITING_RELATED = "awaiting_related"
 
 
 @dataclass
@@ -251,6 +255,32 @@ async def _dispatch_bug_lens(payload: dict, serialized: dict) -> None:
         )
 
 
+@dataclass
+class _Candidate:
+    """A queued ticket that passed every per-ticket guard and may be planned."""
+
+    key: str
+    payload: dict
+    serialized: dict
+
+    @property
+    def view(self) -> dict:
+        """What `related_tickets` reads: the generate payload plus link keys."""
+        return {**self.payload, "link_keys": self.serialized.get("link_keys") or []}
+
+
+def _case_count(plan: dict) -> int:
+    return sum(
+        len(plan.get(section) or [])
+        for section in (
+            "happy_path",
+            "edge_cases",
+            "integration_tests",
+            "security_negative_tests",
+        )
+    )
+
+
 async def sweep_once(
     *,
     projects: list[str] | None = None,
@@ -263,6 +293,11 @@ async def sweep_once(
     With ``dry_run`` every guard still runs — the sweep just stops short of
     the LLM call, so the reported skips and the would-be generations are the
     same ones a real run would produce.
+
+    Three phases. Every ticket is screened and fetched first; then related
+    tickets are grouped (``related_tickets``), so tickets that are one piece
+    of work get one multi-ticket plan whatever epic each sits under; then each
+    group is generated. A group counts once against the per-sweep cap.
     """
     projects = projects or watched_projects()
     status_name = status_name or settings.watch_status
@@ -284,7 +319,6 @@ async def sweep_once(
             logger.exception("watcher: unexpected error reading %s queue", project_key)
 
     result.scanned = len(queue)
-    generated = 0
 
     # One probe per sweep, before any ticket: a plan written while GitHub
     # refuses the bot reads no code and is worse than a plan written five
@@ -298,8 +332,17 @@ async def sweep_once(
             )
         return result
 
+    grouping = settings.watch_group_related
+    signals = related_tickets.parse_signals(settings.watch_group_signals) if grouping else ()
+    max_group = max(1, settings.watch_group_max_tickets)
+    # Grouping needs the related tickets fetched before anything is planned,
+    # so more than `cap` tickets are fetched — but not the whole board: a
+    # group is at most `max_group` tickets, so this many fill the cap.
+    fetch_budget = cap * max_group if grouping else cap
+    candidates: list[_Candidate] = []
+
     for ticket_key in queue:
-        if generated >= cap:
+        if len(candidates) >= fetch_budget:
             result.outcomes.append(
                 TicketOutcome(ticket_key, "skipped", SKIP_CAP_REACHED)
             )
@@ -341,69 +384,263 @@ async def sweep_once(
             )
             continue
 
-        if dry_run:
-            result.outcomes.append(
-                TicketOutcome(ticket_key, "generated", "dry_run", payload["summary"])
-            )
-            generated += 1
-            continue
-
-        try:
-            plan = await plan_service.generate_single(
-                GenerateTestPlanRequest(**payload), trigger="watcher"
-            )
-        except plan_service.NonTestableIssueError:
+        # Checked here, not left to the generator, so an epic sitting in the
+        # queue is never pulled into a group and fails the whole group's run.
+        if payload.get("issue_type") in NON_TESTABLE_ISSUE_TYPES:
             result.outcomes.append(
                 TicketOutcome(ticket_key, "skipped", SKIP_NON_TESTABLE)
             )
             continue
-        except Exception as e:
-            result.outcomes.append(
-                TicketOutcome(ticket_key, "failed", "generate_failed", str(e))
-            )
-            logger.exception("watcher: generation failed for %s", ticket_key)
-            continue
 
-        # The generator found no merged or open PR and declined to write a
-        # plan. Reporting that as "generated, 0 cases" would read as a
-        # degraded plan; it is a deliberate refusal, and the sweep summary
-        # should say so.
-        if plan.get("no_source"):
-            result.outcomes.append(
-                TicketOutcome(ticket_key, "skipped", SKIP_NO_SOURCE)
-            )
-            continue
+        candidates.append(_Candidate(ticket_key, payload, serialized))
 
-        case_count = sum(
-            len(plan.get(section) or [])
-            for section in (
-                "happy_path",
-                "edge_cases",
-                "integration_tests",
-                "security_negative_tests",
-            )
+    by_key = {c.key.upper(): c for c in candidates}
+    if grouping:
+        groups = related_tickets.group_related(
+            [c.key for c in candidates],
+            {k: c.view for k, c in by_key.items()},
+            signals=signals,
+            max_size=max_group,
         )
-        result.outcomes.append(
-            TicketOutcome(
-                ticket_key,
-                "generated",
-                detail=f"{case_count} cases, plan {plan.get('plan_id', '?')}",
-            )
+        groups = await _hold_for_pending_siblings(
+            groups, by_key, queue=queue, projects=projects,
+            status_name=status_name, jira=jira, result=result,
         )
-        generated += 1
-        logger.info("watcher: generated plan for %s (%d cases)", ticket_key, case_count)
-        await auto_post.note_watcher_plan(ticket_key, plan)
+    else:
+        groups = [related_tickets.TicketGroup([c.key.upper()]) for c in candidates]
 
-        # Bugs get their analysis queued up too, so the tester finds both
-        # waiting rather than kicking off Bug Lens by hand after reading.
-        if (payload.get("issue_type") or "").lower() == "bug":
-            await _dispatch_bug_lens(payload, serialized)
+    generated = 0
+    for group in groups:
+        members = [by_key[k] for k in group.keys]
+        if generated >= cap:
+            for c in members:
+                result.outcomes.append(
+                    TicketOutcome(c.key, "skipped", SKIP_CAP_REACHED)
+                )
+            continue
+        if group.is_group:
+            made = await _generate_group(group, members, result, dry_run=dry_run)
+        else:
+            made = await _generate_one(members[0], result, dry_run=dry_run, group=group)
+        generated += int(made)
 
     # A dry run shows what a sweep would do and has no side effects, so it
     # neither alerts nor touches the alert state a real sweep dedupes on.
     if not dry_run:
         alert_no_pr_tickets(result)
     return result
+
+
+async def _generate_one(
+    c: _Candidate, result: SweepResult, *, dry_run: bool,
+    group: related_tickets.TicketGroup | None = None,
+) -> bool:
+    """Plan one ticket on its own. True when a plan was (or would be) made."""
+    ticket_key, payload, serialized = c.key, c.payload, c.serialized
+    # A ticket left alone only because its related component was too big to
+    # merge says so, rather than looking like nothing was related to it.
+    note = None
+    if group is not None and group.oversized_component:
+        note = (
+            f"related to {group.oversized_component - 1} other queued tickets, more than "
+            f"WATCH_GROUP_MAX_TICKETS={settings.watch_group_max_tickets}; planned alone"
+        )
+
+    if dry_run:
+        detail = payload["summary"] + (f" ({note})" if note else "")
+        result.outcomes.append(TicketOutcome(ticket_key, "generated", "dry_run", detail))
+        return True
+
+    try:
+        plan = await plan_service.generate_single(
+            GenerateTestPlanRequest(**payload), trigger=related_tickets.WATCHER_TRIGGER
+        )
+    except plan_service.NonTestableIssueError:
+        result.outcomes.append(
+            TicketOutcome(ticket_key, "skipped", SKIP_NON_TESTABLE)
+        )
+        return False
+    except Exception as e:
+        result.outcomes.append(
+            TicketOutcome(ticket_key, "failed", "generate_failed", str(e))
+        )
+        logger.exception("watcher: generation failed for %s", ticket_key)
+        return False
+
+    # The generator found no merged or open PR and declined to write a
+    # plan. Reporting that as "generated, 0 cases" would read as a
+    # degraded plan; it is a deliberate refusal, and the sweep summary
+    # should say so.
+    if plan.get("no_source"):
+        result.outcomes.append(
+            TicketOutcome(ticket_key, "skipped", SKIP_NO_SOURCE)
+        )
+        return False
+
+    case_count = _case_count(plan)
+    detail = f"{case_count} cases, plan {plan.get('plan_id', '?')}"
+    result.outcomes.append(
+        TicketOutcome(ticket_key, "generated", detail=detail + (f"; {note}" if note else ""))
+    )
+    logger.info("watcher: generated plan for %s (%d cases)", ticket_key, case_count)
+    await auto_post.note_watcher_plan(ticket_key, plan)
+
+    # Bugs get their analysis queued up too, so the tester finds both
+    # waiting rather than kicking off Bug Lens by hand after reading.
+    if (payload.get("issue_type") or "").lower() == "bug":
+        await _dispatch_bug_lens(payload, serialized)
+    return True
+
+
+async def _generate_group(
+    group: related_tickets.TicketGroup, members: list[_Candidate], result: SweepResult,
+    *, dry_run: bool,
+) -> bool:
+    """One plan for a group of related tickets. True when it was (or would be) made.
+
+    The plan is a multi-ticket plan (`generate_multi`): one host ticket
+    carries it, the others get a pointer when it is posted, and the UAT run is
+    queued on the host only. Recorded with the watcher's trigger, which is
+    what marks it as a group the bot formed (`related_tickets.is_watcher_group`)
+    and so lets auto-post and UAT pick it up unattended.
+    """
+    keys = [c.key for c in members]
+    why = group.why()
+    together = f"one plan for {', '.join(keys)} ({why})"
+    if dry_run:
+        for c in members:
+            result.outcomes.append(TicketOutcome(
+                c.key, "generated", "dry_run", f"{c.payload['summary']} — {together}",
+            ))
+        return True
+
+    try:
+        plan = await plan_service.generate_multi(
+            [TicketInput(**c.payload) for c in members],
+            trigger=related_tickets.WATCHER_TRIGGER,
+        )
+    except plan_service.NonTestableIssueError as e:
+        for c in members:
+            result.outcomes.append(TicketOutcome(c.key, "skipped", SKIP_NON_TESTABLE, str(e)))
+        return False
+    except Exception as e:
+        for c in members:
+            result.outcomes.append(
+                TicketOutcome(c.key, "failed", "generate_failed", f"{together}: {e}")
+            )
+        logger.exception("watcher: group generation failed for %s", keys)
+        return False
+
+    if plan.get("no_source"):
+        for c in members:
+            result.outcomes.append(TicketOutcome(c.key, "skipped", SKIP_NO_SOURCE, together))
+        return False
+
+    case_count = _case_count(plan)
+    host = (plan.get("batch_host_key") or keys[0]).upper()
+    detail = f"{case_count} cases, plan {plan.get('plan_id', '?')}, {together}; hosted on {host}"
+    for c in members:
+        result.outcomes.append(TicketOutcome(c.key, "generated", detail=detail))
+    logger.info("watcher: generated %s (%d cases)", together, case_count)
+    # Posted (with AUTO_POST_ON_QUEUE) through the host: auto-post resolves a
+    # group plan to its host from any member, and one call is one post.
+    await auto_post.note_watcher_plan(host, plan)
+
+    for c in members:
+        if (c.payload.get("issue_type") or "").lower() == "bug":
+            await _dispatch_bug_lens(c.payload, c.serialized)
+    return True
+
+
+async def _hold_for_pending_siblings(
+    groups: list[related_tickets.TicketGroup],
+    by_key: dict[str, _Candidate],
+    *,
+    queue: list[str],
+    projects: list[str],
+    status_name: str,
+    jira: JiraClient,
+    result: SweepResult,
+) -> list[related_tickets.TicketGroup]:
+    """Hold back groups whose merged PR names a ticket that is still on its way.
+
+    The case same-sweep grouping cannot see: one PR fixes SK-1 and SK-2, SK-1
+    reaches the queue at 10:00 and SK-2 at 10:20. Planned on the 10:05 sweep,
+    SK-1 gets a plan of its own, and SK-2 one of its own after it — the
+    duplicate this module exists to stop. So a group waits while a ticket its
+    PRs name (``related_tickets.mentioned_keys``) has no plan and has not
+    reached the queue, for at most WATCH_GROUP_WAIT_MINUTES after the group's
+    tickets entered the queue. After that it is planned without the sibling.
+
+    Never waits on an error: a sibling whose status cannot be read, or a
+    queue-entry time that cannot be read, plans now, as before this existed.
+    """
+    wait = settings.watch_group_wait_minutes
+    if wait <= 0:
+        return groups
+    in_queue = {k.upper() for k in queue}
+    recent: set[str] | None = None
+    kept: list[related_tickets.TicketGroup] = []
+    for group in groups:
+        siblings: set[str] = set()
+        for k in group.keys:
+            siblings |= related_tickets.mentioned_keys(k, by_key[k].view, projects)
+        siblings -= in_queue
+        pending: list[str] = []
+        for sib in sorted(siblings):
+            try:
+                if await plan_repository.has_successful_test_plan(get_db(), ticket_key=sib):
+                    continue
+                name, category = await jira.get_issue_status_detail(sib)
+            except Exception:
+                logger.warning("watcher: could not read %s, a ticket named by %s's PR",
+                               sib, group.keys, exc_info=True)
+                continue
+            if _is_on_its_way(name, category, status_name):
+                pending.append(f"{sib} ({name})")
+        if not pending:
+            kept.append(group)
+            continue
+        if recent is None:
+            recent = await _recently_queued(projects, status_name, wait, jira=jira)
+        if not any(k in recent for k in group.keys):
+            kept.append(group)
+            continue
+        detail = (
+            f"waiting for {', '.join(pending)}, named by the same merged PR, so they are "
+            f"planned together; planned without it once {wait} min in the queue have passed"
+        )
+        for k in group.keys:
+            result.outcomes.append(TicketOutcome(by_key[k].key, "skipped", SKIP_AWAITING_RELATED, detail))
+    return kept
+
+
+def _is_on_its_way(name: str | None, category: str | None, queue_status: str) -> bool:
+    """Whether a ticket is still before the QA queue: not done, not in the
+    queue, not already past it into a posting status."""
+    if not name or (category or "").lower() == "done":
+        return False
+    past = {queue_status.lower(), *(s.lower() for s in auto_post.posting_statuses())}
+    return name.strip().lower() not in past
+
+
+async def _recently_queued(
+    projects: list[str], status_name: str, minutes: int, *, jira: JiraClient
+) -> set[str]:
+    """Keys that entered the queue within `minutes`. Empty when Jira cannot
+    say, which makes nothing wait."""
+    keys: set[str] = set()
+    for project_key in projects:
+        try:
+            found = await jira.search_keys_entered_status(
+                project_key, status_name, within_hours=1, within_minutes=minutes
+            )
+        except Exception:
+            logger.warning("watcher: could not read recent %s queue entries", project_key,
+                           exc_info=True)
+            continue
+        keys.update(k.upper() for k in found)
+    return keys
 
 
 # No-PR alerts. A ticket the watcher refuses for want of a PR is skipped on
@@ -589,7 +826,9 @@ async def _queue_uat_run(key: str, status_name: str, result: AutoPostSweepResult
                                        ticket_status=status_name,
                                        budget_usd=settings.uat_run_budget_usd)
     except uat_runs.RunRefused as e:
-        if e.code not in ("waiting_for_plan_post", "run_active"):
+        # covered_by_group: a member of a watcher group whose plan is hosted
+        # elsewhere — the host's run tests it, queued when the host is swept.
+        if e.code not in ("waiting_for_plan_post", "run_active", "covered_by_group"):
             result.uat_errors[key] = f"{e.code}: {e.message}"
         return
     except Exception as e:

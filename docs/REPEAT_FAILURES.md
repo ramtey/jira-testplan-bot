@@ -24,9 +24,10 @@ This log tracks recurring failure modes across Test Plan Bot, UAT runs, and repo
 ### Extra per-ticket plans for related tickets across epics
 - **Symptom / repeat failure:** Related tickets that belong to different epics still get separate per-ticket plans and testing passes instead of a single combined plan/pass.
 - **Examples:** Multi-ticket mode (`POST /generate-test-plan/multi`) exists, but queue/auto-post still generates separate per-ticket plans when tickets span epics.
+- **Root cause:** the watcher planned each queued ticket on its own (`generate_single` per key); auto-post and UAT only accepted a ticket's own single-ticket plan, so even a batch plan was never posted or run unattended. Jira "relates to" links were dropped at parse time.
 - **Source fix type:** `Code guardrail` / watcher grouping
-- **Fix:** Pending — detect related tickets across epics before generating/auto-posting separate plans.
-- **Status:** `Open`
+- **Fix:** `src/app/services/related_tickets.py` groups unplanned queue tickets on shared PR / branch / issue link / non-epic parent (never on epic); the sweep writes one `generate_multi` plan per group; auto-post posts a watcher group plan to its host with pointers under the host's lease; UAT queues one run on the host (`covered_by_group` for members). Branch `feat/related-tickets-one-plan-cross-epic`.
+- **Status:** `In progress` (in branch, not merged)
 
 ---
 

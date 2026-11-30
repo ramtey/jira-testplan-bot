@@ -51,6 +51,10 @@ class UatRun(DocumentBase):
     plan_id: int
     plan_version: int
     progress_key: str
+    # Every ticket the run's plan covers when it is a watcher group plan
+    # (related tickets planned together); empty for a ticket's own plan. The
+    # run, its review and its tracker comment live on `ticket_key`, the host.
+    covered_keys: list[str] = Field(default_factory=list)
     issue_type: str | None = None
     trigger: str = "command"
     status: UatRunStatus = "running"

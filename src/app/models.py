@@ -359,6 +359,10 @@ class JiraIssue:
     # treating the ticket as a leaf.
     children: list[ChildIssue] | None = None
     linked_issues: LinkedIssues | None = None  # Linked tickets (blocks, blocked by, etc.)
+    # Keys of every ticket this one has a Jira issue link to, any link type
+    # ("relates to", "duplicates", "clones" as well as blocks/causes). Not sent
+    # to the model; the watcher reads it to plan related tickets together.
+    link_keys: list[str] | None = None
     status: str | None = None  # Workflow status name (e.g. "To Do", "In Progress", "In Testing", "Done")
     status_category: str | None = None  # Stable category key: "new" | "indeterminate" | "done"
     bounce_history: list[BounceEvent] | None = None  # Detected QA/UAT → ToDo regressions

@@ -277,6 +277,9 @@ def serialize_issue(issue) -> dict:
         "parent": parent_info_dict,
         "children": children_list,
         "linked_issues": linked_info_dict,
+        # Every issue-link key, any type. Not part of the generate payload
+        # (prompt_payload leaves it out): the watcher groups related tickets on it.
+        "link_keys": list(getattr(issue, "link_keys", None) or []),
         "status": issue.status,
         "status_category": issue.status_category,
         "bounce_history": bounce_history_list,

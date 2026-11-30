@@ -187,6 +187,11 @@ async def list_runs_with_plans_by_ticket(
                     "created_at": run.created_at.isoformat() if run.created_at else None,
                     "model": run.model,
                     "ticket_keys": list(run.ticket_keys or []),
+                    # Which door the run came through and, for a batch, which
+                    # ticket carries it: together they mark a group plan the
+                    # watcher formed (related_tickets.is_watcher_group).
+                    "trigger": run.trigger,
+                    "batch_host_key": run.batch_host_key,
                     "plan_id": plan.id,
                     "case_count": plan.case_count,
                     "version": plan.version,
