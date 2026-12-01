@@ -34,6 +34,16 @@ export const uatPill = (health) => {
       tickets: [],
     }
   }
+  const missing = health.missing_walkthrough || []
+  if (missing.length) {
+    const keys = [...new Set(missing.map((t) => t.ticket_key))]
+    return {
+      tone: 'warn',
+      label: `${keys.length} in UAT without a walkthrough`,
+      detail: `In Ready for UAT with no video and no "No walkthrough video:" reason (moved outside the bot): ${keys.join(', ')}.`,
+      tickets: keys,
+    }
+  }
   const review = health.awaiting_review || []
   if (review.length) {
     const keys = [...new Set(review.map((r) => r.ticket_key))]

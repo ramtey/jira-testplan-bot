@@ -114,7 +114,7 @@ def _build_for(target: dict, prs: list[dict]) -> dict:
     """Whether `target`'s change is in the build the runner will test.
 
     One of: included, not_included, unverifiable (a source exists and could not
-    be read), unverified (no source configured: the runner's UI gate is the only
+    be read), unverified (no source configured, or none for UAT_TEST_ENV: the runner's UI gate is the only
     check), pr_not_merged.
     """
     repo = target["repo"]
@@ -137,9 +137,13 @@ def _build_for(target: dict, prs: list[dict]) -> dict:
     env = next((e for e in wanted if e in have), None)
     chosen = [d for d in deploys if d.get("env") == env] if wanted else deploys
     if not chosen:
+        # No source for the environment under test is the same as no source at
+        # all: the runner's UI gate is the only check. Blocking here stopped
+        # SK-3071, SK-3127, SK-3210 and SK-3211 before any runner started,
+        # because their repos only have staging/prod sources.
         envs = ", ".join(sorted(str(e) for e in have))
-        return {**out, "status": "unverifiable", "source": "deploy_state",
-                "detail": f"{repo} has no source for UAT_TEST_ENV={settings.uat_test_env} (has: {envs})"}
+        return {**out, "detail": f"{repo} has no deploy-state source for UAT_TEST_ENV="
+                                 f"{settings.uat_test_env} (has: {envs}); the UI gate is the only check"}
     if len(chosen) > 1:
         envs = ", ".join(sorted(str(d.get("env")) for d in chosen))
         return {**out, "status": "unverifiable", "source": "deploy_state",

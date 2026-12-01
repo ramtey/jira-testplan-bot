@@ -38,6 +38,7 @@ from .models import LOOM_URL_RE, WorkflowActionRequest, video_url_re
 from .repositories import walkthrough_repository
 from . import uat_readiness
 from .services import auto_post
+from .services import uat_video
 
 logger = logging.getLogger(__name__)
 
@@ -269,6 +270,15 @@ async def _enforce_pass_to_uat_walkthrough_gate(
     that showed it — see `src/app/uat_surface.py`.
     """
     override = bool(parsed_payload and parsed_payload.override_missing_walkthrough)
+    if override and not (parsed_payload.override_reason or "").strip():
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error_code": "override_reason_required",
+                "message": "Say why there is no walkthrough (override_reason); "
+                           "it is printed in the pass comment.",
+            },
+        )
     form_looms = bool(
         parsed_payload
         and (
@@ -300,7 +310,11 @@ async def _enforce_pass_to_uat_walkthrough_gate(
         and parsed_payload.pr_image_urls
         and any(u and u.strip() for u in parsed_payload.pr_image_urls)
     )
-    if override or form_looms or form_images or pr_images:
+    if override or form_looms:
+        return
+    # A narrated walkthrough recorded on this machine (by hand or by an
+    # unapproved headless run) counts: pass-to-UAT publishes it below.
+    if uat_video.find_local_walkthrough(issue_key):
         return
 
     db = get_db()
@@ -314,6 +328,15 @@ async def _enforce_pass_to_uat_walkthrough_gate(
         return
 
     reason = readiness.get("walkthrough_reason")
+    # Screenshots still clear a plan with no UI cases (nothing to film). For a
+    # plan with UI cases the PM watches the video, so screenshots alone no
+    # longer stand in for it (audit 2026-11-30: SK-3210 and SK-3211 passed on
+    # "simulator run; screenshots attached").
+    if (form_images or pr_images) and reason not in (
+        walkthrough_repository.REASON_UI,
+        walkthrough_repository.REASON_UNKNOWN,
+    ):
+        return
     raise HTTPException(
         status_code=409,
         detail={
@@ -334,9 +357,9 @@ async def _enforce_pass_to_uat_walkthrough_gate(
 _WALKTHROUGH_GATE_MESSAGES = {
     None: (
         "This ticket is high-complexity for UAT and has "
-        "no walkthrough attached. Add a Loom, screenshot, "
-        "or notes on the walkthrough card, or resubmit "
-        "with override_missing_walkthrough=true."
+        "no walkthrough video. Screenshots alone do not count for a ticket "
+        "with UI cases: paste the video link (Loom or Drive) in the notes, or "
+        "resubmit with override_missing_walkthrough=true and an override_reason."
     ),
     walkthrough_repository.REASON_MANUAL: (
         "This ticket is high-complexity for UAT and its plan has manual "
@@ -351,6 +374,55 @@ _WALKTHROUGH_GATE_MESSAGES = {
         "override_missing_walkthrough=true."
     ),
 }
+
+
+async def _publish_local_walkthrough(
+    jira: JiraClient,
+    issue_key: str,
+    parsed_payload: WorkflowActionRequest | None,
+) -> WorkflowActionRequest | None:
+    """Put the ticket's local narrated walkthrough in the pass comment.
+
+    Runs only when the tester gave no video link and the walkthrough card has
+    no Loom. The video goes where ``UAT_VIDEO_HOST`` says (Drive link, or a
+    Jira attachment); the comment carries the link, or names the attachment,
+    or says why the recorded video could not be attached. Runs before the
+    transition, like the screenshot upload, so a Jira error leaves the ticket
+    where it was.
+    """
+    payload = parsed_payload or WorkflowActionRequest()
+    given = [u for u in (payload.loom_urls or []) + (payload.pr_loom_urls or []) if u and u.strip()]
+    if given or (payload.summary and video_url_re().search(payload.summary)):
+        return parsed_payload
+    try:
+        card = await walkthrough_repository.get_walkthrough(get_db(), ticket_key=issue_key)
+    except Exception:
+        card = None
+    if card is not None and card.loom_url:
+        return parsed_payload
+    folder = uat_video.find_local_walkthrough(issue_key)
+    if folder is None:
+        return parsed_payload
+    label = f"pass-{time.strftime('%Y%m%d-%H%M')}"
+    published = await uat_video.publish(str(folder), jira=jira, ticket_key=issue_key, run_id=0, label=label)
+    if not published:
+        return parsed_payload
+    logger.info("pass-to-uat %s: local walkthrough from %s -> %s", issue_key, folder, published)
+    note = None
+    if published.get("link"):
+        payload.loom_urls = [*(payload.loom_urls or []), published["link"]]
+    elif published.get("attachment_id"):
+        note = f"Walkthrough video: {published['name']} (attached to this ticket)."
+    elif published.get("too_large"):
+        note = (f"Walkthrough video recorded ({published['bytes'] // 1_000_000} MB) but too large "
+                "to attach; ask QA for it.")
+    elif published.get("error"):
+        note = f"Walkthrough video recorded but not published: {published['error']}"
+    if published.get("fallback_reason") and published.get("attachment_id"):
+        note = f"{note} Drive was unavailable: {published['fallback_reason']}"
+    if note:
+        payload.summary = f"{payload.summary}\n\n{note}".strip() if payload.summary else note
+    return payload
 
 
 async def _validate_and_read_images(
@@ -524,6 +596,14 @@ async def _fold_walkthrough_into_pass_data(
         else []
     )
     summary = (parsed_payload.summary if parsed_payload else None) or ""
+    override_reason = (
+        (parsed_payload.override_reason or "").strip()
+        if parsed_payload and parsed_payload.override_missing_walkthrough
+        else ""
+    )
+    if override_reason and "no walkthrough video" not in summary.lower():
+        line = f"No walkthrough video: {override_reason}"
+        summary = f"{summary}\n\n{line}".strip() if summary else line
     environments = parsed_payload.environments if parsed_payload else None
     mentions = parsed_payload.mention_account_ids if parsed_payload else None
 
@@ -675,6 +755,9 @@ async def run_workflow_action(
 
     target_status = WORKFLOW_ACTIONS[action]
     jira = JiraClient()
+
+    if action == "pass-to-uat":
+        parsed_payload = await _publish_local_walkthrough(jira, issue_key, parsed_payload)
 
     # Timing: the endpoint fans out 8-12 Jira REST calls per request, and
     # the tester perceives anything past ~10s as "stuck." Log the wall-clock

@@ -873,6 +873,9 @@ function WorkflowActions({
   // A backend-only ticket (every case an API or terminal check) never gets
   // the 409, so it never sees this prompt.
   const [walkthroughOverridePrompt, setWalkthroughOverridePrompt] = useState(null)
+  // Why the ticket has no walkthrough. The server requires it with the
+  // override and prints it in the pass comment ("No walkthrough video: …").
+  const [overrideReason, setOverrideReason] = useState('')
   // Refs so the "insert [[img:filename]]" chip button can drop the token
   // at the current caret position in whichever textarea the tester is
   // filling out: the Reason on fail-back, the Notes on pass-to-UAT.
@@ -1269,6 +1272,7 @@ function WorkflowActions({
     )
   }
 
+  // `overrideWalkthrough` is false, or the tester's reason for passing without one.
   const runAction = async (action, body, files = [], overrideWalkthrough = false) => {
     // Last line of defence for the hold. The buttons are already disabled, but
     // the walkthrough-card bridge and the override retry both reach this
@@ -1291,7 +1295,11 @@ function WorkflowActions({
       // pull-to-testing that just transition.
       const form = new FormData()
       const withOverride = overrideWalkthrough
-        ? { ...(body || {}), override_missing_walkthrough: true }
+        ? {
+            ...(body || {}),
+            override_missing_walkthrough: true,
+            override_reason: String(overrideWalkthrough),
+          }
         : body
       const effectiveBody = cascadeToSubtasks
         ? { ...(withOverride || {}), cascade_to_subtasks: true }
@@ -1319,14 +1327,15 @@ function WorkflowActions({
           !overrideWalkthrough
         ) {
           setPendingAction(null)
+          setOverrideReason('')
           setWalkthroughOverridePrompt({
             message:
               data.detail.message ||
               'This ticket has no walkthrough. Pass to UAT anyway?',
             reason: data.detail.walkthrough_reason || null,
-            retry: () => {
+            retry: (why) => {
               setWalkthroughOverridePrompt(null)
-              runAction(action, body, files, true)
+              runAction(action, body, files, why)
             },
           })
           return
@@ -1885,7 +1894,8 @@ function WorkflowActions({
               <Btn
                 variant="primary"
                 icon="check"
-                onClick={walkthroughOverridePrompt.retry}
+                disabled={!overrideReason.trim()}
+                onClick={() => walkthroughOverridePrompt.retry(overrideReason.trim())}
               >
                 Pass without it
               </Btn>
@@ -1895,6 +1905,16 @@ function WorkflowActions({
           <div style={{ fontSize: 'var(--t-sm)', color: 'var(--fg)', lineHeight: '20px' }}>
             {walkthroughOverridePrompt.message}
           </div>
+          <label style={{ display: 'block', marginTop: 12, fontSize: 'var(--t-sm)', color: 'var(--fg)' }}>
+            Why is there no walkthrough? (shown in the pass comment)
+            <textarea
+              value={overrideReason}
+              onChange={(e) => setOverrideReason(e.target.value)}
+              rows={3}
+              placeholder="e.g. backend-only change, nothing to show in the UI"
+              style={{ display: 'block', width: '100%', marginTop: 6, boxSizing: 'border-box' }}
+            />
+          </label>
         </Modal>
       )}
     </div>

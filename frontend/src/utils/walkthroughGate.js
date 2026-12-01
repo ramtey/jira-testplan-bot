@@ -17,6 +17,6 @@ export function walkthroughPromptCopy(reason) {
   }
   return {
     title: 'Pass to UAT without a walkthrough?',
-    sub: 'This ticket is flagged high-complexity — testers usually need a video, screenshot, or notes to run it.',
+    sub: 'This ticket is flagged high-complexity and has UI cases, so the PM needs a walkthrough video. Screenshots alone do not count.',
   }
 }

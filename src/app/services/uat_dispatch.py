@@ -32,7 +32,7 @@ from ..db.base import utcnow
 from ..db.models.uat_run import UatRun
 from ..jira_client import JiraClient
 from ..repositories import uat_run_repository
-from . import uat_runs
+from . import uat_runs, walkthrough_audit
 from .uat_runs import RunRefused
 
 logger = logging.getLogger(__name__)
@@ -219,6 +219,7 @@ async def health(db: AsyncIOMotorDatabase) -> dict[str, Any]:
         "waiting_for_build": await runs.count_documents({"status": "waiting_for_build"}),
         "running": [{"run_id": d["_id"], "ticket_key": d["ticket_key"]}
                     for d in await runs.find({"status": "running"}, {"ticket_key": 1}).to_list(10)],
+        "missing_walkthrough": await walkthrough_audit.stored(db),
     }
     if beat is None or beat.get("at") is None:
         return {**out, "state": "never", "last_tick_at": None}

@@ -4401,6 +4401,33 @@ class JiraClient:
 
         return r.json()
 
+    async def last_entered_status(self, issue_key: str, status_name: str) -> dict | None:
+        """When and by whom the issue last moved into `status_name`, from its changelog.
+
+        Returns ``{"at": iso, "by": display name, "by_account_id": id}`` or
+        None when the changelog shows no such move.
+        """
+        url = f"{self.base_url}/rest/api/3/issue/{issue_key}"
+        params = {"fields": "status", "expand": "changelog"}
+        try:
+            async with retrying_client(timeout=20) as client:
+                r = await client.get(url, headers=self._headers(), params=params)
+        except (httpx.ConnectError, httpx.TimeoutException) as exc:
+            raise JiraConnectionError(f"Failed to reach Jira: {exc}") from exc
+        if r.status_code == 404:
+            raise JiraNotFoundError(f"Issue not found: {issue_key}")
+        r.raise_for_status()
+        latest = None
+        for history in r.json().get("changelog", {}).get("histories", []):
+            for item in history.get("items", []):
+                if item.get("field") == "status" and (item.get("toString") or "") == status_name:
+                    at = history.get("created") or ""
+                    if latest is None or at > latest["at"]:
+                        author = history.get("author") or {}
+                        latest = {"at": at, "by": author.get("displayName"),
+                                  "by_account_id": author.get("accountId")}
+        return latest
+
     async def get_attachments(self, issue_key: str) -> list[dict]:
         """The issue's attachments as Jira lists them (id, filename, …)."""
         url = f"{self.base_url}/rest/api/3/issue/{issue_key}?fields=attachment"

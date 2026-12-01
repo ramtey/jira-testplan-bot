@@ -217,6 +217,25 @@ def test_build_answer_uses_the_configured_environment(monkeypatch):
     assert "has: integ, staging" in uat_runs._build_for(target, prs)["detail"]
 
 
+def test_no_source_for_the_test_env_is_unverified_not_blocked(monkeypatch):
+    # SK-3071: agent-calculator has only ss-prod-west and staging-east sources,
+    # so with UAT_TEST_ENV=integ,integ-west every case was blocked before any
+    # runner started. It is the same as having no source: the UI gate checks.
+    target = {"repo": API, "commit": "b", "deploy": [
+        {"env": "ss-prod-west", "included": False, "deployed_commit": "c0"},
+        {"env": "staging-east", "included": True, "deployed_commit": "c1"},
+    ]}
+    monkeypatch.setattr(settings, "uat_test_env", "integ,integ-west")
+    out = uat_runs._build_for(target, [{"repository": API, "status": "MERGED"}])
+    assert out["status"] == "unverified" and out["source"] == "unverified"
+    assert "has: ss-prod-west, staging-east" in out["detail"]
+    from src.app.services.progress_key import cases_by_id
+    routing = route_cases(cases_by_id(BODY), TARGETS,
+                          [{**out, "repo": MOBILE}, _build(API, "included")], PROFILES)
+    assert routing["happy_path:0"]["leg"] == "mobile"
+    assert routing["happy_path:0"]["not_run"] is None
+
+
 def test_no_source_is_unverified_and_an_open_pr_is_not_merged():
     target = {"repo": API, "commit": "b", "deploy": []}
     assert uat_runs._build_for(target, [{"repository": API, "status": "MERGED"}])["status"] == "unverified"

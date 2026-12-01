@@ -16,7 +16,7 @@ from pydantic import BaseModel
 from .db.mongo import get_db
 from .repositories import uat_run_repository
 from .config import settings
-from .services import uat_dispatch, uat_review, uat_runs
+from .services import uat_dispatch, uat_review, uat_runs, walkthrough_audit
 from .services.uat_runs import RunRefused
 
 logger = logging.getLogger(__name__)
@@ -305,6 +305,16 @@ async def dispatch_heartbeat(request: HeartbeatRequest):
                                         error=request.error)
     return {"cost_today_usd": await uat_dispatch.cost_today(db),
             "daily_budget_usd": settings.uat_daily_budget_usd}
+
+
+@router.post("/uat-dispatch/walkthrough-audit")
+async def walkthrough_audit_run():
+    """Find tickets in Ready for UAT with no walkthrough video and no reason.
+
+    Reads Jira only. The dispatcher calls it every half hour and alerts on new
+    tickets; the result is kept for ``/health/uat``.
+    """
+    return {"tickets": await walkthrough_audit.run_and_store(get_db())}
 
 
 @router.get("/health/uat")

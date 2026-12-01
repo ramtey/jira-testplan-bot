@@ -9,6 +9,7 @@
       "Bash(bash __RUNNER_SCRIPTS__/verify-captures.sh:*)",
       "Bash(bash __RUNNER_SCRIPTS__/sim-record.sh:*)",
       "Bash(bash __RUNNER_SCRIPTS__/video-tools.sh:*)",
+      "Bash(bash __RUNNER_SCRIPTS__/web-record.sh:*)",
       "Bash(python3 -I __RUNNER_SCRIPTS__/narrate_elevenlabs.py:*)",
       "Bash(python3 -I __RUNNER_SCRIPTS__/narrate.py:*)"
     ],

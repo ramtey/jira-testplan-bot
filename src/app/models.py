@@ -717,6 +717,11 @@ class WorkflowActionRequest(BaseModel):
     # rejects the request without this flag unless the form supplies a Loom
     # / image or the saved walkthrough already stands the gate down.
     override_missing_walkthrough: bool = False
+    # Why there is no walkthrough. Required with the override (the gate
+    # answers 422 `override_reason_required` without it) and printed in the
+    # pass comment as "No walkthrough video: <reason>", so a skipped video is
+    # always explained on the ticket (audit 2026-11-30: 0 of 15 passes had one).
+    override_reason: str | None = None
     # Manual assignee override for pass-to-uat / fail-to-*. When the form
     # sends `assignee_override_set=True`, the route skips its auto-pick
     # (prior assignee → top PR contributor → unassigned) and uses

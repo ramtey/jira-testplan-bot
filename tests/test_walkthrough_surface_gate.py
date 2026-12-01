@@ -82,7 +82,7 @@ def _jira_stub(attachments=None, attachments_error=None):
     return jira
 
 
-def _pass_to_uat(plan: dict | None, *, payload: str = "{}", walkthrough=None, jira=None):
+def _pass_to_uat(plan: dict | None, *, payload: str = "{}", walkthrough=None, jira=None, files=None):
     """POST pass-to-uat with the latest plan and walkthrough row stubbed."""
     jira = jira or _jira_stub()
     stored = (
@@ -95,7 +95,8 @@ def _pass_to_uat(plan: dict | None, *, payload: str = "{}", walkthrough=None, ji
                          AsyncMock(return_value=stored)), \
             patch.object(uat_readiness.walkthrough_repository, "get_walkthrough",
                          AsyncMock(return_value=walkthrough)):
-        response = client.post("/issue/SK-3014/workflow/pass-to-uat", data={"payload": payload})
+        response = client.post("/issue/SK-3014/workflow/pass-to-uat", data={"payload": payload},
+                               files=files)
     return response, jira
 
 
@@ -175,9 +176,39 @@ def test_mixed_plan_still_gets_409():
 
 @pytest.mark.parametrize("plan_factory", [_ui_plan, lambda: _with_case(_sk3014_plan(), "happy_path", "web_ui")])
 def test_override_still_passes_a_gated_plan(plan_factory):
-    response, jira = _pass_to_uat(plan_factory(), payload='{"override_missing_walkthrough": true}')
+    response, jira = _pass_to_uat(
+        plan_factory(),
+        payload='{"override_missing_walkthrough": true, "override_reason": "design review only"}')
     assert response.status_code == 200, response.text
     jira.transition_issue.assert_awaited_once()
+    # The reason is printed in the pass comment.
+    assert "No walkthrough video: design review only" in jira.post_qa_pass_comment.await_args.args[2]
+
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
+
+
+def test_screenshots_alone_do_not_clear_a_ui_plan():
+    response, jira = _pass_to_uat(_ui_plan(), files=[("images", ("shot.png", PNG, "image/png"))])
+    assert response.status_code == 409
+    assert response.json()["detail"]["walkthrough_reason"] == walkthrough_repository.REASON_UI
+    jira.transition_issue.assert_not_awaited()
+
+
+def test_screenshots_still_clear_a_manual_plan():
+    jira = _jira_stub(attachments=[])
+    jira.upload_attachments = AsyncMock(return_value=[{"id": "1", "filename": "shot.png"}])
+    jira.enrich_attachments_with_media_ids = AsyncMock(side_effect=lambda u: u)
+    response, _ = _pass_to_uat(_with_case(_sk3014_plan(), "integration_tests", "manual_only"),
+                               jira=jira, files=[("images", ("shot.png", PNG, "image/png"))])
+    assert response.status_code != 409, response.text
+
+
+def test_override_without_a_reason_is_refused_before_jira():
+    response, jira = _pass_to_uat(_ui_plan(), payload='{"override_missing_walkthrough": true}')
+    assert response.status_code == 422
+    assert response.json()["detail"]["error_code"] == "override_reason_required"
+    jira.transition_issue.assert_not_awaited()
 
 
 def test_plan_without_surfaces_keeps_the_old_gate():

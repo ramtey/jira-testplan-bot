@@ -30,6 +30,8 @@ from .uat_run_cmd import _get, _post, _summary, console, run_pending_legs
 STATE_DIR = Path(os.environ.get("UAT_DISPATCH_STATE_DIR", Path.home() / ".jira-testplan-bot"))
 LOCK_PATH = STATE_DIR / "uat-dispatch.lock"
 DAILY_ALERT_PATH = STATE_DIR / "uat-daily-budget.json"
+AUDIT_STATE_PATH = STATE_DIR / "uat-walkthrough-audit.json"
+AUDIT_EVERY_S = 1800
 
 
 
@@ -111,6 +113,30 @@ def _daily_budget(answer: dict) -> None:
     DAILY_ALERT_PATH.write_text(json.dumps({"alerted": today}))
 
 
+def _walkthrough_audit() -> None:
+    """Every half hour: tickets that reached Ready for UAT with no video and no
+    reason (moved straight in Jira, so the pass gate never ran). One desktop
+    alert per ticket per move; nothing is written to Jira."""
+    try:
+        state = json.loads(AUDIT_STATE_PATH.read_text())
+    except (OSError, ValueError):
+        state = {}
+    if time.time() - float(state.get("last_run") or 0) < AUDIT_EVERY_S:
+        return
+    tickets = _post("/uat-dispatch/walkthrough-audit", {}, timeout=300).get("tickets") or []
+    alerted = state.get("alerted") or {}
+    for t in tickets:
+        mark = f"{t['ticket_key']}@{t.get('entered_at')}"
+        if mark in alerted:
+            continue
+        who = f" by {t['moved_by']}" if t.get("moved_by") else ""
+        console.print(f"  {t['ticket_key']}: in Ready for UAT{who} with no walkthrough video or reason")
+        notify(f"No UAT walkthrough: {t['ticket_key']}",
+               f"Moved to Ready for UAT{who} with no video and no 'No walkthrough video:' reason.")
+        alerted[mark] = time.strftime("%Y-%m-%d %H:%M")
+    AUDIT_STATE_PATH.write_text(json.dumps({"last_run": time.time(), "alerted": alerted}))
+
+
 def _tick() -> tuple[str, int | None]:
     holder = {"holder": f"uat-dispatch@{socket.gethostname()}", "host": socket.gethostname(),
               "pid": os.getpid()}
@@ -173,6 +199,10 @@ def uat_dispatch(
         try:
             answer = _post("/uat-dispatch/heartbeat", {"outcome": outcome, "run_id": run_id, "error": error})
             _daily_budget(answer)
+            try:
+                _walkthrough_audit()
+            except (typer.Exit, Exception) as e:  # never fails the tick
+                console.print(f"  walkthrough audit skipped: {type(e).__name__}: {e}")
         except typer.Exit:
             _notify_hourly("backend", "UAT dispatcher",
                            "could not reach the backend; no run can start until it is back")

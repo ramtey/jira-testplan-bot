@@ -21,3 +21,11 @@ test('runs awaiting review are counted and named once per ticket', () => {
   assert.equal(p.label, '3 UAT runs to review')
   assert.deepEqual(p.tickets, ['PROJ-2', 'PROJ-1'])
 })
+
+test('tickets in UAT without a walkthrough are named, ahead of runs to review', () => {
+  const p = uatPill({ state: 'ok', running: [],
+    awaiting_review: [{ run_id: 1, ticket_key: 'PROJ-9' }],
+    missing_walkthrough: [{ ticket_key: 'PROJ-3', moved_by: 'Dev One' }] })
+  assert.equal(p.label, '1 in UAT without a walkthrough')
+  assert.deepEqual(p.tickets, ['PROJ-3'])
+})

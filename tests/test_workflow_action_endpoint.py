@@ -247,7 +247,7 @@ def test_pass_to_uat_override_flag_bypasses_readiness_gate():
         )
         response = client.post(
             "/issue/SK-42/workflow/pass-to-uat",
-            data={"payload": '{"override_missing_walkthrough": true}'},
+            data={"payload": '{"override_missing_walkthrough": true, "override_reason": "backend only"}'},
         )
 
     assert response.status_code == 200

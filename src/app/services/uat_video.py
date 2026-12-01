@@ -65,6 +65,38 @@ def sources(evidence_dir: str | None) -> list[Path]:
     return narrated[-1:] if narrated else videos
 
 
+# A narrated walkthrough older than this is from an earlier pass, not this one.
+LOCAL_MAX_AGE_DAYS = 14
+
+
+def find_local_walkthrough(ticket_key: str, *, max_age_days: int = LOCAL_MAX_AGE_DAYS) -> Path | None:
+    """The folder holding the ticket's newest narrated walkthrough, or None.
+
+    Looks in the ticket's evidence folder (``~/uat-walkthroughs/sk<number>``)
+    and its ``run-*`` folders for a ``*walkthrough*narrated*.mp4`` (never a
+    bug video) changed in the last `max_age_days`. Used by pass-to-UAT so a
+    walkthrough recorded by hand or by an unapproved run still reaches the
+    ticket (audit 2026-11-30: no headless run was ever approved, so no video
+    ever did).
+    """
+    import time
+
+    root = Path(settings.uat_evidence_root).expanduser() / ticket_key.strip().lower().replace("-", "")
+    if not root.is_dir():
+        return None
+    cutoff = time.time() - max_age_days * 86400
+    best: tuple[float, Path] | None = None
+    for folder in [root, *sorted(p for p in root.glob("run-*") if p.is_dir())]:
+        for video in folder.glob("*.mp4"):
+            name = video.name.lower()
+            if "walkthrough" not in name or "narrated" not in name or "bug" in name:
+                continue
+            mtime = video.stat().st_mtime
+            if mtime >= cutoff and (best is None or mtime > best[0]):
+                best = (mtime, folder)
+    return best[1] if best else None
+
+
 def plan(evidence_dir: str | None) -> dict | None:
     """What the review panel shows before approval: the parts and the host."""
     parts = sources(evidence_dir)
@@ -142,14 +174,14 @@ async def _drive_id(path: Path, wait_s: float) -> str | None:
         await asyncio.sleep(2)
 
 
-async def _publish_drive_folder(video: Path, *, ticket_key: str, run_id: int) -> dict:
+async def _publish_drive_folder(video: Path, *, ticket_key: str, run_id: int, label: str | None = None) -> dict:
     folder = Path(settings.uat_video_drive_dir or "").expanduser()
     if not settings.uat_video_drive_dir or not folder.is_dir():
         raise VideoError(f"Drive folder not found: {settings.uat_video_drive_dir or 'UAT_VIDEO_DRIVE_DIR unset'}"
                          " (is Google Drive for desktop running and signed in?)")
     dest_dir = folder / ticket_key
     dest_dir.mkdir(exist_ok=True)
-    dest = dest_dir / f"run-{run_id}-walkthrough.mp4"
+    dest = dest_dir / f"{label or f'run-{run_id}'}-walkthrough.mp4"
     shutil.copyfile(video, dest)
     file_id = await _drive_id(dest, settings.uat_video_drive_wait_s)
     if not file_id:
@@ -168,12 +200,14 @@ async def _attach_to_jira(video: Path, *, jira, ticket_key: str) -> dict:
             "attachment_id": str((uploaded or [{}])[0].get("id"))}
 
 
-async def publish(evidence_dir: str | None, *, jira, ticket_key: str, run_id: int) -> dict | None:
+async def publish(evidence_dir: str | None, *, jira, ticket_key: str, run_id: int,
+                  label: str | None = None) -> dict | None:
     """Prepare and publish the run's video. None when the run recorded none.
 
     Returns what the comment needs: ``link`` (Drive), ``attachment_id``
     (Jira), ``too_large``, or ``error`` when it could not be made at all; plus
     ``fallback_reason`` when the chosen host failed and Jira took the video.
+    ``label`` names the Drive copy (default ``run-<run_id>``).
     A Jira upload error propagates, so the caller can stop and resume.
     """
     if not sources(evidence_dir):
@@ -186,7 +220,7 @@ async def publish(evidence_dir: str | None, *, jira, ticket_key: str, run_id: in
     fallback = None
     if host() == "drive_folder":
         try:
-            return await _publish_drive_folder(video, ticket_key=ticket_key, run_id=run_id)
+            return await _publish_drive_folder(video, ticket_key=ticket_key, run_id=run_id, label=label)
         except (VideoError, OSError) as exc:
             logger.warning("UAT run %s: Drive publish failed, attaching to Jira: %s", run_id, exc)
             fallback = str(exc)

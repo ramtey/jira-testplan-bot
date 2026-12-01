@@ -112,12 +112,29 @@ interpreter can write anywhere and would undo the `Edit` scoping.
 * Subagents the runner spawns inherit the same allowlist.
 * Redirect stdin (`< /dev/null`) or the process waits 3 s for it.
 
+## Walkthroughs outside an approved run
+
+* **Pass-to-UAT publishes a local walkthrough.** With no video link given and
+  no Loom on the walkthrough card, pass-to-UAT looks for the ticket's newest
+  `*walkthrough*narrated*.mp4` (not a bug video, changed in the last 14 days)
+  in `~/uat-walkthroughs/sk<number>` and its `run-*` folders. Finding one
+  clears the walkthrough gate; the video is published like an approved run's
+  (`UAT_VIDEO_HOST`) and the pass comment carries the Drive link or names the
+  attachment.
+* **Moves made straight in Jira.** Every 30 minutes the dispatcher calls
+  `POST /uat-dispatch/walkthrough-audit`: tickets in Ready for UAT whose plan
+  needs a walkthrough (the gate's rule) and that have no video link, video
+  attachment or `No walkthrough video:` line since they moved. One desktop
+  alert per ticket per move, and the header pill names them. Jira is only read.
+
 ## Known gaps (to be closed before unattended runs)
 
-* **Web walkthrough recording** needs a Playwright script with `recordVideo`,
-  which the agent writes and runs under `node`. A bare `node` cannot be
-  allowlisted safely. Until a fixed driver exists (steps as JSON in, video
-  out), the web walkthrough is recorded as Not Run `permission_denied`.
+* ~~**Web walkthrough recording.**~~ Closed 2026-11-30: `web-record.sh
+  <steps.json> <out.mp4>` runs the fixed driver `web-record.cjs` (Playwright
+  `recordVideo`, stored session from `UAT_WEB_STORAGE_STATE`, hosts limited
+  by `UAT_WEB_ALLOWED_HOSTS`, visible pointer) and writes the normalized mp4
+  plus a `.timing.json`. The runner writes only the steps; `node` stays off
+  the allowlist.
 * **Recording control.** Stopping a simulator recording needs `kill -INT
   <pid>`, which is not safe to allowlist; `sim-record.sh start|stop` owns the
   pid instead. Video normalizing, contact sheets and loudness checks go through
