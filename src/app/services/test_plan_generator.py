@@ -1041,7 +1041,9 @@ async def run_evidence_checks(
     from ..build_targets import build_targets
     from ..evidence_checks import (
         apply_coverage_verdicts,
+        apply_gap_verdicts,
         build_acceptance_gaps,
+        collect_gap_rechecks,
         build_deployment_status,
         enforce_deploy_precondition,
         enforce_unit_test_coverage,
@@ -1053,8 +1055,10 @@ async def run_evidence_checks(
     test_sources: dict[str, str] = {}
     suites: dict[str, dict] = {}
     findings: list[dict] = []
+    truncated: set[str] = set()
     for e in repo_evidence:
         test_sources.update(e.get("test_sources") or {})
+        truncated.update(e.get("truncated") or [])
         build = e.get("build") or {}
         suites.update(build.get("suites") or {})
         for f in build.get("findings") or []:
@@ -1069,17 +1073,28 @@ async def run_evidence_checks(
     if lockfile_rechecked:
         logger.info("evidence: lockfile claims re-checked: %s", lockfile_rechecked)
 
-    demoted, surviving = enforce_unit_test_coverage(test_plan, test_sources, suites)
+    # Rule AP: the generator's own gaps are re-grepped against every test in
+    # the cited file and the PR's test files before code adds its own
+    # demotion reasons, so only the model's "missing" claims are re-checked.
+    gap_report: list[dict] = []
+    gap_items = collect_gap_rechecks(test_plan, test_sources, truncated, gap_report)
+    demoted, surviving = enforce_unit_test_coverage(test_plan, test_sources, suites, truncated)
     critic_gap = None
-    if surviving:
+    if surviving or gap_items:
         try:
-            verdicts = await llm.verify_unit_coverage(surviving)
+            verdicts = await llm.verify_unit_coverage(surviving + gap_items)
         except Exception:
             logger.exception("verify_unit_coverage raised; coverage left unconfirmed")
             verdicts = None
         if verdicts is None:
-            critic_gap = "unit-test coverage check could not run, so no case is counted as covered"
-        demoted += apply_coverage_verdicts(surviving, verdicts)
+            critic_gap = ("unit-test coverage check could not run, so no case is counted as covered"
+                          + (" and no unit_test_gap was re-checked against the other tests" if gap_items else ""))
+        if surviving:
+            demoted += apply_coverage_verdicts(surviving, verdicts, test_sources, suites)
+        if gap_items:
+            apply_gap_verdicts(gap_items, verdicts, test_sources, suites, gap_report)
+    if gap_report:
+        logger.info("evidence: rule AP re-checked %d unit_test_gap(s)", len(gap_report))
     if demoted:
         logger.info("evidence: %d covered_by_unit_test claim(s) reverted: %s",
                     len(demoted), [d["case_id"] for d in demoted])
@@ -1137,6 +1152,7 @@ async def run_evidence_checks(
         "platform_not_applicable": platform_not_applicable,
         "deployment_targeting": _deployment_targeting(targets, log_steps, build_check_targeting),
         "critic_gap": critic_gap,
+        "unit_test_gap_recheck": gap_report,
         "lockfile_rechecked": lockfile_rechecked,
     }
 

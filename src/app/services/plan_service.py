@@ -1186,6 +1186,10 @@ async def generate_single(
         _record_deployment_targeting(provenance, evidence.get("deployment_targeting"))
         if evidence.get("lockfile_rechecked"):
             provenance["lockfile_rechecked"] = evidence["lockfile_rechecked"]
+        if evidence.get("unit_test_gap_recheck"):
+            # Rule AP findings join the plan's re-check report, listed one by one.
+            provenance.setdefault("plan_recheck", {}).setdefault("findings", []).extend(
+                evidence["unit_test_gap_recheck"])
         # A client's error handling is tested against empty and non-JSON
         # bodies too (src/app/error_variants.py). Adds a step, never a case.
         variants = require_error_body_variants(test_plan)
@@ -1907,6 +1911,10 @@ async def generate_multi(
         _record_deployment_targeting(provenance, evidence.get("deployment_targeting"))
         if evidence.get("lockfile_rechecked"):
             provenance["lockfile_rechecked"] = evidence["lockfile_rechecked"]
+        if evidence.get("unit_test_gap_recheck"):
+            # Rule AP findings join the plan's re-check report, listed one by one.
+            provenance.setdefault("plan_recheck", {}).setdefault("findings", []).extend(
+                evidence["unit_test_gap_recheck"])
         # A client's error handling is tested against empty and non-JSON
         # bodies too (src/app/error_variants.py). Adds a step, never a case.
         variants = require_error_body_variants(test_plan)

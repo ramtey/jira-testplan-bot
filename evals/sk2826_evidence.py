@@ -233,8 +233,12 @@ async def run_critic() -> int:
     from src.app.llm_client import get_llm_client
 
     content = INPUTS["repo_files"][UNIT_TEST_FILE]
+    # As in production (rule AP): the critic also sees every other test in the
+    # file, so a critic that lets a sibling "cover" a claim it does not assert fails here.
     surviving = [{"case_id": cid, "case": case, "test_ref": f"{UNIT_TEST_FILE} › {name}",
-                  "test_body": ev.extract_test_body(content, name)}
+                  "test_body": ev.extract_test_body(content, name),
+                  "siblings": ev.collect_sibling_tests([(UNIT_TEST_FILE, name)],
+                                                       {UNIT_TEST_FILE: content})[0]}
                  for cid, name, case, _ in CRITIC_ITEMS]
     verdicts = await get_llm_client().verify_unit_coverage(surviving)
     if verdicts is None:

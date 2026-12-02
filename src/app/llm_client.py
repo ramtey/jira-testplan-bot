@@ -1351,6 +1351,16 @@ descriptions, commit messages and test names are NOT evidence — "(per PR #5
 description)" is an automatic rejection. If a test covers only part of a case,
 keep the case where it is (not covered) and say what the test does not assert
 in `unit_test_gap`.
+Rule AP — before you call a claim missing, read EVERY test in that file and in
+the PR's other test files, not only the one you picked. An `it.each` table
+often leaves a boundary (null, unmeasured, exactly-full) to the plain `it()`
+tests right after it. When several tests together cover a case, list them all:
+`unit_test_ref: "<file> › <test one>; <file> › <test two>"`, quote an assertion
+from each in `coverage_evidence`, and set `covered_by_unit_test` true. Write a
+claim into `unit_test_gap` only if no test you read asserts it; if you could not
+read the other tests, write "gap not verified: only <test> was read — …".
+Code re-checks every gap against those files before the plan is saved.
+❌ BAD: gap "the table has no row for an unmeasured row" when the next test in the file is "keeps the pill inline until the row has been measured".
 ❌ BAD: case "a discount code past the 20th line item still applies" marked covered by a test whose cart has one line item.
 ❌ BAD: case "total is rounded to cents AND the currency is shown" marked covered by a test that asserts only the rounding.
 
@@ -2636,7 +2646,7 @@ Return ONLY valid JSON (no markdown, no code blocks):
       },
       "source_comment_ids": ["OPTIONAL: Jira comment ids whose steps this case reuses"],
       "covered_by_unit_test": false,
-      "unit_test_ref": "OPTIONAL: only when covered_by_unit_test is true — '<file> › <exact test name>', e.g. 'src/netSheet.test.ts › computes buyer total'",
+      "unit_test_ref": "OPTIONAL: only when covered_by_unit_test is true — '<file> › <exact test name>', e.g. 'src/netSheet.test.ts › computes buyer total'; several tests that together cover the case are joined with '; '",
       "coverage_evidence": "OPTIONAL: only when covered_by_unit_test is true — the assertion line(s) quoted verbatim from that test's body",
       "unit_test_gap": "OPTIONAL: when a test covers only part of this case — what it does not assert"
     }
@@ -2740,8 +2750,9 @@ rules C and D. `covered_by_unit_test: true` requires `unit_test_ref` in the form
 build", `coverage_evidence` quoting the assertion line(s) from that test's body
 verbatim, and that file's CI status RUNS. Anything less is rejected and the case
 returns to the manual checklist. When a test covers part of a case, leave
-`covered_by_unit_test` false and put what it misses in `unit_test_gap`. Never
-drop a case to "save" it from the manual checklist.
+`covered_by_unit_test` false and put what it misses in `unit_test_gap` — only
+after checking every other test in that file and the PR's test files (rule AP).
+Never drop a case to "save" it from the manual checklist.
 
 **`source_comment_ids` (any case):** the Jira comment ids whose steps this case
 reuses (rule A).
@@ -5646,7 +5657,7 @@ TEST_CASE_SCHEMA = {
         },
         "unit_test_ref": {
             "type": "string",
-            "description": "Required when `covered_by_unit_test` is true: '<file> › <exact test name>', e.g. 'src/netSheet.test.ts › computes buyer total'. The test name must appear verbatim in that file.",
+            "description": "Required when `covered_by_unit_test` is true: '<file> › <exact test name>', e.g. 'src/netSheet.test.ts › computes buyer total'. The test name must appear verbatim in that file. When several tests together cover the case (an it.each table plus the boundary tests after it), list every one, joined with '; ' (rule AP).",
         },
         "coverage_evidence": {
             "type": "string",
@@ -5654,7 +5665,7 @@ TEST_CASE_SCHEMA = {
         },
         "unit_test_gap": {
             "type": "string",
-            "description": "When an existing test covers only part of this case: what it does not assert (e.g. 'asserts the byte count but never the excerpt's character length'). The case stays in the manual checklist.",
+            "description": "When existing tests cover only part of this case: the claims NO test asserts (e.g. 'asserts the byte count but never the excerpt's character length'). Rule AP: check every other test in the cited file and the PR's test files first — a claim another test asserts is not missing; add that test to `unit_test_ref` instead. If you could not read them, say 'gap not verified: only <test> was read'. The case stays in the manual checklist.",
         },
         "source_comment_ids": {
             "type": "array",
@@ -6865,7 +6876,7 @@ class ClaudeClient(LLMClient):
                     **self._temperature_kwargs(0.3),
                     **self._effort_kwargs("low"),
                 },
-                timeout=90.0,
+                timeout=150.0,
                 retry_timeouts=True,
             )
             raw = self._first_text(data)
@@ -7008,7 +7019,7 @@ class ClaudeClient(LLMClient):
             data = await self._post_messages(
                 {
                     "model": self.model,
-                    "max_tokens": self._budget(4096, thinking=8192),
+                    "max_tokens": self._budget(8192, thinking=8192),
                     "system": [{"type": "text", "text": COVERAGE_CRITIC_SYSTEM_PROMPT,
                                 "cache_control": {"type": "ephemeral"}}],
                     "messages": [{"role": "user", "content": build_coverage_critic_message(surviving)}],

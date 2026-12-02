@@ -1174,6 +1174,31 @@ def parse_unit_test_ref(ref: str | None) -> tuple[str, str] | None:
     return (m.group("path"), name) if name else None
 
 
+#: Several refs in one ``unit_test_ref``: "a.test.ts › one; a.test.ts › two".
+_REF_SPLIT_RE = re.compile(r"\s*(?:;|\n)\s*(?=`?[^\s`;›]+`?\s*›)")
+
+
+def split_unit_test_refs(ref) -> list[str]:
+    """Each ``file › test`` in a ``unit_test_ref`` (a string, or a list of them)."""
+    if isinstance(ref, (list, tuple)):
+        parts = [str(r) for r in ref if r]
+    else:
+        parts = _REF_SPLIT_RE.split(str(ref or "").strip()) if ref else []
+    return [p.strip() for p in parts if p and p.strip()]
+
+
+def parse_unit_test_refs(ref) -> list[tuple[str, str]]:
+    """Every ``(file, test name)`` in ``ref``; empty when any part is not one."""
+    parts = split_unit_test_refs(ref)
+    parsed = [parse_unit_test_ref(p) for p in parts]
+    return [p for p in parsed if p] if parsed and all(parsed) else []
+
+
+def join_unit_test_refs(refs: Iterable[str]) -> str:
+    """One ``unit_test_ref`` string for several tests (UI and markdown show it as is)."""
+    return "; ".join(dict.fromkeys(r for r in refs if r))
+
+
 def _norm(s: str) -> str:
     return " ".join((s or "").split())
 
@@ -1245,6 +1270,70 @@ def extract_test_body(content: str, name: str) -> str | None:
     return content[i:]
 
 
+_JS_TEST_RE = re.compile(
+    r"\b(?:it|test)(?:\.(?:only|skip|concurrent|failing|todo))*\s*\(\s*(?P<q>[\"'`])(?P<name>(?:\\.|(?!(?P=q)).)+?)(?P=q)")
+_PY_TEST_RE = re.compile(r"^\s*(?:async\s+)?def\s+(test\w*)\s*\(", re.M)
+_GO_TEST_RE = re.compile(r"^func\s+(Test\w+)\s*\(", re.M)
+_KT_TEST_RE = re.compile(r"\bfun\s+`([^`]+)`\s*\(")
+_ANNOTATED_TEST_RE = re.compile(
+    r"(?:@Test\b|\[(?:Fact|Theory|Test|TestMethod)\b[^\]]*\])[^{;]*?\b(?:void|Task|fun|def)\s+(\w+)\s*\(", re.S)
+
+
+def _each_names(content: str) -> list[str]:
+    """Names of ``it.each(table)("name", fn)`` tests: the name follows the table."""
+    out = []
+    for m in _EACH_RE.finditer(content):
+        k = m.end()
+        while k < len(content) and content[k].isspace():
+            k += 1
+        if k >= len(content):
+            continue
+        if content[k] == "`":  # tagged template table
+            end = content.find("`", k + 1)
+        elif content[k] == "(":
+            depth, end = 0, -1
+            for j in range(k, len(content)):
+                ch = content[j]
+                if ch in "([{":
+                    depth += 1
+                elif ch in ")]}":
+                    depth -= 1
+                    if depth == 0:
+                        end = j
+                        break
+        else:
+            continue
+        if end < 0:
+            continue
+        rest = re.match(r"\s*\(\s*([\"'`])((?:\\.|(?!\1).)+?)\1", content[end + 1:end + 600])
+        if rest:
+            out.append(rest.group(2))
+    return out
+
+
+def list_test_names(content: str) -> list[str]:
+    """Every test a file defines, in file order where it can tell.
+
+    JS/TS ``it``/``test`` (and ``it.each(...)("name")``), Python ``def
+    test_*``, Go ``func Test*``, Kotlin backtick names and annotated
+    Java/C#/Kotlin methods. A test a pattern misses is simply not offered as
+    a sibling; it is never reported as absent.
+    """
+    if not content:
+        return []
+    found: list[tuple[int, str]] = []
+    for m in _JS_TEST_RE.finditer(content):
+        found.append((m.start(), m.group("name")))
+    for name in _each_names(content):
+        i = content.find(name)
+        found.append((i if i >= 0 else len(content), name))
+    for rx in (_PY_TEST_RE, _GO_TEST_RE, _KT_TEST_RE, _ANNOTATED_TEST_RE):
+        for m in rx.finditer(content):
+            found.append((m.start(), m.group(1)))
+    found.sort()
+    return list(dict.fromkeys(n for _, n in found))
+
+
 def _evidence_in_body(evidence: str, body: str) -> bool:
     """Every quoted line of the evidence appears in the test body."""
     lines = [_norm(l) for l in (evidence or "").splitlines() if _norm(l)]
@@ -1277,104 +1366,407 @@ def _demote(case: dict, reason: str) -> None:
     case["unit_test_gap"] = f"{prior} {reason}".strip() if prior and reason not in prior else (prior or reason)
 
 
+#: How much sibling-test source the coverage critic sees per case. Every test
+#: in the cited file comes first; tests from the PR's other test files are
+#: ranked by how many of the case's key values they share.
+_SIBLING_SAME_FILE_CHARS = 16_000
+_SIBLING_OTHER_FILE_CHARS = 8_000
+_KEY_TOKEN_RE = re.compile(
+    r"[\"'`]([^\"'`\n]{2,60})[\"'`]"        # quoted literals
+    r"|(?<![\w.])(-?\d+(?:\.\d+)?)(?:pt|px|dp|sp|ms|s|kb|mb|%)?(?![\w.])"   # numbers, unit or not
+    r"|\b([A-Za-z_][A-Za-z0-9_]{2,})\b"        # identifiers and words
+)
+_TOKEN_STOP = frozenset("""
+the and but for not nor are was were with this that these those from into onto than then
+has have had its it's does did doing done can could should would will shall may might must
+row rows test tests table case cases claim claims value values when while which what where
+who why how all any each every both either neither none one two three only also just
+asserted assert asserts assertion missing covers cover covered coverage part partial
+expect expected tobe toequal true false stays stay goes go its own there their they them
+""".split())
+#: Boundary words worth matching even though they are ordinary English.
+_BOUNDARY_WORDS = frozenset({"null", "undefined", "none", "nil", "empty", "zero", "exactly", "exact",
+                             "unmeasured", "measured", "fills", "negative", "max", "min", "limit"})
+
+UI_SURFACES = frozenset({"web_ui", "mobile", "manual_only"})
+
+
+def _key_tokens(text: str) -> set[str]:
+    out = set()
+    for m in _KEY_TOKEN_RE.finditer(text or ""):
+        tok = next(g for g in m.groups() if g is not None).strip().lower()
+        if not tok or tok in _TOKEN_STOP:
+            continue
+        if m.group(3) and len(tok) < 4 and tok not in _BOUNDARY_WORDS:
+            continue
+        out.add(tok)
+    return out
+
+
+def collect_sibling_tests(cited: list[tuple[str, str]], test_sources: dict[str, str],
+                          focus_text: str = "", truncated: Iterable[str] = ()) -> tuple[list[dict], list[str]]:
+    """The other tests a coverage judgement must look at, and what was not shown.
+
+    A case cites one test (often an ``it.each`` table); the claims that table
+    leaves out are routinely asserted by the plain tests next to it. SK-3234
+    plan 813 called "an unmeasured row stays inline" missing while the next
+    three tests in the same file asserted exactly that. Returns
+    ``(siblings, unshown)``: every other test in each cited file, then tests
+    from the PR's other test files that share the case's key values;
+    ``unshown`` names what could not be shown (a file read only in part, or
+    tests past the size budget), so a gap is never stated as checked when it
+    was not.
+    """
+    truncated = set(truncated or ())
+    cited_set = {(p, n) for p, n in cited}
+    cited_paths = list(dict.fromkeys(p for p, _ in cited))
+    siblings: list[dict] = []
+    unshown: list[str] = []
+    used = 0
+    for path in cited_paths:
+        src = test_sources.get(path) or ""
+        for name in list_test_names(src):
+            if (path, name) in cited_set:
+                continue
+            body = extract_test_body(src, name)
+            if not body:
+                continue
+            if used + len(body) > _SIBLING_SAME_FILE_CHARS:
+                unshown.append(f"{path} › {name}")
+                continue
+            used += len(body)
+            siblings.append({"path": path, "name": name, "ref": f"{path} › {name}", "body": body})
+        if path in truncated:
+            unshown.append(f"the rest of {path} (only its first {_TEST_FILE_MAX_CHARS:,} characters were read)")
+    focus = _key_tokens(focus_text)
+    ranked = []
+    if focus:
+        for path, src in test_sources.items():
+            if path in cited_paths:
+                continue
+            for name in list_test_names(src):
+                body = extract_test_body(src, name)
+                if not body:
+                    continue
+                score = len(_key_tokens(body) & focus)
+                if score >= 2:
+                    ranked.append((-score, path, name, body))
+    ranked.sort(key=lambda r: (r[0], r[1]))
+    used = 0
+    for _, path, name, body in ranked:
+        if used + len(body) > _SIBLING_OTHER_FILE_CHARS:
+            break
+        used += len(body)
+        siblings.append({"path": path, "name": name, "ref": f"{path} › {name}", "body": body})
+    return siblings, unshown
+
+
 def enforce_unit_test_coverage(
     test_plan,
     test_sources: dict[str, str],
     suites: dict[str, dict],
+    truncated: Iterable[str] = (),
 ) -> tuple[list[dict], list[dict]]:
     """Demote every ``covered_by_unit_test`` claim the evidence does not prove.
 
-    A claim stands only when its ``unit_test_ref`` is ``file › exact test
-    name``, the file is one we read, the test is in it, the quoted
-    ``coverage_evidence`` is inside that test, and CI (or the image build)
-    actually runs the file. Returns ``(demoted, surviving)``; each surviving
-    entry carries the extracted test body for the semantic check.
+    A claim stands only when every ``unit_test_ref`` entry (several may be
+    listed, ``a › one; a › two``) is ``file › exact test name``, the file is
+    one we read, the test is in it, the quoted ``coverage_evidence`` is
+    inside those tests, and CI (or the image build) actually runs each file.
+    Returns ``(demoted, surviving)``; each surviving entry carries the cited
+    test bodies and, for rule AP, every sibling test the critic must also
+    read before it may call a claim missing.
     """
     demoted, surviving = [], []
     for section, i, case in iter_cases(test_plan):
         if not case.get("covered_by_unit_test"):
             continue
         ref = case.get("unit_test_ref") or ""
+        ref_text = ref if isinstance(ref, str) else " ".join(map(str, ref))
         why = None
-        parsed = parse_unit_test_ref(ref)
-        body = None
-        path = None
-        if _HEARSAY_RE.search(ref):
+        refs = parse_unit_test_refs(ref)
+        bodies: list[str] = []
+        cited: list[tuple[str, str]] = []
+        if _HEARSAY_RE.search(ref_text):
             why = ("coverage was taken from a PR description or commit message, not from the "
                    "test code; not counted as covered")
-        elif not parsed:
+        elif not refs:
             why = "no `file › test name` citation, so the coverage cannot be checked; not counted as covered"
         else:
-            path = _find_source(parsed[0], test_sources)
-            if path is None:
-                why = f"{parsed[0]} was not read when this plan was written, so its coverage is unproven"
-            else:
-                body = extract_test_body(test_sources[path], parsed[1])
+            for file, name in refs:
+                path = _find_source(file, test_sources)
+                if path is None:
+                    why = f"{file} was not read when this plan was written, so its coverage is unproven"
+                    break
+                body = extract_test_body(test_sources[path], name)
                 if body is None:
-                    why = f"no test named \"{parsed[1]}\" in {path}"
-                elif not _evidence_in_body(case.get("coverage_evidence") or "", body):
-                    why = (f"the assertion quoted as evidence is not in {path} › {parsed[1]}, so the "
-                           "test body was not shown to check this case")
-                else:
+                    why = f"no test named \"{name}\" in {path}"
+                    break
+                bodies.append(body)
+                cited.append((path, name))
+            if not why and not _evidence_in_body(case.get("coverage_evidence") or "", "\n".join(bodies)):
+                why = (f"the assertion quoted as evidence is not in {join_unit_test_refs(f'{p} › {n}' for p, n in cited)}, "
+                       "so the test body was not shown to check this case")
+            if not why:
+                for path in dict.fromkeys(p for p, _ in cited):
                     st = (suites or {}).get(path) or {"status": "unknown", "why": "CI was not checked"}
                     if st["status"] == "not_run":
                         why = f"tests exist but are not run in CI ({st['why']}); not treated as proof"
-                    elif st["status"] != "runs":
+                        break
+                    if st["status"] != "runs":
                         why = f"could not confirm CI runs {path} ({st['why']}); not treated as proof"
+                        break
         if why:
             _demote(case, why)
             demoted.append({"case_id": f"{section}:{i}", "title": case.get("title"), "reason": why})
         else:
-            surviving.append({"case_id": f"{section}:{i}", "section": section, "index": i,
-                              "case": case, "test_ref": f"{path} › {parsed[1]}", "test_body": body})
+            siblings, unshown = collect_sibling_tests(
+                cited, test_sources, f"{case.get('expected') or ''} {case.get('test_data') or ''}", truncated)
+            surviving.append({"case_id": f"{section}:{i}", "section": section, "index": i, "kind": "claim",
+                              "case": case, "test_ref": join_unit_test_refs(f"{p} › {n}" for p, n in cited),
+                              "test_body": "\n\n".join(bodies), "siblings": siblings, "unshown": unshown})
     return demoted, surviving
 
 
-def apply_coverage_verdicts(surviving: list[dict], verdicts: dict[str, dict] | None) -> list[dict]:
+#: A gap that already says it could not be checked is not re-checked.
+_GAP_NOT_CLAIM_RE = re.compile(
+    r"gap not verified|not read when this plan was written|not run in CI|could not confirm CI|"
+    r"PR description|commit message|coverage check could not run|returned no verdict|"
+    r"no `file › test name` citation|no test named", re.I)
+
+
+def _note_gap(report: list[dict], section: str, case: dict, action: str, old: str, reason: str) -> None:
+    case.setdefault("grounding_downgrades", []).append(
+        {"claim": f"rule AP: unit_test_gap \"{old[:140]}\"", "reason": reason})
+    report.append({"section": section, "title": (case.get("title") or "")[:140], "rule": "AP",
+                   "action": action, "reason": reason})
+
+
+def collect_gap_rechecks(test_plan, test_sources: dict[str, str], truncated: Iterable[str] = (),
+                         report: list[dict] | None = None) -> list[dict]:
+    """Rule AP: every ``unit_test_gap`` the generator wrote, re-grepped.
+
+    Runs before ``enforce_unit_test_coverage`` so it sees only the model's
+    own gaps, never a demotion reason code wrote. For each gap that names
+    claims as missing, the cited test file and the PR's other test files
+    are searched for tests that share the gap's key values (inputs,
+    boundaries, expected values). Those candidates go to the coverage
+    critic with the case (``kind: "gap"``); ``apply_gap_verdicts`` drops
+    what they assert. A gap whose test file was not read, or read only in
+    part with no candidate found, is re-worded "gap not verified" here.
+    """
+    report = report if report is not None else []
+    truncated = set(truncated or ())
+    items = []
+    for section, i, case in iter_cases(test_plan):
+        gap = (case.get("unit_test_gap") or "").strip()
+        if case.get("covered_by_unit_test") or not gap or _GAP_NOT_CLAIM_RE.search(gap):
+            continue
+        refs = parse_unit_test_refs(case.get("unit_test_ref"))
+        cited, bodies, unread = [], [], []
+        for file, name in refs:
+            path = _find_source(file, test_sources)
+            if path is None:
+                unread.append(file)
+                continue
+            body = extract_test_body(test_sources[path], name)
+            if body is not None:
+                cited.append((path, name))
+                bodies.append(body)
+        if unread and not cited:
+            new = f"gap not verified: {', '.join(unread)} was not read, so no test in it was checked — {gap}"
+            case["unit_test_gap"] = new
+            _note_gap(report, section, case, "marked", gap,
+                      f"{', '.join(unread)} was not read; the gap is unverified, not confirmed")
+            continue
+        anchor = cited or [(p, "") for p in ({_find_source(f, test_sources) for f, _ in refs} - {None})]
+        siblings, unshown = collect_sibling_tests(
+            [(p, n) for p, n in anchor], test_sources,
+            f"{gap} {case.get('expected') or ''}", truncated)
+        gap_tokens = _key_tokens(gap)
+        candidates = [s for s in siblings if _key_tokens(s["body"]) & gap_tokens]
+        if not candidates:
+            if unshown:
+                shown = join_unit_test_refs(f"{p} › {n}" for p, n in cited) or "the cited test"
+                new = f"gap not verified: only {shown} was read — {gap}"
+                case["unit_test_gap"] = new
+                _note_gap(report, section, case, "marked", gap,
+                          f"not every test was read ({'; '.join(unshown[:3])}); the gap is unverified")
+            continue
+        items.append({"case_id": f"{section}:{i}", "section": section, "index": i, "kind": "gap",
+                      "case": case, "gap": gap,
+                      "test_ref": join_unit_test_refs(f"{p} › {n}" for p, n in cited),
+                      "test_body": "\n\n".join(bodies), "siblings": siblings, "unshown": unshown})
+    return items
+
+
+def _covering(v: dict | None, test_sources: dict[str, str]) -> list[dict]:
+    """The critic's ``covering_tests`` that hold: the test exists and the quoted assertion is in it."""
+    out = []
+    for c in (v or {}).get("covering_tests") or []:
+        if not isinstance(c, dict):
+            continue
+        parsed = parse_unit_test_ref(c.get("ref"))
+        if not parsed:
+            continue
+        path = _find_source(parsed[0], test_sources)
+        body = extract_test_body(test_sources[path], parsed[1]) if path else None
+        if body and _evidence_in_body(c.get("assertion") or "", body):
+            out.append({"path": path, "name": parsed[1], "ref": f"{path} › {parsed[1]}",
+                        "assertion": (c.get("assertion") or "").strip()})
+    return out
+
+
+def _ci_blocker(paths: Iterable[str], suites: dict[str, dict] | None) -> str | None:
+    for path in dict.fromkeys(paths):
+        st = (suites or {}).get(path) or {"status": "unknown", "why": "CI was not checked"}
+        if st["status"] == "not_run":
+            return f"{path} is not run in CI ({st['why']}); not treated as proof"
+        if st["status"] != "runs":
+            return f"could not confirm CI runs {path} ({st['why']}); not treated as proof"
+    return None
+
+
+def _unverified_prefix(s: dict) -> str:
+    if not s.get("unshown"):
+        return ""
+    return f"gap not verified: only {s['test_ref'] or 'the cited test'} and the tests shown with it were read — "
+
+
+def apply_coverage_verdicts(surviving: list[dict], verdicts: dict[str, dict] | None,
+                            test_sources: dict[str, str] | None = None,
+                            suites: dict[str, dict] | None = None) -> list[dict]:
     """Demote the cases the semantic check did not call fully covered.
 
     ``verdicts`` maps case_id to ``{"verdict": "full"|"partial"|"none",
-    "missing": str}``. None means the check could not run: then nothing is
-    confirmed, and every surviving claim is demoted with that reason.
+    "missing": str, "covering_tests": [{"ref", "assertion"}]}``. None means
+    the check could not run: then nothing is confirmed, and every surviving
+    claim is demoted with that reason. Sibling tests the critic relied on
+    are added to ``unit_test_ref`` once their assertion is found in them
+    (rule AP) and their file's CI runs.
     """
     demoted = []
     for s in surviving:
         v = (verdicts or {}).get(s["case_id"]) if verdicts is not None else None
+        case = s["case"]
+        extra = [c for c in _covering(v, test_sources or {}) if c["ref"] not in s["test_ref"].split("; ")]
         if verdicts is None:
             why = "the coverage check could not run, so this case's coverage is unconfirmed"
         elif not v:
             why = "the coverage check returned no verdict for this case; not counted as covered"
         elif v.get("verdict") == "full":
-            continue
+            blocker = _ci_blocker((c["path"] for c in extra), suites) if extra else None
+            if not blocker:
+                if extra:
+                    case["unit_test_ref"] = join_unit_test_refs([s["test_ref"], *(c["ref"] for c in extra)])
+                    case["coverage_evidence"] = "\n".join(
+                        [case.get("coverage_evidence") or "", *(c["assertion"] for c in extra)]).strip()
+                continue
+            why = f"the other claims are asserted by {join_unit_test_refs(c['ref'] for c in extra)}, but {blocker}"
         elif v.get("verdict") == "partial":
-            why = f"{s['test_ref']} covers only part of this case — missing: {v.get('missing') or 'unspecified'}"
+            refs = join_unit_test_refs([s["test_ref"], *(c["ref"] for c in extra)])
+            if extra:
+                case["unit_test_ref"] = refs
+            why = (f"{_unverified_prefix(s)}{refs} covers only part of this case — missing: "
+                   f"{v.get('missing') or 'unspecified'}")
         else:
-            why = f"{s['test_ref']} does not check this case's condition: {v.get('missing') or 'unspecified'}"
-        _demote(s["case"], why)
-        demoted.append({"case_id": s["case_id"], "title": s["case"].get("title"), "reason": why})
+            why = (f"{_unverified_prefix(s)}{s['test_ref']} does not check this case's condition: "
+                   f"{v.get('missing') or 'unspecified'}")
+        _demote(case, why)
+        demoted.append({"case_id": s["case_id"], "title": case.get("title"), "reason": why})
     return demoted
 
 
-COVERAGE_CRITIC_SYSTEM_PROMPT = """You check whether an automated test proves a manual test case.
+def apply_gap_verdicts(items: list[dict], verdicts: dict[str, dict] | None,
+                       test_sources: dict[str, str], suites: dict[str, dict] | None,
+                       report: list[dict] | None = None) -> list[dict]:
+    """Rule AP, second half: drop the gap claims another test asserts.
 
-For each item you get one manual case (title, steps, expected result) and the
-exact source of one test. Answer "full" only if an assertion in that test body
-checks the case's exact condition: the same input shape, the same position or
-boundary, and EVERY claim in the expected result. Anything less is "partial"
-(some claims asserted, others not) or "none".
+    ``full``: every claim is asserted by the tests the critic names (each
+    one found in the file, its assertion found in its body). A non-UI case
+    becomes ``covered_by_unit_test`` with all of them as refs, when CI runs
+    their files; a UI case keeps its manual run but no longer says the
+    claims are missing. ``partial`` with named tests: the gap shrinks to
+    what is left and the tests join the refs. Anything else leaves the
+    generator's gap as it was. Each change is a ``grounding_downgrades``
+    entry on the case and a ``report`` finding.
+    """
+    report = report if report is not None else []
+    for it in items:
+        v = (verdicts or {}).get(it["case_id"])
+        case, old = it["case"], it["gap"]
+        covering = _covering(v, test_sources)
+        if not v or not covering or v.get("verdict") not in ("full", "partial"):
+            continue
+        cited = [r for r in it["test_ref"].split("; ") if r]
+        refs = join_unit_test_refs([*cited, *(c["ref"] for c in covering)])
+        named = join_unit_test_refs(c["ref"] for c in covering)
+        if v.get("verdict") == "full":
+            ui = (case.get("surface") or "") in UI_SURFACES
+            blocker = _ci_blocker((c["path"] for c in covering), suites)
+            case["unit_test_ref"] = refs
+            if not ui and not blocker:
+                case["covered_by_unit_test"] = True
+                case["coverage_evidence"] = "\n".join(
+                    [case.get("coverage_evidence") or "", *(c["assertion"] for c in covering)]).strip()
+                case.pop("unit_test_gap", None)
+                _note_gap(report, it["section"], case, "fixed", old,
+                          f"re-read the test files: {named} assert these claims, so the case is fully covered by {refs}")
+            elif not ui:
+                case["unit_test_gap"] = f"every claim is asserted by {refs}, but {blocker}"
+                _note_gap(report, it["section"], case, "fixed", old,
+                          f"re-read the test files: {named} assert these claims; {blocker}")
+            else:
+                case["unit_test_gap"] = (f"not missing from the unit tests — {refs} assert these claims; "
+                                         f"this case stays manual because it checks the {case.get('surface')} itself")
+                _note_gap(report, it["section"], case, "fixed", old,
+                          f"re-read the test files: {named} assert the claims the gap called missing")
+        else:
+            missing = (v.get("missing") or "").strip()
+            # Only a test the gap did not already cite changes it; the critic
+            # rephrasing the gap about the cited test is not a correction.
+            if not missing or not [c for c in covering if c["ref"] not in cited]:
+                continue
+            case["unit_test_ref"] = refs
+            case["unit_test_gap"] = f"{refs} cover only part of this case — missing: {missing}"
+            _note_gap(report, it["section"], case, "fixed", old,
+                      f"re-read the test files: {named} assert part of what the gap called missing; "
+                      f"still missing: {missing}")
+    return report
+
+
+COVERAGE_CRITIC_SYSTEM_PROMPT = """You check whether automated tests prove a manual test case.
+
+For each item you get one manual case (title, steps, expected result), the
+exact source of the test(s) it cites, and the source of the OTHER tests in
+the same file and in the change's other test files. Judge against ALL the
+tests shown, not only the cited one: a cited `it.each` table often leaves a
+boundary out that the plain test right after it asserts. A claim is covered
+when ANY shown test asserts it with the same input shape, the same position
+or boundary, and the same expected value.
+
+Answer "full" only if every claim in the expected result is asserted by some
+shown test. Anything less is "partial" (some claims asserted, others not) or
+"none".
 
 Be literal. Examples of "partial" or "none":
-- The case puts a value past a size or position limit; the test puts it first.
-- The case claims two things (a value AND its unit or format); the test asserts one.
-- The test checks a mock was called, the case checks an observable outcome.
-- The test name says it, but no assertion in the body checks it.
+- The case puts a value past a size or position limit; no test puts it there.
+- The case claims two things (a value AND its unit or format); the tests assert one.
+- A test checks a mock was called, the case checks an observable outcome.
+- A test name says it, but no assertion in its body checks it.
 
-For anything short of "full", `missing` names exactly what the test does not
-assert, in one sentence."""
+In `covering_tests` list every test whose assertions you relied on, cited
+test included: `ref` is "<file> › <exact test name as shown>", `assertion`
+is the assertion line copied verbatim from that test's body. For anything
+short of "full", `missing` names, in one sentence, only the claims NO shown
+test asserts.
+
+Some items say "The plan claims these are missing". Check that claim against
+every test shown; do not repeat it unless no shown test asserts it."""
 
 REPORT_COVERAGE_TOOL = {
     "name": "report_coverage",
-    "description": "Report, per case, whether the cited test proves it.",
+    "description": "Report, per case, whether the shown tests prove it.",
     "input_schema": {
         "type": "object",
         "properties": {
@@ -1386,6 +1778,17 @@ REPORT_COVERAGE_TOOL = {
                         "case_id": {"type": "string"},
                         "verdict": {"type": "string", "enum": ["full", "partial", "none"]},
                         "missing": {"type": "string"},
+                        "covering_tests": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "ref": {"type": "string"},
+                                    "assertion": {"type": "string"},
+                                },
+                                "required": ["ref", "assertion"],
+                            },
+                        },
                     },
                     "required": ["case_id", "verdict"],
                 },
@@ -1401,11 +1804,20 @@ def build_coverage_critic_message(surviving: list[dict]) -> str:
     for s in surviving:
         c = s["case"]
         steps = "\n".join(f"  {n}. {st}" for n, st in enumerate(c.get("steps") or [], 1))
-        parts.append(
-            f"### {s['case_id']}\nTitle: {c.get('title')}\nSteps:\n{steps}\n"
-            f"Expected: {c.get('expected')}\nTest data: {c.get('test_data') or '-'}\n"
-            f"Cited test: {s['test_ref']}\n```\n{s['test_body'][:6000]}\n```"
-        )
+        part = (f"### {s['case_id']}\nTitle: {c.get('title')}\nSteps:\n{steps}\n"
+                f"Expected: {c.get('expected')}\nTest data: {c.get('test_data') or '-'}\n")
+        if s.get("kind") == "gap":
+            part += f"The plan claims these are missing from the tests: {s['gap']}\n"
+        if s.get("test_body"):
+            part += f"Cited test: {s['test_ref']}\n```\n{s['test_body'][:6000]}\n```"
+        sib = s.get("siblings") or []
+        if sib:
+            part += "\nOther tests in the same file and the change's test files:"
+            for t in sib:
+                part += f"\n#### {t['ref']}\n```\n{t['body']}\n```"
+        if s.get("unshown"):
+            part += "\nNot shown (too long or not read): " + "; ".join(s["unshown"][:10])
+        parts.append(part)
     return "\n\n".join(parts)
 
 
@@ -1413,7 +1825,9 @@ def parse_coverage_verdicts(raw) -> dict[str, dict]:
     out = {}
     for v in (raw or {}).get("verdicts") or []:
         if isinstance(v, dict) and v.get("case_id"):
-            out[str(v["case_id"])] = {"verdict": v.get("verdict"), "missing": v.get("missing") or ""}
+            out[str(v["case_id"])] = {"verdict": v.get("verdict"), "missing": v.get("missing") or "",
+                                      "covering_tests": [c for c in v.get("covering_tests") or []
+                                                         if isinstance(c, dict)]}
     return out
 
 

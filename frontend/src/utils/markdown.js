@@ -874,9 +874,11 @@ export const rereadDowngrades = (plan) => {
   ;(Array.isArray(r?.findings) ? r.findings : []).forEach((f) => {
     // Fixes are counted, not listed — except a corrected endpoint path (rule AI):
     // the tester must know the plan now calls a different path than the generator wrote.
-    if (f.action === 'fixed' && !(f.rule === 'AI' && /callable path is/.test(f.reason || ''))) return
+    // So is a unit-test gap corrected by rule AP: the case's coverage changed.
+    if (f.action === 'fixed' && f.rule !== 'AP' && !(f.rule === 'AI' && /callable path is/.test(f.reason || ''))) return
     const who = f.title ? `“${f.title}”` : (f.section || 'the plan')
-    const verb = f.action === 'moved' ? 'moved out of the graded cases' : f.action === 'fixed' ? 'endpoint path corrected' : 'downgraded'
+    const fixedVerb = f.rule === 'AP' ? 'unit-test gap corrected' : 'endpoint path corrected'
+    const verb = f.action === 'moved' ? 'moved out of the graded cases' : f.action === 'fixed' ? fixedVerb : 'downgraded'
     out.push(`${who} — ${verb}: ${f.reason} (rule ${f.rule})`)
   })
   return out
