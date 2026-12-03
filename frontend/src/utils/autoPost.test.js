@@ -3,6 +3,12 @@ import assert from 'node:assert/strict'
 
 import { describeAutoPost } from './autoPost.js'
 
+test('coverage review explains the hold instead of exposing a reason code', () => {
+  const text = describeAutoPost({ action: 'skipped', reason: 'coverage_review', detail: 'Review Save draft: expected result changed' })
+  assert.match(text, /replacement needs review/)
+  assert.match(text, /Save draft/)
+})
+
 test('a transition that does not auto-post adds nothing', () => {
   assert.equal(describeAutoPost(null), '')
 })

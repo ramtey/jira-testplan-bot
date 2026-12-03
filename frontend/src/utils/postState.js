@@ -45,8 +45,10 @@ const describeMiss = (last) => {
     case 'freshness_unknown':
       return {
         warning: 'Not auto-posted',
-        hint: `Not auto-posted: could not confirm the plan is newer than the merged code (${last.detail}).`,
+        hint: `Not auto-posted: ${last.detail}.`,
       }
+    case 'coverage_review':
+      return { warning: 'Replacement needs review', hint: last.detail }
     case 'empty_plan':
       return { warning: 'Not auto-posted', hint: 'Not auto-posted: the plan has no cases.' }
     case 'plan_comment_exists':

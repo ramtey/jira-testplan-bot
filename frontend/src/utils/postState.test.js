@@ -15,6 +15,15 @@ const plan = { plan_id: 9, version: 3 }
 const runs = [{ plan_id: 9, ticket_keys: ['SK-1'] }]
 const at = (over) => planPostState({ plan, ticketKey: 'sk-1', ticketStatus: 'In Testing', postState: state(over), runs })
 
+test('coverage hold names the affected test and the version still in Jira', () => {
+  const s = at({
+    live_own_plan: { plan_id: 4, version: 2 },
+    last_auto_post: { action: 'skipped', reason: 'coverage_review', detail: 'Review Save draft: expected result changed', plan_id: 9 },
+  })
+  assert.match(s.hint, /Jira still shows v2/)
+  assert.match(s.hint, /Review Save draft/)
+})
+
 test('the live version is quiet, with a chip instead of a button to press', () => {
   const s = at({ live_own_plan: { plan_id: 9, version: 3 } })
   assert.equal(s.mode, 'live')

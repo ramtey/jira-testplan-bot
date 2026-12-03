@@ -831,6 +831,25 @@ class GitHubClient:
                 return email
         return None
 
+    async def fetch_pr_metadata(self, pr_url: str) -> dict | None:
+        """Read merge metadata without depending on files or comments enrichment."""
+        parsed = self._parse_github_url(pr_url)
+        if not self.token or not parsed:
+            return None
+        owner, repo, number = parsed
+        try:
+            async with httpx.AsyncClient(timeout=10) as client:
+                response = await client.get(
+                    f"{self.base_url}/repos/{owner}/{repo}/pulls/{number}",
+                    headers=self._headers(),
+                )
+                response.raise_for_status()
+                data = response.json()
+                return data if isinstance(data, dict) else None
+        except (httpx.HTTPError, ValueError):
+            logger.warning("Could not read merge metadata for %s", pr_url)
+            return None
+
     async def fetch_pr_commit_messages(self, pr_url: str) -> list[str] | None:
         """Every commit message on a PR (first 300), or None when not read.
 

@@ -20,6 +20,8 @@ export const describeAutoPost = (autoPost) => {
       return ' · no plan of its own yet, so nothing was posted'
     case 'empty_plan':
       return ' · plan has no cases, so it was not posted'
+    case 'coverage_review':
+      return ` · replacement needs review: ${detail || 'existing test coverage changed'}`
     case 'already_live':
     case 'plan_comment_exists':
       // A newer version held back says so ("v2 not posted to Jira …").

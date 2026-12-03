@@ -552,6 +552,7 @@ def _empty_report(phase: str, when: str, created_at: Any) -> dict:
     return {
         "phase": phase, "checked_at": when, "plan_created_at": _fmt(created_at) or None,
         "checked": 0, "changes": [], "unreadable": [], "refuse": [],
+        "unverified": [], "retryable_refusals": [],
         "blockers_dropped": [], "blockers_unverified": [], "deployment_notes_replaced": [],
         "build_check_added": [], "stale_sentences_marked": [], "unmerged_flags_cleared": 0,
         "modified": False,
@@ -597,6 +598,14 @@ async def recheck_pr_states(plan: dict, *, phase: str, github=None, created_at: 
                                 "merged_at": e.get("merged_at"), "readable": phase != PHASE_POST}
             continue
         states[e["url"]] = {**cur, "readable": True}
+        if (cur.get("state") == PR_STATE_UNKNOWN or not e.get("head_sha")
+                or not cur.get("head_sha")):
+            report["unverified"].append(f"{label}: state or recorded/current head commit missing")
+        if (e.get("state") == PR_STATE_MERGED and cur.get("state") != PR_STATE_MERGED):
+            report["unverified"].append(f"{label}: merged state could not be confirmed")
+        if (e.get("state") == PR_STATE_MERGED and cur.get("state") == PR_STATE_MERGED
+                and (not _same_sha(e.get("merge_commit_sha"), cur.get("merge_commit_sha")))):
+            report["unverified"].append(f"{label}: recorded/current merge commit missing or different")
         if kind == "head_changed":
             report["refuse"].append(
                 f"{label} has new commits since the plan was written (grounded on {_sha(e.get('head_sha'))}, "
@@ -621,6 +630,7 @@ async def recheck_pr_states(plan: dict, *, phase: str, github=None, created_at: 
                 report["refuse"].append(
                     f"{label} merged after the plan was written, and the merged code could not be confirmed "
                     f"identical to what the plan was written from ({detail.get('why')}) — regenerate the plan")
+                report["retryable_refusals"].append(report["refuse"][-1])
     if report["refuse"]:
         return report
 

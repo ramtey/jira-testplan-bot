@@ -20,6 +20,10 @@ from src.app.services import auto_post, queue_watcher
 from .conftest import noop_get_db
 
 PLAN_BODY = {
+    "source_provenance": {"pull_requests": [{
+        "url": "pr/1", "used_as_grounding": True, "state": "merged",
+        "head_sha": "a" * 40, "merge_commit_sha": "b" * 40,
+    }]},
     "happy_path": [
         {"title": "Saving a draft keeps it", "steps": ["Open", "Save"], "expected_result": "Kept"}
     ],
@@ -73,6 +77,12 @@ class _Harness:
             side_effect=self.post_error, return_value=self.post_result
         )
         self._patches = [
+            patch.object(auto_post, "VERIFICATION_RETRY_DELAY_S", 0),
+            patch.object(auto_post.GitHubClient, "fetch_pr_metadata", AsyncMock(return_value=None)),
+            patch.object(auto_post.GitHubClient, "fetch_pr_details", AsyncMock(return_value=SimpleNamespace(
+                merged=True, head_sha="a" * 40, merge_commit_sha="b" * 40,
+                merged_at="2026-10-15T00:00:00Z", files_changed=[],
+            ))),
             patch.object(auto_post, "get_db", noop_get_db),
             patch.object(repo, "list_runs_with_plans_by_ticket", AsyncMock(return_value=self.rows)),
             patch.object(repo, "list_live_plans_for_ticket", AsyncMock(return_value=self.live)),
@@ -422,6 +432,8 @@ async def test_manual_posts_are_logged_and_never_raise():
 
 
 async def test_sweep_asks_only_for_tickets_that_entered_the_status(monkeypatch):
+    monkeypatch.setattr(settings, "auto_post_on_queue", False)
+    monkeypatch.setattr(settings, "uat_auto_queue", False)
     monkeypatch.setattr(settings, "auto_post_status", "In Testing")
     monkeypatch.setattr(settings, "auto_post_lookback_hours", 24)
     search = AsyncMock(return_value=["SK-1"])
@@ -625,3 +637,135 @@ async def test_a_dry_run_takes_no_lease():
         await auto_post.auto_post_own_plan(h.jira, "SK-1", dry_run=True)
     h.claim.assert_not_awaited()
     h.release.assert_not_awaited()
+
+
+async def test_missing_merge_time_recovers_without_alerting():
+    with _Harness(prs=[_merged(merged_at=None)]) as h, patch.object(auto_post, "_alert") as alert:
+        lookup = auto_post.GitHubClient.fetch_pr_metadata
+        lookup.side_effect = [None, {"merged": True, "merged_at": "2026-10-15T00:00:00Z"}]
+        out = await auto_post.auto_post_own_plan(h.jira, "SK-1")
+    assert out.action == auto_post.POSTED
+    assert lookup.await_count == 2
+    h.post_one.assert_awaited_once()
+    # The notification adapter sees only the final successful result.
+    assert all(call.args[0].action == auto_post.POSTED for call in alert.call_args_list)
+    assert h.add_event.await_count == 1
+
+
+async def test_missing_metadata_stops_after_three_attempts_and_keeps_v1():
+    with _Harness(rows=[_regenerated_row()], live=[_live()], prs=[_merged(merged_at=None)]) as h:
+        out = await auto_post.auto_post_own_plan(h.jira, "SK-1")
+        assert auto_post.GitHubClient.fetch_pr_metadata.await_count == 3
+    assert out.reason == auto_post.FAIL_FRESHNESS_UNKNOWN
+    assert "retries exhausted" in out.detail and "Jira still shows v1" in out.detail
+    h.post_one.assert_not_awaited()
+    h.release.assert_awaited_once()
+
+
+async def test_metadata_fallback_does_not_bypass_stale_merge_check():
+    with _Harness(prs=[_merged(merged_at=None)]) as h:
+        auto_post.GitHubClient.fetch_pr_metadata.return_value = {
+            "merged": True, "merged_at": "2026-10-17T00:00:00Z",
+        }
+        out = await auto_post.auto_post_own_plan(h.jira, "SK-1")
+    assert out.reason == auto_post.SKIP_STALE_PLAN
+    h.post_one.assert_not_awaited()
+
+
+async def test_unreadable_grounding_is_retried_then_refused():
+    with _Harness() as h:
+        auto_post.GitHubClient.fetch_pr_details.return_value = None
+        out = await auto_post.auto_post_own_plan(h.jira, "SK-1")
+        assert auto_post.GitHubClient.fetch_pr_details.await_count == 3
+    assert out.reason == auto_post.FAIL_FRESHNESS_UNKNOWN
+    h.post_one.assert_not_awaited()
+
+
+async def test_same_title_with_weaker_assertion_does_not_replace_live_plan():
+    old = _stored()
+    previous = json.loads(old.body)
+    previous["happy_path"][0]["expected"] = "Kept, including every attachment"
+    old.body = json.dumps(previous)
+    with _Harness(rows=[_regenerated_row()], live=[_live()]) as h:
+        auto_post.plan_repository.get_plan_with_cases.side_effect = [(_stored(9), []), (old, [])]
+        out = await auto_post.auto_post_own_plan(h.jira, "SK-1")
+    assert out.reason == auto_post.SKIP_COVERAGE_REVIEW
+    assert "Saving a draft" in out.detail and "Jira still shows v1" in out.detail
+    h.post_one.assert_not_awaited()
+
+
+async def test_verification_deadline_keeps_live_plan(monkeypatch):
+    monkeypatch.setattr(auto_post, "VERIFICATION_TIMEOUT_S", 0)
+    with _Harness() as h:
+        async def stalled(*args, **kwargs):
+            await auto_post.asyncio.sleep(1)
+        auto_post.GitHubClient.fetch_pr_details.side_effect = stalled
+        out = await auto_post.auto_post_own_plan(h.jira, "SK-1")
+    assert out.reason == auto_post.FAIL_FRESHNESS_UNKNOWN
+    assert "timed out" in out.detail
+    h.post_one.assert_not_awaited()
+
+
+async def test_unreadable_grounding_recovers_then_posts_once():
+    with _Harness() as h:
+        fetch = auto_post.GitHubClient.fetch_pr_details
+        fetch.side_effect = [None, fetch.return_value]
+        out = await auto_post.auto_post_own_plan(h.jira, "SK-1")
+    assert out.action == auto_post.POSTED
+    assert fetch.await_count == 2
+    h.post_one.assert_awaited_once()
+
+
+async def test_new_commits_stop_without_retrying_or_posting():
+    with _Harness() as h:
+        fetch = auto_post.GitHubClient.fetch_pr_details
+        fetch.return_value.head_sha = "c" * 40
+        out = await auto_post.auto_post_own_plan(h.jira, "SK-1")
+    assert out.reason == auto_post.SKIP_GROUNDING_MOVED
+    assert fetch.await_count == 1
+    h.post_one.assert_not_awaited()
+
+
+async def test_replacement_without_commit_provenance_is_not_auto_approved():
+    stored = _stored()
+    body = json.loads(stored.body)
+    del body["source_provenance"]
+    stored.body = json.dumps(body)
+    with _Harness(rows=[_regenerated_row()], live=[_live()]) as h:
+        auto_post.plan_repository.get_plan_with_cases.return_value = (stored, [])
+        out = await auto_post.auto_post_own_plan(h.jira, "SK-1")
+    assert out.reason == auto_post.SKIP_GROUNDING_MOVED
+    assert "no recorded grounding PRs" in out.detail
+    h.post_one.assert_not_awaited()
+
+
+async def test_unknown_current_head_cannot_pass_as_unchanged():
+    with _Harness() as h:
+        auto_post.GitHubClient.fetch_pr_details.return_value.head_sha = None
+        out = await auto_post.auto_post_own_plan(h.jira, "SK-1")
+    assert out.reason == auto_post.FAIL_FRESHNESS_UNKNOWN
+    h.post_one.assert_not_awaited()
+
+
+async def test_failed_refresh_is_discarded_before_retry():
+    calls = []
+    async def recheck(body, **kwargs):
+        calls.append(json.loads(json.dumps(body)))
+        body["partial_refresh"] = True
+        return {"refuse": [], "changes": [], "modified": False,
+                "unreadable": ["PR unavailable"] if len(calls) == 1 else []}
+    with _Harness() as h, patch.object(auto_post, "recheck_pr_states", recheck):
+        out = await auto_post.auto_post_own_plan(h.jira, "SK-1")
+    assert out.action == auto_post.POSTED
+    assert len(calls) == 2 and all("partial_refresh" not in body for body in calls)
+    h.post_one.assert_awaited_once()
+
+
+async def test_unreadable_merge_tree_retries_instead_of_requesting_regeneration():
+    report = {"refuse": ["merge tree unreadable"], "retryable_refusals": ["merge tree unreadable"],
+              "unreadable": [], "changes": [], "modified": False}
+    with _Harness() as h, patch.object(auto_post, "recheck_pr_states", AsyncMock(return_value=report)) as check:
+        out = await auto_post.auto_post_own_plan(h.jira, "SK-1")
+    assert check.await_count == 3
+    assert out.reason == auto_post.FAIL_FRESHNESS_UNKNOWN
+    h.post_one.assert_not_awaited()

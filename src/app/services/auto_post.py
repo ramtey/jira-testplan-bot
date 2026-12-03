@@ -46,6 +46,7 @@ Every outcome is returned with its reason, never collapsed into "done".
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
 import os
@@ -58,6 +59,7 @@ from pathlib import Path
 
 from src.app.config import settings
 from src.app.db.mongo import get_db
+from src.app.github_client import GitHubClient
 from src.app.jira_client import (
     JiraClient,
     PlanCommentKind,
@@ -65,8 +67,9 @@ from src.app.jira_client import (
     _is_legacy_batch_comment,
 )
 from src.app.repositories import auto_post_repository, plan_repository
-from src.app.pr_state_recheck import PHASE_POST, recheck_pr_states
+from src.app.pr_state_recheck import PHASE_POST, grounding_entries, recheck_pr_states
 from src.app.services import plan_posting, plan_service, related_tickets
+from src.app.services.plan_replacement import coverage_problem
 from src.app.source_grounding import PR_STATE_MERGED, classify_pr_state
 from src.app import uat_readiness
 
@@ -84,6 +87,7 @@ SKIP_STALE_PLAN = "stale_plan"
 # A PR the plan is grounded on moved since it was written (new commits,
 # closed, or merged code that differs): src/app/pr_state_recheck.py.
 SKIP_GROUNDING_MOVED = "grounding_moved"
+SKIP_COVERAGE_REVIEW = "coverage_review"
 # Not an auto-post outcome: a plan generated before its ticket reached
 # testing. History only, so "nothing logged" never has to be explained.
 SKIP_NOT_IN_TESTING = "not_in_testing"
@@ -103,6 +107,9 @@ _FORMATTER = (
     Path(__file__).resolve().parents[3] / "frontend" / "scripts" / "format-plan-jira.mjs"
 )
 _FORMAT_TIMEOUT_S = 30
+VERIFICATION_ATTEMPTS = 3
+VERIFICATION_RETRY_DELAY_S = 1
+VERIFICATION_TIMEOUT_S = 90
 
 
 @dataclass
@@ -310,6 +317,61 @@ def freshness_problem(
     return None
 
 
+async def _verify_plan(jira, members: list[str], original: dict, created_at, *, require_grounding=False):
+    """Retry reads only; never retry a Jira write or persist a partial refresh.
+
+    The total deadline leaves room under the posting lease. Only a final
+    unresolved result reaches notification/history; recovered failures are quiet.
+    """
+    if require_grounding and not grounding_entries(original):
+        return original, {}, (SKIPPED, SKIP_GROUNDING_MOVED,
+                             "the replacement has no recorded grounding PRs; regenerate with source evidence before auto-replacing")
+    problem = (FAILED, FAIL_FRESHNESS_UNKNOWN, "verification did not complete")
+    try:
+        async with asyncio.timeout(VERIFICATION_TIMEOUT_S):
+            for attempt in range(VERIFICATION_ATTEMPTS):
+                if attempt:
+                    await asyncio.sleep(VERIFICATION_RETRY_DELAY_S * attempt)
+                body = copy.deepcopy(original)
+                try:
+                    report = await recheck_pr_states(body, phase=PHASE_POST, created_at=created_at)
+                    permanent = [r for r in report["refuse"] if r not in report.get("retryable_refusals", [])]
+                    if permanent:
+                        return body, report, (SKIPPED, SKIP_GROUNDING_MOVED, "; ".join(report["refuse"]))
+                    unconfirmed = (report.get("unreadable", []) + report.get("unverified", [])
+                                   + report.get("retryable_refusals", []))
+                    if unconfirmed:
+                        problem = (FAILED, FAIL_FRESHNESS_UNKNOWN,
+                                   "could not verify grounding PRs: " + ", ".join(unconfirmed))
+                        continue
+                    refreshed = {c["url"] for c in report["changes"]}
+                    problem = None
+                    for member in members:
+                        serialized = copy.deepcopy(plan_service.serialize_issue(await jira.get_issue(member)))
+                        for pr in (serialized.get("development_info") or {}).get("pull_requests") or []:
+                            if (isinstance(pr, dict) and classify_pr_state(pr) == PR_STATE_MERGED
+                                    and _parse_ts(pr.get("merged_at")) is None and pr.get("url")):
+                                metadata = await GitHubClient().fetch_pr_metadata(pr["url"])
+                                if metadata and metadata.get("merged") is True:
+                                    pr["merged_at"] = metadata.get("merged_at")
+                        problem = freshness_problem(serialized, created_at, accounted_for=refreshed)
+                        if problem:
+                            action, reason, detail = problem
+                            problem = action, reason, f"{member}: {detail}"
+                            break
+                    if problem is None or problem[1] != FAIL_FRESHNESS_UNKNOWN:
+                        return body, report, problem
+                except Exception as exc:
+                    logger.warning("auto-post verification read failed (%s)", type(exc).__name__)
+                    problem = (FAILED, FAIL_FRESHNESS_UNKNOWN, f"verification read failed ({type(exc).__name__})")
+    except TimeoutError:
+        problem = (FAILED, FAIL_FRESHNESS_UNKNOWN, "verification timed out")
+    action, reason, detail = problem
+    return original, {}, (action, reason,
+        f"{detail}. Automatic verification retries exhausted; the existing Jira plan was kept. "
+        "Check GitHub/Jira access and retry. Eligible watcher sweeps will also recheck")
+
+
 def _own_plan_row(ticket_key: str, rows: list[dict]) -> dict | None:
     """The newest plan written for this ticket alone, as `pickStoredRun` picks it."""
     for row in rows:
@@ -433,7 +495,7 @@ async def auto_post_own_plan(
 
 # Outcomes worth interrupting someone for. Everything else is either a post,
 # a normal "nothing to do yet", or a choice a person already made.
-_ALERT_SKIPS = {SKIP_STALE_PLAN, SKIP_EMPTY_PLAN, SKIP_GROUNDING_MOVED}
+_ALERT_SKIPS = {SKIP_STALE_PLAN, SKIP_EMPTY_PLAN, SKIP_GROUNDING_MOVED, SKIP_COVERAGE_REVIEW}
 
 
 def _alert_text(outcome: AutoPostOutcome) -> str:
@@ -533,23 +595,21 @@ async def _decide_and_post(
         return AutoPostOutcome(key, FAILED, "plan_missing", f"plan {plan_id} not found", plan_id)
     stored, _cases = found
 
-    # Re-read every PR the plan is grounded on (src/app/pr_state_recheck.py).
-    # New commits, an abandoned PR, or merged code that differs from what the
-    # plan read: not posted. A PR that only merged: the plan is refreshed in
-    # place, and that merge no longer makes the plan stale below.
     body = json.loads(stored.body)
-    report = await recheck_pr_states(body, phase=PHASE_POST, created_at=stored.created_at)
-    if report["refuse"]:
-        return AutoPostOutcome(
-            key, SKIPPED, SKIP_GROUNDING_MOVED,
-            _prefixed(_not_posted(row, replacing), "; ".join(report["refuse"])), plan_id,
-        )
-    refreshed = {c["url"] for c in report["changes"]}
+    if replacing is not None:
+        prior = await plan_repository.get_plan_with_cases(db, plan_id=replacing.id)
+        try:
+            coverage = (coverage_problem(json.loads(prior[0].body), body) if prior else
+                        "the live plan could not be loaded; review both versions before replacing")
+        except (ValueError, TypeError):
+            coverage = "the live plan could not be read; review both versions before replacing"
+        if coverage:
+            return AutoPostOutcome(key, SKIPPED, SKIP_COVERAGE_REVIEW,
+                                   _prefixed(_not_posted(row, replacing), coverage), plan_id)
 
-    # Last of the checks because it is the slow one: the development panel
-    # fans out to GitHub for merge times, 5-14s on a real ticket.
-    serialized = plan_service.serialize_issue(await jira.get_issue(key))
-    problem = freshness_problem(serialized, stored.created_at, accounted_for=refreshed)
+    body, report, problem = await _verify_plan(
+        jira, [key], body, stored.created_at, require_grounding=replacing is not None,
+    )
     if problem:
         action, reason, detail = problem
         return AutoPostOutcome(key, action, reason, _prefixed(_not_posted(row, replacing), detail), plan_id)
@@ -701,19 +761,10 @@ async def _post_group(
         return AutoPostOutcome(key, FAILED, "plan_missing", f"plan {plan_id} not found", plan_id)
     stored, _cases = found
     body = json.loads(stored.body)
-    report = await recheck_pr_states(body, phase=PHASE_POST, created_at=stored.created_at)
-    if report["refuse"]:
-        return AutoPostOutcome(key, SKIPPED, SKIP_GROUNDING_MOVED, "; ".join(report["refuse"]), plan_id)
-    refreshed = {c["url"] for c in report["changes"]}
-
-    # Every member, not just the host: a PR merged into any of them after the
-    # plan was written leaves the plan describing code that moved.
-    for member in members:
-        serialized = plan_service.serialize_issue(await jira.get_issue(member))
-        problem = freshness_problem(serialized, stored.created_at, accounted_for=refreshed)
-        if problem:
-            action, reason, detail = problem
-            return AutoPostOutcome(key, action, reason, f"{member}: {detail}", plan_id)
+    body, report, problem = await _verify_plan(jira, members, body, stored.created_at)
+    if problem:
+        action, reason, detail = problem
+        return AutoPostOutcome(key, action, reason, detail, plan_id)
 
     if dry_run:
         return AutoPostOutcome(
