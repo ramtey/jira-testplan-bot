@@ -389,11 +389,28 @@ def _plan_attachment_line(filename: str, url: str) -> str:
 # warnings, gaps in the ticket, cases quarantined as unverifiable — and between
 # them they were a third of SK-2687's index: 25 grounding warnings, 12
 # needs-spec cases and a page of risks.
+#
+# The provenance sections join them: they record what the plan was built from,
+# not what to test, and on a ticket under an umbrella epic they list every PR
+# of the epic. SK-3315 (parent SK-3021, ~100 PRs) carried a 71-PR "GROUNDED IN"
+# list, an 8.4k-character "Grounding re-read" line and a 2.7k "Could not
+# re-read" line, which kept its index at 93KB of ADF — three comments' worth.
 _INDEX_COLLAPSED_SECTIONS = (
     "⚠️ UI GROUNDING WARNINGS",
     "⚠️ RISKS / GAPS OBSERVED",
     "🚧 NEEDS SPEC",
+    "🔄 PR STATE REFRESHED",
+    "🔗 GROUNDED IN",
 )
+
+# The sections that stay still hold the odd line that lists a whole epic — the
+# "Build check" precondition naming every merge commit, the "Later PRs for this
+# ticket also merged: …" line. The index keeps the start of such a line and
+# points at the attachment for the rest. Lines a tester marks against are never
+# cut: they carry an id and are short by construction.
+_INDEX_MAX_LINE_CHARS = 600
+_INDEX_LINE_CUT_NOTE = " … (rest of this line in the attached plan)"
+_MARKABLE_ID_RE = re.compile(r"\[`?[a-z_]+:\d+`?\]")
 
 
 def _is_banner_line(line: str) -> bool:
@@ -407,8 +424,27 @@ def _is_banner_line(line: str) -> bool:
     return len(letters) >= 3 and line == line.upper()
 
 
+def _cap_index_line(line: str) -> str:
+    """`line` cut to `_INDEX_MAX_LINE_CHARS` at a word boundary, with a pointer
+    to the attachment, unless it is short or carries a markable id."""
+    if len(line) <= _INDEX_MAX_LINE_CHARS or _MARKABLE_ID_RE.search(line):
+        return line
+    head = line[:_INDEX_MAX_LINE_CHARS]
+    space = head.rfind(" ")
+    if space > _INDEX_MAX_LINE_CHARS // 2:
+        head = head[:space]
+    # A markdown link cut in half renders as raw brackets; drop the stub.
+    opened = head.rfind("[")
+    if opened > head.rfind(")"):
+        head = head[:opened]
+    return head.rstrip(" ,;:—-") + _INDEX_LINE_CUT_NOTE
+
+
 def _plan_index_text(
-    marked_text: str, attachment_line: str, keep_expected: bool = True
+    marked_text: str,
+    attachment_line: str,
+    keep_expected: bool = True,
+    minimal: bool = False,
 ) -> str:
     """`marked_text` cut down to an index of its cases.
 
@@ -418,6 +454,12 @@ def _plan_index_text(
     checklist and the covered list, both of which are markable too. Steps,
     preconditions, test data and the per-case metadata are in the attachment,
     and the sections in `_INDEX_COLLAPSED_SECTIONS` shrink to their heading.
+    Any other line over `_INDEX_MAX_LINE_CHARS` is cut short.
+
+    `minimal` is the last step before splitting: only the section banners and
+    the lines a tester marks against — case titles, regression and covered
+    items — are kept, so the index stays one comment for any plan whose ids
+    alone fit in one.
     """
     lines = marked_text.splitlines()
     out: list[str] = [lines[0], "", attachment_line, ""] if lines else []
@@ -444,7 +486,9 @@ def _plan_index_text(
             out += [f"{stripped} — in the attached plan", ""]
             collapsing = True
             continue
-        out.append(line)
+        if minimal and not (_is_banner_line(line) or _MARKABLE_ID_RE.search(line)):
+            continue
+        out.append(_cap_index_line(line))
     return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).rstrip() + "\n"
 
 
@@ -594,12 +638,14 @@ def _split_into_blocks(body: str) -> list[str]:
     return [b for b in blocks if b.strip()]
 
 
-def _largest_prefix_that_fits(header: str, block: str) -> int:
+def _largest_prefix_that_fits(
+    header: str, block: str, kind: PlanCommentKind = PlanCommentKind.single
+) -> int:
     """Characters of `block` that still fit under the limit after `header`."""
     lo, hi, best = 1, len(block), 0
     while lo <= hi:
         mid = (lo + hi) // 2
-        if _adf_size(header + block[:mid].rstrip()) <= JIRA_COMMENT_MAX_BYTES:
+        if _adf_size(header + block[:mid].rstrip(), kind) <= JIRA_COMMENT_MAX_BYTES:
             best = mid
             lo = mid + 1
         else:
@@ -607,19 +653,32 @@ def _largest_prefix_that_fits(header: str, block: str) -> int:
     return max(best, 1)
 
 
-def _split_block_finer(block: str, probe: str = _PART_HEADER_PROBE) -> list[str]:
+def _split_block_finer(
+    block: str,
+    probe: str = _PART_HEADER_PROBE,
+    kind: PlanCommentKind = PlanCommentKind.single,
+) -> list[str]:
     """Break a single over-large block down further: paragraphs first, and a
-    hard character slice only when the block is one unbroken paragraph."""
+    hard character slice only when the block is one unbroken paragraph.
+
+    `probe` must include whatever already opens the part — the repeated
+    section banner of a continuation. Sizing the slice against the bare header
+    left SK-3315's part 2 101 bytes over the limit, and the cut that followed
+    reported the whole post as truncated."""
     chunks = [c for c in re.split(r"\n[ \t]*\n", block) if c.strip()]
     if len(chunks) > 1:
         return [c.rstrip() + "\n\n" for c in chunks]
-    kept = _largest_prefix_that_fits(probe, block)
+    kept = _largest_prefix_that_fits(probe, block, kind)
     if kept >= len(block):
         return [block]
     return [block[:kept], block[kept:]]
 
 
-def _pack_blocks(blocks: list[str], probe: str = _PART_HEADER_PROBE) -> list[str]:
+def _pack_blocks(
+    blocks: list[str],
+    probe: str = _PART_HEADER_PROBE,
+    kind: PlanCommentKind = PlanCommentKind.single,
+) -> list[str]:
     """Greedily fill parts with whole blocks, repeating the open section banner
     at the top of each continuation so a part never opens with orphaned cases."""
     parts: list[str] = []
@@ -636,7 +695,7 @@ def _pack_blocks(blocks: list[str], probe: str = _PART_HEADER_PROBE) -> list[str
             if carry and not opens_section:
                 current = f"{carry}{_CONTINUED_SUFFIX}\n\n"
         candidate = current + block
-        if _adf_size(probe + candidate) <= JIRA_COMMENT_MAX_BYTES:
+        if _adf_size(probe + candidate, kind) <= JIRA_COMMENT_MAX_BYTES:
             current = candidate
             blocks_in_current += 1
             carry = _last_section_heading(block) or carry
@@ -649,7 +708,7 @@ def _pack_blocks(blocks: list[str], probe: str = _PART_HEADER_PROBE) -> list[str
             queue.insert(0, block)
             continue
         # The block doesn't fit even on its own — break it down and retry.
-        finer = _split_block_finer(block, probe)
+        finer = _split_block_finer(block, probe + current, kind)
         if len(finer) == 1 and finer[0] == block:
             # Unsplittable and still too big: take it whole and let the
             # part cap's truncation notice account for the overflow.
@@ -682,7 +741,7 @@ def _split_marked_text_into_parts(
         body = body[len(prefix):]
 
     probe = _part_header_probe(note, kind)
-    bodies = _pack_blocks(_split_into_blocks(body), probe) or [body]
+    bodies = _pack_blocks(_split_into_blocks(body), probe, kind) or [body]
     truncated = len(bodies) > JIRA_COMMENT_MAX_PARTS
     if truncated:
         bodies = bodies[:JIRA_COMMENT_MAX_PARTS]
@@ -3885,9 +3944,12 @@ class JiraClient:
                     attachment_name,
                     f"{self.base_url}/secure/attachment/{attachment_id}/{attachment_name}",
                 )
-                text_to_post = _plan_index_text(marked_text, line)
-                if _adf_size(text_to_post, kind) > JIRA_COMMENT_MAX_BYTES:
-                    text_to_post = _plan_index_text(marked_text, line, keep_expected=False)
+                # Shed detail until the index is one comment: expected results
+                # first, then everything but the banners and the markable ids.
+                for options in ({}, {"keep_expected": False}, {"keep_expected": False, "minimal": True}):
+                    text_to_post = _plan_index_text(marked_text, line, **options)
+                    if _adf_size(text_to_post, kind) <= JIRA_COMMENT_MAX_BYTES:
+                        break
             else:
                 # Without the attachment an index would point at nothing, so
                 # the plan goes up whole, split the old way, and the caller is

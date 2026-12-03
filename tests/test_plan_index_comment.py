@@ -37,6 +37,7 @@ from src.app.jira_client import (
     _comment_body_adf,
     _plan_index_text,
     attached_plan_id,
+    marker_for,
     plan_attachment_filename,
 )
 
@@ -413,3 +414,143 @@ async def test_a_real_oversized_plan_round_trips_through_the_index(tmp_path, mon
     adopted = await plan_adoption.preview("SK-1")
 
     assert adopted["progress_key"] == build_progress_key(["SK-1"], json.dumps(plan))
+
+
+# --- A ticket under an umbrella epic (SK-3315) ----------------------------
+#
+# SK-3315's parent SK-3021 carries ~100 PRs. Every provenance line listed all
+# of them, so even the index without expected results was 93KB of ADF. It went
+# up split over four comments, one hard slice came out 101 bytes over the limit
+# because it was sized without the "(continued)" banner opening its part, and
+# the cut that followed made the post report itself truncated — so plan 847
+# never became the live plan.
+
+_EPIC_REPOS = ("skyslope/skyslope-mcp", "skyslope/fnf-deployments", "skyslope/auth-okta")
+
+
+def _epic_prs(n: int = 100) -> list[str]:
+    return [f"{_EPIC_REPOS[i % 3]}#{i + 1}" for i in range(n)]
+
+
+def _epic_plan(n_prs: int = 100, per_section: int = 20, guide_lines: int = 1) -> str:
+    prs = _epic_prs(n_prs)
+    merges = ", ".join(f"PR #{i} (merge commit {i:07x})" for i in range(n_prs))
+    grounded = "".join(
+        f"  • {pr} — merged — from SK-3021 @ merge {i:07x} (head {i + 1:07x})\n"
+        f"    https://github.com/{pr.replace('#', '/pull/')}\n"
+        for i, pr in enumerate(prs)
+    )
+    return (
+        "🔄 PR STATE REFRESHED AT POST TIME (2026-12-03 17:04 UTC)\n\n"
+        f"  • Could not re-read {', '.join(prs)}\n\n"
+        "════════════════════════════════════════════\n\n"
+        "✅ BEFORE ANY CASE (DO THESE ONCE)\n\n"
+        f"  • Build check — confirm the deployed image contains {merges}\n"
+        "  • S1 — Account A in integ\n\n"
+        "🏗️ BUILD & CI\n\n"
+        f"  • skyslope/skyslope-mcp: This ticket's change is PR #24. Later PRs for this ticket also merged: {merges}\n\n"
+        "🧭 HOW TO TEST THIS — START HERE\n\n"
+        "Ask the AI app about your templates.\n\n"
+        + "".join(f"  • Guide note {i}: check the template list again\n" for i in range(guide_lines - 1))
+        + "\n"
+        "🔗 GROUNDED IN\n\n"
+        + grounded
+        + "\nGrounding re-read: "
+        + "; ".join(f"{pr} could not be re-read against rule Q" for pr in prs)
+        + "\n\n"
+        + _big_plan(per_section)
+    )
+
+
+def test_the_index_collapses_provenance_and_caps_epic_long_lines():
+    marked = f"{TEST_PLAN_MARKER}\n\n{_epic_plan()}"
+    index = _plan_index_text(marked, _LINE)
+
+    assert "🔄 PR STATE REFRESHED AT POST TIME (2026-12-03 17:04 UTC) — in the attached plan" in index
+    assert "🔗 GROUNDED IN — in the attached plan" in index
+    assert "Could not re-read" not in index
+    assert "Grounding re-read" not in index
+    assert "— merged — from SK-3021" not in index
+    # The cases and the precondition ids survive; only the long tail is cut.
+    assert "  • S1 — Account A in integ" in index
+    assert "Ask the AI app about your templates." in index
+    assert max(len(line) for line in index.splitlines() if "[" not in line or "](" in line) < 700
+    assert index.count("rest of this line in the attached plan") == 2
+    for i in range(20):
+        assert f"[happy_path:{i}]" in index
+        assert f"[edge_cases:{i}]" in index
+    assert "regression_checklist:0" in index
+    assert "covered_by_unit_test:0" in index
+
+
+def test_a_long_line_cut_in_the_index_never_leaves_half_a_link():
+    url = "https://github.com/skyslope/skyslope-mcp/pull/1"
+    line = "  • " + " ".join(f"[PR {i}]({url})" for i in range(40))
+    index = _plan_index_text(f"{TEST_PLAN_MARKER}\n\nINTRO\n\n{line}\n", _LINE)
+
+    cut = next(l for l in index.splitlines() if "rest of this line" in l)
+    head = cut.split(" … ")[0]
+    assert head.count("[") == head.count("]") == head.count("(") == head.count(")")
+
+
+@pytest.mark.asyncio
+async def test_a_plan_under_an_umbrella_epic_posts_as_one_index_comment():
+    fake = _FakeJira()
+    plan = _epic_plan()
+    assert _adf_size(f"{TEST_PLAN_MARKER}\n\n{plan}") > 2 * JIRA_COMMENT_MAX_BYTES
+
+    result = await _post(fake, plan)
+
+    assert result["truncated"] is False
+    assert result["parts"] == 1
+    assert len(fake.created) == 1
+    assert result["attachment_id"] == "555"
+    assert "/secure/attachment/555/test-plan-SK-1.md" in fake.created[0]
+    assert _adf_size(fake.created[0]) <= JIRA_COMMENT_MAX_BYTES
+    for i in range(20):
+        assert f"[happy_path:{i}]" in fake.created[0]
+        assert f"[edge_cases:{i}]" in fake.created[0]
+    # The attachment keeps every PR the index left out.
+    assert all(pr in fake.uploaded[0][1].decode() for pr in _epic_prs())
+
+
+@pytest.mark.asyncio
+async def test_an_index_too_big_even_without_expected_results_keeps_only_the_ids():
+    """With enough cases even titles-plus-preamble overflow. The last step keeps
+    the banners and every markable id and still lands as one comment."""
+    fake = _FakeJira()
+    plan = _epic_plan(per_section=40, guide_lines=150)
+    marked = f"{TEST_PLAN_MARKER}\n\n{plan}"
+    assert _adf_size(_plan_index_text(marked, _LINE, keep_expected=False)) > JIRA_COMMENT_MAX_BYTES
+
+    result = await _post(fake, plan)
+
+    assert result["truncated"] is False
+    assert len(fake.created) == 1
+    for i in range(40):
+        assert f"[happy_path:{i}]" in fake.created[0]
+        assert f"[edge_cases:{i}]" in fake.created[0]
+    assert "regression_checklist:0" in fake.created[0]
+    assert "covered_by_unit_test:0" in fake.created[0]
+    assert "Guide note" not in fake.created[0]
+    assert "🧭 HOW TO TEST THIS — START HERE" in fake.created[0]
+
+
+def test_a_hard_split_continuation_part_is_sized_with_its_banner():
+    """SK-3315's part 2: a one-paragraph block hard-sliced under a repeated
+    "(continued)" banner. Sized without the banner it came out over the limit
+    and the post was reported truncated."""
+    from src.app.jira_client import _split_marked_text_into_parts
+
+    grounded = "".join(
+        f"  • {pr} — merged — from SK-3021 @ merge {i:07x} (head {i + 1:07x})\n"
+        f"    https://github.com/{pr.replace('#', '/pull/')}\n"
+        for i, pr in enumerate(_epic_prs(200))
+    )
+    text = f"{TEST_PLAN_MARKER}\n\n🔗 GROUNDED IN\n\n{grounded}"
+    for kind in (PlanCommentKind.single, PlanCommentKind.batch):
+        marked = text.replace(TEST_PLAN_MARKER, marker_for(kind), 1)
+        parts, truncated = _split_marked_text_into_parts(marked, None, kind)
+        assert len(parts) > 2
+        assert truncated is False
+        assert all(_adf_size(p, kind) <= JIRA_COMMENT_MAX_BYTES for p in parts)
