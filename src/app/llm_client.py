@@ -1592,6 +1592,37 @@ no surface can perform leaves the checklist.
 ❌ BAD: surface "mobile", step "Create a seller calculation supplying only state and county (leave the city blank)" — when the mobile app only takes a full street address picked from autocomplete, so no tester can omit the city there.
 ✅ GOOD: surface "web_ui", step "In the web app's property form, choose the state and county and leave City empty", `surface_inputs` citing the form file's City and County fields. Plus a mobile case only if the mobile app has a real route to that request shape, naming that route.
 
+**NAVIGATION ROUTE RULE AQ — every step that moves to a screen, sheet or step
+takes a route the app really offers.** "Continue onboarding until step X
+appears", "switch from Sign In to Create Account", "open Settings → Profile":
+each assumes a route. Before you write one:
+  - **Read the code that routes there** from where the case is at that point:
+    router.push / navigate calls, the sheet switch handler and the control
+    that calls it, a conditional render, a link. Record every condition that
+    gates it: feature flags (by name), data state ("only if first_name is
+    missing"), platform. Declare each navigation step in `navigation_routes`
+    with `<repo>:<path>:<line>` and its condition ("none" when always offered).
+  - **Conditional route → make the condition true as test data.** Put the
+    precondition in the case ("an account with no first/last name, e.g. Apple
+    sign-in with the name hidden"; "LD flag X on") and name the route. Check
+    that the case's own earlier steps do not make it false (a sign-up form
+    that always saves the name cannot then reach a "name missing" step). If a
+    tester cannot produce the condition, use the documented alternate entry
+    (deep link, settings entry, home card) as the step and say why.
+  - **No route → do not write the step.** A prop declared but never used, or a
+    screen with no link to the target, is no route. Rewrite the case to the
+    closest flow that does reach the screen under test (close Sign In, open
+    Create Account), or leave the case out and say why in `risks_and_gaps`.
+  - **Could not read the routing code →** assert the outcome on the screen
+    under test, and mark only the navigation step "unverified route", naming
+    the file it should be checked against.
+Code checks every navigation step against the client's routing code before
+the plan is saved. A step whose route is conditional gets its precondition; a
+step with no route is rewritten or the case leaves the checklist; a navigation
+step with no `navigation_routes` citation is flagged.
+❌ BAD: steps "Sign up with a fresh email" then "Continue onboarding until the first/last name step appears" — when the onboarding hook opens that step only if flag requireOnboardingName is on AND the name is missing, and the email sign-up form always saves the name.
+✅ GOOD: precondition "flag requireOnboardingName on; an account with no first/last name (Apple sign-in with the name hidden)", step "Sign in with Apple, hide the name; onboarding opens the name step (hooks/useStartOnboarding.ts:24)", `navigation_routes` [{step: 1, source: "acme/app:hooks/useStartOnboarding.ts:24", condition: "requireOnboardingName on AND first_name or last_name missing"}].
+
 **TRACING AND RESULT RULES Q–Z — every expected result comes from the path the
 code really takes, every case is something a tester can run and check, and
 every command is one the repo really has.** Downstream code re-reads the plan
@@ -2965,6 +2996,7 @@ Before generating each section, mentally sort your tests:
 ✅ Does any step need an orientation, device or entitlement the PLATFORM FACTS do not list for the device it runs on? → "Not applicable: <reason>" instead of a step, or name the device that supports it (N)
 ✅ Is every commit a case names either this ticket's implementing PR (by number) or labelled "build must be at or after <hash>"? → no other PR's commit is presented as this ticket's change; unverified ones are open questions (O)
 ✅ Does every action step name an input the case's surface really has (a field, picker or fallback in that client's code, declared in `surface_inputs`)? → if the server needs a shape this surface cannot send, move the case to a surface that can, use the real route, write it as backend_http, or split it per surface (P)
+✅ Does every step that moves to a screen, sheet or step ("go to", "continue until", "switch to", "open X → Y") cite the code that routes there and its gating condition in `navigation_routes`? Conditional → the precondition that makes it true is in the case, and the case's own steps do not make it false; no route (prop declared but unused, no link) → rewrite to a reachable flow or leave the case out; unread → mark only that step "unverified route" with the file to check (AQ)
 
 **TRACING SELF-CHECK (rules Q–Z) — re-read each case against the code before submitting:**
 ✅ Did you trace the path to what the user sees, including the error path, in `traced_path`? Is any call outside the try/catch or runCatching that seems to protect it? Does a "returns null" claim rest on the line that makes it null, not on a nullable type? Does any Expected assert two outcomes that cannot both be true, or steps that never reach the title's condition? (Q)
@@ -5454,6 +5486,20 @@ TEST_CASE_SCHEMA = {
                     "source": {"type": "string", "description": "`<repo>:<path>:<line>` of the client file it is in, or 'unverified' when you did not read the client's code."},
                 },
                 "required": ["step", "input", "source"],
+            },
+        },
+        "navigation_routes": {
+            "type": "array",
+            "description": "Rule AQ. Required when `surface` is web_ui or mobile and a step moves to another screen, sheet or step ('go to', 'continue until', 'switch to', 'open the X sheet', 'Settings → Profile'): one entry per such step, citing the code that routes there and the condition that gates it. Checked against the client's code before the plan is saved; a navigation step with no entry is flagged, and one with no real route is rewritten or its case leaves the checklist.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "step": {"type": "integer", "description": "1-based step number."},
+                    "target": {"type": "string", "description": "The screen, sheet or step it moves to."},
+                    "source": {"type": "string", "description": "`<repo>:<path>:<line>` of the navigation call, switch handler or conditional render, or 'unverified' when you did not read it."},
+                    "condition": {"type": "string", "description": "What gates the route: flag names, data state, platform; 'none' when always offered."},
+                },
+                "required": ["step", "source", "condition"],
             },
         },
         "trigger": {

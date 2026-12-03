@@ -75,6 +75,7 @@ from ..case_disposition import OUT_OF_UAT_KEYS, PLAN_SHAPE, route_out_of_uat
 from ..error_variants import require_error_body_variants
 from ..reachability_checks import flag_ci_claims, run_reachability_critic, summarize as summarize_reachability
 from ..surface_inputs import run_surface_input_critic, summarize as summarize_surface_inputs
+from ..navigation_routes import run_navigation_route_critic, summarize as summarize_navigation_routes
 from ..seam_extractor import build_seam_catalog, classify_multi_ticket_mode
 from ..security_surfaces import audit_persona_split
 from ..slack_client import resolve_slack_messages_in_text
@@ -1141,6 +1142,15 @@ async def generate_single(
             llm, test_plan, [request.development_info], provenance,
             exploration=exploration, protected_titles=passed_titles, label=request.ticket_key,
         ))
+        # Rule AQ, after P (it resolves the steps P disputed without a read
+        # file) and before route_out_of_uat: every navigation step must take a
+        # route the app offers, with its gating condition as test data, or the
+        # case is rewritten to a reachable flow or leaves the checklist
+        # (src/app/navigation_routes.py).
+        await llm_usage.timed("navigation_routes", _check_navigation_routes(
+            llm, test_plan, [request.development_info], provenance,
+            exploration=exploration, protected_titles=passed_titles, label=request.ticket_key,
+        ))
         # What the plan itself says a tester cannot grade — unreachable cases
         # (rule L), pre-existing behaviour (rule H), regression lines that cite
         # no changed code — leaves the numbered sections before the evidence
@@ -1518,6 +1528,27 @@ async def _check_surface_inputs(llm, test_plan, dev_infos: list, provenance: dic
         logger.info("surface input critic for %s: %s", label, summarize_surface_inputs(changes))
 
 
+async def _check_navigation_routes(llm, test_plan, dev_infos: list, provenance: dict, *,
+                                   exploration, label: str,
+                                   protected_titles: frozenset[str] = frozenset()) -> None:
+    from ..github_client import GitHubClient
+    changes, gap = await run_navigation_route_critic(
+        llm, GitHubClient(), test_plan, dev_infos, exploration=exploration,
+        protected_titles=protected_titles,
+    )
+    if gap:
+        provenance.setdefault("critics_unavailable", []).append(gap)
+    keys = ("confirmed", "preconditioned", "alternate_entry", "rewritten", "routed_out", "marked", "unverified")
+    if any(changes.get(k) for k in keys):
+        provenance["navigation_routes"] = {k: changes[k] for k in keys if changes.get(k)}
+        provenance["navigation_routes"]["ids_are"] = "raw body positions before quarantine"
+    if changes.get("findings"):
+        # Listed one by one in the plan's "Grounding re-read" line with the other rules.
+        provenance.setdefault("plan_recheck", {}).setdefault("findings", []).extend(changes["findings"])
+    if changes.get("usage"):
+        logger.info("navigation route critic for %s: %s", label, summarize_navigation_routes(changes))
+
+
 def _record_out_of_uat(provenance: dict, out_of_uat: dict) -> None:
     if out_of_uat.get("moved"):
         provenance["moved_out_of_uat"] = {
@@ -1873,6 +1904,11 @@ async def generate_multi(
         ))
         # Rule P; see generate_single.
         await llm_usage.timed("surface_inputs", _check_surface_inputs(
+            llm, test_plan, [d.get("development_info") for d in multi_ticket_dev_info], provenance,
+            exploration=None, label="batch",
+        ))
+        # Rule AQ; see generate_single.
+        await llm_usage.timed("navigation_routes", _check_navigation_routes(
             llm, test_plan, [d.get("development_info") for d in multi_ticket_dev_info], provenance,
             exploration=None, label="batch",
         ))

@@ -84,7 +84,8 @@ MAX_READS = 14
 _DIFF_BUDGET = 20_000
 
 #: Fields that describe the old steps. Their step numbers mean nothing once the steps change.
-_STEP_FIELDS = ("step_grounding", "unverified_steps", "note_backed_steps", "surface_inputs")
+_STEP_FIELDS = ("step_grounding", "unverified_steps", "note_backed_steps", "surface_inputs",
+                "navigation_routes")
 
 
 def _cases(test_plan: Any) -> Iterable[tuple[str, int, dict]]:

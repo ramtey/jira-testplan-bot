@@ -1978,15 +1978,17 @@ def enforce_deploy_precondition(test_plan, commit: str | None = None, how: str |
             # check replaces it, so the step goes and later references move up.
             steps = steps[1:]
             case["deploy_check_replaced"] = True
-            if isinstance(case.get("step_grounding"), list):
+            for field in ("step_grounding", "navigation_routes"):
+                if not isinstance(case.get(field), list):
+                    continue
                 refs = []
-                for ref in case["step_grounding"]:
+                for ref in case[field]:
                     if isinstance(ref, dict) and isinstance(ref.get("step"), int) and ref["step"] > 0:
                         if ref["step"] == 1:
                             continue
                         ref["step"] -= 1
                     refs.append(ref)
-                case["step_grounding"] = refs
+                case[field] = refs
         case["steps"] = [unpin_tags(s, mine)[0] if (mine and isinstance(s, str)) else s for s in steps]
         case["preconditions"] = f"{_precondition_ref(mine)} {pre}".strip()
         case["deploy_check_added"] = True

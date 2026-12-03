@@ -1,0 +1,59 @@
+{
+ "_note": "Synthetic, sanitized reproduction of SK-1323 plan 831 v1 (happy_path:2 and edge_cases:1). The onboarding hook opens the name step only when flag requireOnboardingName is on AND first/last name are missing; email sign-up always saves both names. Sign In declares onSwitchToSignUp but never uses it, so it has no Create Account link. No customer data, tokens or internal hosts.",
+ "ticket_key": "SK-1323",
+ "summary": "Keyboard: Add navigation arrows",
+ "description": "When there are multiple input fields for users to fill out, let's introduce navigation arrows to the keyboard that allows users to jump from input to input without leaving the keyboard. Example: user registration, login, onboarding.",
+ "issue_type": "Task",
+ "repository": "acme/coach-app",
+ "pull_request": {
+  "repository": "acme/coach-app",
+  "number": 412,
+  "title": "SK-1323 Keyboard navigation arrows on auth and onboarding forms",
+  "url": "https://github.com/acme/coach-app/pull/412",
+  "state": "merged",
+  "merged": true,
+  "merged_at": "2026-11-28T18:00:00Z",
+  "head_sha": "c0ac4a11aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "base_sha": "9b1d2e3faaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "body": "Adds KeyboardAccessoryView and useKeyboardFieldNavigation; wires Sign In, Create Account and the onboarding name step."
+ },
+ "patches": {
+  "apps/coach/components/ui/keyboard-accessory-view.tsx": "@@ -0,0 +1,29 @@\n+import React from \"react\";\n+import { InputAccessoryView, Pressable, View } from \"react-native\";\n+import { Text } from \"@/components/ui/text\";\n+\n+export type KeyboardAccessoryViewProps = {\n+\tnativeID: string;\n+\tonPrevious?: () => void;\n+\tonNext?: () => void;\n+\tonDone: () => void;\n+};\n+\n+/** A bar above the keyboard with previous / next field arrows and Done. */\n+export function KeyboardAccessoryView({ nativeID, onPrevious, onNext, onDone }: KeyboardAccessoryViewProps) {\n+\treturn (\n+\t\t<InputAccessoryView nativeID={nativeID}>\n+\t\t\t<View>\n+\t\t\t\t<Pressable accessibilityRole=\"button\" accessibilityLabel=\"Previous field\" disabled={!onPrevious} onPress={onPrevious}>\n+\t\t\t\t\t<Text>▲</Text>\n+\t\t\t\t</Pressable>\n+\t\t\t\t<Pressable accessibilityRole=\"button\" accessibilityLabel=\"Next field\" disabled={!onNext} onPress={onNext}>\n+\t\t\t\t\t<Text>▼</Text>\n+\t\t\t\t</Pressable>\n+\t\t\t\t<Pressable accessibilityRole=\"button\" accessibilityLabel=\"Done\" onPress={onDone}>\n+\t\t\t\t\t<Text>Done</Text>\n+\t\t\t\t</Pressable>\n+\t\t\t</View>\n+\t\t</InputAccessoryView>\n+\t);\n+}",
+  "apps/coach/hooks/useKeyboardFieldNavigation.ts": "@@ -0,0 +1,20 @@\n+import { useMemo, useState } from \"react\";\n+import { Keyboard } from \"react-native\";\n+\n+/** Ordered field focusers → props for KeyboardAccessoryView and for each input. */\n+export function useKeyboardFieldNavigation(fields: Record<string, () => void>) {\n+\tconst order = Object.keys(fields);\n+\tconst [current, setCurrent] = useState(order[0]);\n+\tconst i = order.indexOf(current);\n+\tconst accessoryProps = useMemo(() => ({\n+\t\tnativeID: \"keyboard-field-nav\",\n+\t\tonPrevious: i > 0 ? () => fields[order[i - 1]]() : undefined,\n+\t\tonNext: i < order.length - 1 ? () => fields[order[i + 1]]() : undefined,\n+\t\tonDone: () => Keyboard.dismiss(),\n+\t}), [i]);\n+\tconst inputProps = (name: string) => ({\n+\t\tinputAccessoryViewID: \"keyboard-field-nav\",\n+\t\tonFocus: () => setCurrent(name),\n+\t});\n+\treturn { accessoryProps, inputProps };\n+}",
+  "apps/coach/components/auth/SignIn.tsx": "@@ -1,48 +1,48 @@\n import React, { useRef } from \"react\";\n import { useForm } from \"react-hook-form\";\n import { TouchableOpacity } from \"@gorhom/bottom-sheet\";\n import { Button } from \"@/components/ui/button\";\n import { Text } from \"@/components/ui/text\";\n import { useSupabase } from \"@/context/supabase-provider\";\n import AppleAuth from \"@/components/auth/AppleAuth\";\n+import { KeyboardAccessoryView } from \"@/components/ui/keyboard-accessory-view\";\n+import { useKeyboardFieldNavigation } from \"@/hooks/useKeyboardFieldNavigation\";\n \n interface SignInProps {\n \tonClose: () => void;\n \tonSwitchToSignUp?: () => void;\n \tonSwitchToForgotPassword?: () => void;\n }\n \n export default function SignIn({\n \tonClose,\n \tonSwitchToForgotPassword,\n }: SignInProps) {\n \tconst { signInWithPassword } = useSupabase();\n \tconst emailRef = useRef(null);\n \tconst passwordRef = useRef(null);\n+\tconst { accessoryProps, inputProps } = useKeyboardFieldNavigation({\n+\t\temail: () => emailRef.current?.focus(),\n+\t\tpassword: () => passwordRef.current?.focus(),\n+\t});\n+\tconst form = useForm({ defaultValues: { email: \"\", password: \"\" } });\n \n \tasync function onSubmit(data) {\n \t\tawait signInWithPassword(data.email, data.password);\n \t\tonClose();\n \t}\n \n \treturn (\n \t\t<>\n+\t\t\t{/* Email and Password inputs, each with inputProps(...) */}\n+\t\t\t<KeyboardAccessoryView {...accessoryProps} />\n \t\t\t<Button onPress={() => form.handleSubmit(onSubmit)()}>\n \t\t\t\t<Text>Sign In</Text>\n \t\t\t</Button>\n \t\t\t<AppleAuth />\n \t\t\t<TouchableOpacity onPress={onSwitchToForgotPassword}>\n \t\t\t\t<Text>Forgot Password?</Text>\n \t\t\t</TouchableOpacity>\n \t\t</>\n \t);\n }",
+  "apps/coach/components/auth/SignUp.tsx": "@@ -1,49 +1,49 @@\n import React, { useRef } from \"react\";\n import { useForm } from \"react-hook-form\";\n import { Button } from \"@/components/ui/button\";\n import { Text } from \"@/components/ui/text\";\n import { useSupabase } from \"@/context/supabase-provider\";\n+import { KeyboardAccessoryView } from \"@/components/ui/keyboard-accessory-view\";\n+import { useKeyboardFieldNavigation } from \"@/hooks/useKeyboardFieldNavigation\";\n \n interface SignUpProps {\n \tonClose: () => void;\n \tonSwitchToSignIn?: () => void;\n }\n \n export default function SignUp({ onClose, onSwitchToSignIn }: SignUpProps) {\n \tconst { signUp, upsertUserInfo } = useSupabase();\n \tconst firstNameRef = useRef(null);\n \tconst lastNameRef = useRef(null);\n \tconst emailRef = useRef(null);\n \tconst passwordRef = useRef(null);\n+\tconst { accessoryProps, inputProps } = useKeyboardFieldNavigation({\n+\t\tfirstName: () => firstNameRef.current?.focus(),\n+\t\tlastName: () => lastNameRef.current?.focus(),\n+\t\temail: () => emailRef.current?.focus(),\n+\t\tpassword: () => passwordRef.current?.focus(),\n+\t});\n+\tconst form = useForm({ defaultValues: { firstName: \"\", lastName: \"\", email: \"\", password: \"\" } });\n \n \tasync function onSubmit(data) {\n \t\tawait signUp(data.email, data.password);\n \t\t// First and last name are required fields of this form and are always saved.\n \t\tawait upsertUserInfo({\n \t\t\tfirst_name: data.firstName,\n \t\t\tlast_name: data.lastName,\n+\t\t});\n \t}\n \n \treturn (\n \t\t<>\n+\t\t\t{/* First Name, Last Name, Email and Password inputs, each with inputProps(...) */}\n+\t\t\t<KeyboardAccessoryView {...accessoryProps} />\n \t\t\t<Button onPress={() => form.handleSubmit(onSubmit)()}>\n \t\t\t\t<Text>Create Account</Text>\n \t\t\t</Button>\n \t\t\t<Button variant=\"link\" onPress={onSwitchToSignIn || onClose}>\n \t\t\t\t<Text>Already have an account? Login</Text>\n \t\t\t</Button>\n \t\t</>\n \t);\n }",
+  "apps/coach/app/(app)/(protected)/(onboarding)/user-info-personal.tsx": "@@ -1,28 +1,28 @@\n import React, { useEffect, useRef } from \"react\";\n import { Platform } from \"react-native\";\n import { Input } from \"@/components/ui/input\";\n+import { KeyboardAccessoryView } from \"@/components/ui/keyboard-accessory-view\";\n+import { useKeyboardFieldNavigation } from \"@/hooks/useKeyboardFieldNavigation\";\n import { NextButton } from \"@/components/onboarding/NextButton\";\n \n export default function UserInfoPersonal() {\n \tconst firstNameRef = useRef(null);\n \tconst lastNameRef = useRef(null);\n+\tconst { accessoryProps, inputProps } = useKeyboardFieldNavigation({\n+\t\tfirstName: () => firstNameRef.current?.focus(),\n+\t\tlastName: () => lastNameRef.current?.focus(),\n+\t});\n \n+\tuseEffect(() => {\n+\t\tif (Platform.OS === \"ios\") firstNameRef.current?.focus();\n+\t}, []);\n \n \treturn (\n \t\t<>\n+\t\t\t<Input ref={firstNameRef} placeholder=\"First name\" {...inputProps(\"firstName\")} />\n+\t\t\t<Input ref={lastNameRef} placeholder=\"Last name\" {...inputProps(\"lastName\")} />\n+\t\t\t<KeyboardAccessoryView {...accessoryProps} />\n \t\t\t<NextButton href=\"/(app)/(protected)/(onboarding)/deals-closed\" />\n \t\t</>\n \t);\n }"
+ },
+ "deploy_state": [],
+ "observed_cases": {
+  "happy_path:2": {
+   "title": "Onboarding personal-info step: first name auto-focuses with the bar, arrows move to last name and back, names saved",
+   "priority": "high",
+   "surface": "mobile",
+   "preconditions": "Precondition: S1 and S3 passed (one-shot account: sign up with a fresh email).",
+   "steps": [
+    "Continue onboarding until the personal-information (first/last name) step appears. Do not tap anything.",
+    "Confirm the first name field is focused automatically, the keyboard is open, and the bar shows a greyed-out up arrow.",
+    "Type a first name and tap the down arrow. Confirm the last name field gets focus and its down arrow is greyed out.",
+    "Type a last name, tap the up arrow, and confirm first name gets focus with its value intact.",
+    "Tap 'Done', then continue to the next step."
+   ],
+   "expected": "On iOS the first name field focuses on its own with the bar attached. The arrows move between the two names with the correct end arrows disabled, and values are kept.",
+   "how_to_verify": "On the device, watch focus and the keyboard bar."
+  },
+  "edge_cases:1": {
+   "title": "Switching from Sign In to Create Account inside the sheet shows the correct bar; tapping arrows does not jump or close the sheet",
+   "priority": "medium",
+   "surface": "mobile",
+   "preconditions": "Precondition: S1 passed. Signed out.",
+   "steps": [
+    "Open Sign In, type an email, and use the arrows between Email and Password twice.",
+    "Unverified — the surface check says the mobile app (acme/coach-app) cannot do this (SignIn destructures only onClose and onSwitchToForgotPassword, and its rendered content has no Create Account link) but cited no file it read (rule P): Without leaving the sheets, switch to Create Account and tap its first name field.",
+    "Use the down arrow through all four fields.",
+    "Watch the sheet while tapping the arrows."
+   ],
+   "expected": "Create Account shows its own four-stop navigation (first name → last name → email → password), not Sign In's two-stop bar. Neither sheet jumps or closes when you tap an arrow.",
+   "how_to_verify": "On the device, watch the sheet and the keyboard bar."
+  }
+ }
+}

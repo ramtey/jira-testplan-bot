@@ -1026,7 +1026,7 @@ async def recheck_before_routing(llm: Any, github: Any, test_plan: Any, dev_info
 
 def recheck_before_save(test_plan: Any, report: dict, *, repo_evidence: list[dict] | None = None,
                         index=None, deploy_context: dict | None = None) -> None:
-    """Rules Q (no correction beside its claim; whole names), AK, S, R, Q (first rejecting check), AM, AN, X, Y,
+    """Rules Q (no correction beside its claim; whole names), AK, S, R, Q (first rejecting check), AM, AN, AQ, X, Y,
     AD–AG, Z — code only, marks in place."""
     from .build_commands import check_commands
     from .first_rejection import check_pinned_messages
@@ -1053,6 +1053,12 @@ def recheck_before_save(test_plan: Any, report: dict, *, repo_evidence: list[dic
     from .test_data_literals import check_test_data_literals
 
     check_test_data_literals(test_plan, report)
+    # Rule AQ (src/app/navigation_routes.py): every "go to / continue until /
+    # switch to" step in a runnable UI case cites its routing code and gating
+    # condition, or it is flagged where it stands.
+    from .navigation_routes import check_navigation_citations
+
+    check_navigation_citations(test_plan, report)
     check_runnable(test_plan, report)
     for f in check_commands(test_plan, repo_evidence):
         report.setdefault("findings", []).append({
