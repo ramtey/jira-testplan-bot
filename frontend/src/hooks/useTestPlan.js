@@ -34,6 +34,8 @@ function buildTicketPayload(td) {
     comments_unavailable: !!td.comments_unavailable,
     image_urls: td.attachments ? td.attachments.map((a) => a.url) : null,
     comments: td.comments || null,
+    // Rule AT names a prod remediation's owner: the PR author, else this.
+    assignee: td.assignee || null,
     parent_info: td.parent || null,
     child_info: td.children || null,
     linked_info: td.linked_issues || null,

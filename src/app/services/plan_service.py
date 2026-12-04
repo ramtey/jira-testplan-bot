@@ -308,6 +308,8 @@ def prompt_payload(serialized: dict) -> dict:
         "comments_unavailable": bool(serialized.get("comments_unavailable")),
         "image_urls": [a["url"] for a in attachments if a.get("url")] or None,
         "comments": serialized.get("comments") or None,
+        # Rule AT names a prod remediation's owner: the PR author, else this.
+        "assignee": serialized.get("assignee") or None,
         "parent_info": serialized.get("parent") or None,
         "child_info": serialized.get("children") or None,
         "linked_info": serialized.get("linked_issues") or None,
@@ -1247,7 +1249,9 @@ async def generate_single(
             index=source_index, label=request.ticket_key,
         ))
         _recheck_before_save(test_plan, provenance, repo_evidence=repo_evidence, index=source_index,
-                             label=request.ticket_key, deploy_context=evidence.get("deploy_context"))
+                             label=request.ticket_key, deploy_context=evidence.get("deploy_context"),
+                             ticket={"description": request.description, "comments": request.comments,
+                                     "dev_infos": [request.development_info], "assignee": request.assignee})
         # Re-read every label, element, expected result and client token the
         # plan cites, after every pass that rewrites step text and before
         # quarantine, so a downgraded expected result counts there.
@@ -1506,11 +1510,12 @@ async def _resolve_code_facts(test_plan, dev_infos: list, provenance: dict, *, r
 
 
 def _recheck_before_save(test_plan, provenance: dict, *, repo_evidence, index, label: str,
-                         deploy_context: dict | None = None) -> None:
-    """Rules S, R, X, Y, Z (src/app/plan_recheck.py), before the grounding re-read."""
+                         deploy_context: dict | None = None, ticket: dict | None = None) -> None:
+    """Rules AT, S, R, X, Y, Z … (src/app/plan_recheck.py), before the grounding re-read."""
     report = provenance.setdefault("plan_recheck", {})
     recheck_before_save(test_plan, report, repo_evidence=repo_evidence,
-                        index=None if isinstance(index, str) else index, deploy_context=deploy_context)
+                        index=None if isinstance(index, str) else index, deploy_context=deploy_context,
+                        ticket=ticket)
     counts = summarize_recheck(report)
     report.update(counts)
     logger.info("plan re-check for %s: %d downgraded/marked, %d moved, %d fixed",
@@ -1785,6 +1790,7 @@ async def generate_multi(
                 # bounce-back section. Omitting this key was why multi-ticket
                 # plans never covered prior QA/UAT failure modes.
                 "bounce_history": t.bounce_history,
+                "assignee": t.assignee,
                 "acceptance_criteria": extract_acceptance_criteria(t.description),
             }
             for t in tickets
@@ -2015,7 +2021,12 @@ async def generate_multi(
             index=batch_index, label="batch",
         ))
         _recheck_before_save(test_plan, provenance, repo_evidence=batch_repo_evidence, index=batch_index,
-                             label="batch", deploy_context=evidence.get("deploy_context"))
+                             label="batch", deploy_context=evidence.get("deploy_context"),
+                             ticket={"description": "\n\n".join(t.get("description") or "" for t in tickets_data),
+                                     "comments": [c for t in tickets_data for c in (t.get("comments") or [])],
+                                     "dev_infos": batch_dev_infos,
+                                     "assignee": next((t.get("assignee") for t in tickets_data
+                                                       if t.get("assignee")), None)})
         await llm_usage.timed("grounding_reread", _verify_grounding(
             test_plan, batch_index, [batch_dev_info], provenance, multi=True,
             facts=batch_facts, repo_evidence=batch_repo_evidence, exploration=None, label="batch",

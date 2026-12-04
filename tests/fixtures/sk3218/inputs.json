@@ -1,0 +1,103 @@
+{
+  "_note": "Synthetic, sanitized SK-3218 (plan 867 v1) for rule AT. Repo renamed acme/upload-jobs; record ids are fake 24-hex placeholders; no hosts (example.invalid), accounts, tokens or customer data. Shape kept: the description lists 4 stuck prod job ids and a work item 'Requeue the 4 stuck jobs after v2.4.1 ships'; a comment says only a normal requeue is needed. v1 turned the work item into integration_tests:2 with a prod write step. Observed in prod logs: 13 failed jobs with names starting 'St. Louis' over 30 days, not 4.",
+  "ticket_key": "SK-3218",
+  "issue_type": "Task",
+  "summary": "Partner uploads of \"St. Louis\" forms fail with 500",
+  "description": "## Problem\n\nFour document upload jobs in prod (`uploads-prod.upload-jobs`: `000000000000000000000a01`, `000000000000000000000a02`, `000000000000000000000a03`, `000000000000000000000a04`) failed after the partner's document endpoint returned 500 on every attempt. They came from one completed envelope with two \"St. Louis\" forms (one listing, one sale).\n\n## Cause\n\nThe partner's listing service only allows `[a-zA-Z0-9-_~!$ ^(){}+=']` before the extension, so a file name with a `.` in it (\"St. Louis …\") is invalid, and its validation error surfaces as a 500 instead of a 422 (partner-side bug filed separately).\n\n## Work\n\n* PR #212:\n    * Fix: `partnerDocumentFilename` drops dots before the extension for the name sent to the partner (\"St. Louis X.pdf\" → \"St Louis X.pdf\"). Stored names and S3 keys keep the original name.\n    * Ships in v2.4.1.\n* Requeue the 4 stuck jobs after v2.4.1 ships.\n",
+  "comments": [
+    {
+      "id": "c-1001",
+      "author": "dev-agent",
+      "created": "2026-11-24T14:23:14Z",
+      "body": "Update after the one-job test: we changed `000000000000000000000a01`'s documentUrl and requeued it once. The partner still returned 500. The job is back at failed, retryCount 6."
+    },
+    {
+      "id": "c-1002",
+      "author": "dev-agent",
+      "created": "2026-11-25T09:54:12Z",
+      "body": "The dot stripping happens at upload time, so stored names are unchanged. The 4 stuck jobs therefore need only a normal requeue after release, with no fileName edit."
+    }
+  ],
+  "assignee": "qa-agent",
+  "repository": "acme/upload-jobs",
+  "pull_request": {
+    "repository": "acme/upload-jobs",
+    "number": 212,
+    "author": "dev-agent",
+    "title": "SK-3218 drop dots from partner upload file names",
+    "url": "https://github.com/acme/upload-jobs/pull/212",
+    "state": "merged",
+    "merged": true,
+    "merged_at": "2026-12-03T18:53:56Z",
+    "head_sha": "79cc34aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "base_sha": "6130805aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "body": "partnerDocumentFilename drops dots before the extension for the name sent to the partner. Stored names and S3 keys are unchanged. After release, the 4 stuck jobs need a normal requeue."
+  },
+  "patches": {
+    "apps/jobs-api/src/utils/filename-sanitizer.ts": "@@ -5,3 +5,14 @@ export function sanitizeDocumentFilename(name: string): string {\n   return name.replace(UNSAFE, '').replace(/\\s+/g, ' ').trim();\n }\n+\n+/**\n+ * Name sent to the partner's document endpoint, which only allows\n+ * [a-zA-Z0-9-_~!$ ^(){}+='] before the extension: drop dots before the\n+ * extension and collapse repeated whitespace.\n+ */\n+export function partnerDocumentFilename(name: string): string {\n+  const dot = name.lastIndexOf('.');\n+  if (dot <= 0) return name.replace(/\\s+/g, ' ').trim();\n+  const base = name.slice(0, dot).replace(/\\./g, '').replace(/\\s+/g, ' ').trim();\n+  return `${base}${name.slice(dot)}`;\n+}",
+    "apps/jobs-api/src/services/document-upload-job-service.ts": "@@ -1,9 +1,10 @@\n+import { partnerDocumentFilename } from '../utils/filename-sanitizer';\n import { UploadJob, jobRepository } from '../repositories/base-job-repository';\n@@ -7,7 +8,7 @@ export async function processJob(job: UploadJob): Promise<void> {\n     const url = job.s3Key ? await getPresignedUrl(job.s3Key) : job.documentUrl;\n-    const uploadPayload = { url, fileName: job.fileName };\n+    const uploadPayload = { url, fileName: partnerDocumentFilename(job.fileName) };",
+    "apps/jobs-api/src/utils/filename-sanitizer.test.ts": "@@ -0,0 +1,10 @@\n+import { partnerDocumentFilename } from './filename-sanitizer';\n+\n+describe('partnerDocumentFilename', () => {\n+  it('drops dots before the extension', () => {\n+    expect(partnerDocumentFilename('St. Louis Addendum.pdf')).toBe('St Louis Addendum.pdf');\n+  });\n+  it('keeps a name without dots', () => {\n+    expect(partnerDocumentFilename('Purchase Agreement.pdf')).toBe('Purchase Agreement.pdf');\n+  });\n+});"
+  },
+  "deploy_state": [],
+  "shared_preconditions": [],
+  "observed_cases": {
+    "integration_tests:2": {
+      "title": "[Smoke] Requeue the 4 stuck prod jobs (a01–a04) after v2.4.1 ships",
+      "priority": "critical",
+      "steps": [
+        "Confirm prod-east runs a release containing the merge commit (v2.4.1 or later).",
+        "For jobs 000000000000000000000a01 … a04 in uploads-prod.upload-jobs, check that the listing jobs have no uploadedDocumentId.",
+        "Requeue each job (set status to pending, or retryCount 0 with nextRetryAt cleared, and isRetryable not false). Do not edit fileName.",
+        "Re-read each job until it is completed or failed.",
+        "Open the partner listing and sale for the envelope and look at their documents."
+      ],
+      "expected": "Unverified on the partner side. All four jobs reach completed, with no error and an uploadedDocumentId on the listing jobs. Each St. Louis form appears exactly once, named with 'St Louis' (no dot before the extension).",
+      "surface": "manual_only",
+      "credentials": "Prod Mongo write access (on-call); partner prod read access. This writes to prod data.",
+      "environment": "prod-east — https://jobs.example.invalid",
+      "expected_verified": false,
+      "how_to_verify": "Mongo job status and uploadedDocumentId; the document list on the partner listing/sale.",
+      "trigger": "A manual requeue lets the cron claim the jobs again (base-job-repository.ts:16-23), then processJob.",
+      "source_comment_ids": [
+        "c-1002",
+        "c-1001"
+      ],
+      "verification_channel": "outside_ui",
+      "preconditions": "Precondition: Build check passed for upload-jobs.",
+      "covers_acs": []
+    },
+    "happy_path:0": {
+      "title": "A St. Louis form from a completed envelope uploads to the partner listing as 'St Louis …pdf'",
+      "priority": "high",
+      "steps": [
+        "Complete a staging envelope with a form named 'St. Louis Addendum'.",
+        "Read the job record (read-only) until it is completed.",
+        "Open the partner listing's documents."
+      ],
+      "expected": "The job completes and the listing shows 'St Louis Addendum.pdf' once.",
+      "surface": "manual_only",
+      "environment": "staging — https://staging-jobs.example.invalid",
+      "expected_verified": false,
+      "covers_acs": []
+    },
+    "edge_cases:0": {
+      "title": "[Dev-assisted] A failed upload logs the job id",
+      "priority": "medium",
+      "steps": [
+        "Developer inserts a pending upload-jobs record in staging with a listingId the partner does not know.",
+        "Search staging logs for 'Error processing document upload job'."
+      ],
+      "expected": "One error line with the job id and fileName.",
+      "surface": "manual_only",
+      "environment": "staging — https://staging-jobs.example.invalid",
+      "expected_verified": false,
+      "covers_acs": []
+    }
+  },
+  "prod_failures_observed": {
+    "signature": "Error processing document upload job, fileName starts with 'St. Louis'",
+    "window": "30 days",
+    "count": 13,
+    "named_in_ticket": 4
+  }
+}

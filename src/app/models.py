@@ -526,6 +526,9 @@ class GenerateTestPlanRequest(BaseModel):
     child_info: list[dict] | None = None
     linked_info: dict | None = None  # Linked issues (blocks, blocked_by, causes, caused_by)
     bounce_history: list[dict] | None = None  # Prior QA/UAT bounce-back events with reasons
+    # Current Jira assignee (display name). Rule AT names the PR author as the
+    # owner of a prod remediation, and falls back to this.
+    assignee: str | None = None
     # See JiraIssue.dev_status_unavailable — carried on the request so a
     # server-side generate and a browser generate make the same call.
     dev_status_unavailable: bool = False
@@ -550,6 +553,7 @@ class TicketInput(BaseModel):
     child_info: list[dict] | None = None
     linked_info: dict | None = None
     bounce_history: list[dict] | None = None
+    assignee: str | None = None  # see GenerateTestPlanRequest.assignee (rule AT)
     dev_status_unavailable: bool = False
     figma_unavailable: bool = False
     comments_unavailable: bool = False

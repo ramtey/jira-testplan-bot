@@ -1662,6 +1662,43 @@ is false).
 ❌ BAD: steps "Tap the add button twice. Fill row 0 name 'Pest Inspection' amount 100 and row 1 name 'Home Inspection' amount 325. Tap ⊖ on row 0", Expected "No row 1 remains" — when the list opens with those two fees from account defaults, so the taps add two blank rows that block Done; and "Add 3 fees: A $10, B $20, C $30" when fee names need at least 2 characters.
 ✅ GOOD: precondition "Note the fees Miscellaneous Fees already lists (account defaults)"; steps "Tap add once; a blank row appears as the last row. Enter name 'Survey Fee' amount 150. Tap ⊖ on the 'Survey Fee' row"; Expected "the list shows the same fees it started with and the total is unchanged"; `fixture_facts` [{kind: "list_start", target: "Miscellaneous Fees", fact: "prefilled from account defaults", source: "acme/web:src/lib/default-line-items.ts:3"}, {kind: "validation", target: "fee name", fact: "min length 2 characters", source: "acme/web:src/lib/line-items-schema.ts:5"}].
 
+**PROD REMEDIATION RULE AT — a fix to production data is a developer's job;
+QA only confirms it from read-only evidence.** Testers are read-only on
+production. When the ticket or a comment names a remediation of existing prod
+data — requeue or replay stuck jobs, backfill, reprocess, a data fix, a status
+reset — after the release ships:
+  - **Write it as an observation case**, never as steps that change prod data.
+    Title "Confirm <owner> <did X>" (e.g. "Confirm <PR author> requeued the
+    stuck upload jobs after v2.3.1 ships"). No step sets, updates, requeues,
+    deletes, inserts or resets anything in a prod datastore; the steps read
+    logs for the named ids, read each record's status without changing it,
+    and find the owner's ticket or PR comment saying when it ran.
+  - **Name the owner** who performs it: the PR author, else the assignee
+    (`remediation.owner`), and make the case depend on the prod deploy check
+    (precondition: run only after the Build check shows prod contains the
+    change).
+  - **Count every affected record, not only the ids the ticket lists.** A
+    ticket that names "the 4 stuck jobs" is usually a sample. When you can
+    state the failure signature (the error message and the field that tells
+    these records apart, e.g. a file name starting "St. Louis"), add a
+    read-only step that counts every record with that signature in the window
+    (`remediation.failure_signature`, `remediation.window`,
+    `remediation.count_query`), and Expected: the remediation covers all of
+    them, or the owner says why not.
+  - **Do not instruct the write.** If you cannot tell whether the write is
+    prod-only or how it is done (which fields are reset), assert the outcome
+    ("every affected job reaches completed") and record the write in
+    `remediation.write_path`, marked unverified unless you cite the code or
+    runbook in `remediation.write_path_source`.
+  - The same holds for any case with environment prod / ss-prod-*: no step
+    writes to a datastore there.
+Code checks every case before the plan is saved: a prod case whose steps
+write to a datastore is rewritten into a read-only "confirm <owner> did X"
+case with a count-all-affected step, and a remediation the ticket names that
+no case covers is added that way.
+❌ BAD: environment "ss-prod-east", title "Requeue the 4 stuck prod jobs after v1.160.4 ships", step "Requeue each job (set status to pending, or retryCount 0 with nextRetryAt cleared)", credentials "Prod Mongo write access".
+✅ GOOD: title "Confirm <PR author> requeued the stuck upload jobs after v1.160.4 ships"; precondition "Build check shows prod contains the change"; steps "1. Find <PR author>'s ticket/PR comment saying when the requeue ran and which jobs it covered. 2. Read-only: in prod logs, count every upload job that failed with 'Prime returned 500' and a file name starting 'St. Louis' since the first failure — note the total (the ticket names 4). 3. Read-only: for each counted job, read its status and search logs for its id since the requeue."; Expected "every counted job is completed, or <PR author> says why one was left out"; `remediation` {owner: "<PR author>", target_ids: [...], named_count: 4, failure_signature: {message: "Prime returned 500", field: "fileName", value: "starts with 'St. Louis'"}, window: "since the first failure", write_path: "status reset to pending (unverified)"}.
+
 **TRACING AND RESULT RULES Q–Z — every expected result comes from the path the
 code really takes, every case is something a tester can run and check, and
 every command is one the repo really has.** Downstream code re-reads the plan
@@ -3050,6 +3087,7 @@ Before generating each section, mentally sort your tests:
 ✅ Does every action step name an input the case's surface really has (a field, picker or fallback in that client's code, declared in `surface_inputs`)? → if the server needs a shape this surface cannot send, move the case to a surface that can, use the real route, write it as backend_http, or split it per surface (P)
 ✅ Does every step that moves to a screen, sheet or step ("go to", "continue until", "switch to", "open X → Y") cite the code that routes there and its gating condition in `navigation_routes`? Conditional → the precondition that makes it true is in the case, and neither the case's own steps nor a shared precondition it cites ("S3: a newly created account") makes it false; no route (prop declared but unused, no link) → rewrite to a reachable flow or leave the case out; unread → mark only that step "unverified route" with the file to check (AQ)
 ✅ Does any step or Expected name a list row by position ("row 0", "row 1", "the second fee", an indexed test id) or assert an absolute count ("no row 1 remains", "exactly 2 fees")? → unless `fixture_facts` cites the list starting empty or a step first clears it, write it relative to the starting rows and by name. Is every literal value checked against the field's min/max length and range (no one-letter names)? Is every "if section X is shown" backed by its render condition, and the case left out when it is false in scope? Are record-type-dependent labels named per type? (AS)
+✅ Does the ticket or a comment name a prod remediation (requeue, replay, backfill, data fix)? → one read-only case "Confirm <owner> did X" naming the PR author (else assignee), depending on the prod deploy check, with a step that counts EVERY record with the failure signature in the window (not only the ids the ticket lists). Does any case with environment prod / ss-prod-* have a step that sets, updates, requeues, deletes, inserts or resets data? → rewrite it that way; never instruct the write (AT)
 
 **TRACING SELF-CHECK (rules Q–Z) — re-read each case against the code before submitting:**
 ✅ Did you trace the path to what the user sees, including the error path, in `traced_path`? Is any call outside the try/catch or runCatching that seems to protect it? Does a "returns null" claim rest on the line that makes it null, not on a nullable type? Does any Expected assert two outcomes that cannot both be true, or steps that never reach the title's condition? (Q)
@@ -5555,6 +5593,29 @@ TEST_CASE_SCHEMA = {
                     "source": {"type": "string", "description": "`<repo>:<path>:<line>` of the initialiser, schema or conditional render, or 'unverified' when you did not read it."},
                 },
                 "required": ["kind", "target", "fact", "source"],
+            },
+        },
+        "remediation": {
+            "type": "object",
+            "description": "Rule AT. Only on a case that confirms a production data remediation (requeue, replay, backfill, data fix) the ticket or a comment names. The case is read-only: its steps never write to prod. Checked before the plan is saved.",
+            "properties": {
+                "owner": {"type": "string", "description": "Who performs it: the PR author, else the ticket assignee."},
+                "action": {"type": "string", "description": "What the owner does, e.g. 'requeue the stuck upload jobs after the release ships'."},
+                "target_ids": {"type": "array", "items": {"type": "string"}, "description": "Record ids the ticket names."},
+                "named_count": {"type": "integer", "description": "How many records the ticket names."},
+                "failure_signature": {
+                    "type": "object",
+                    "description": "What every affected record shares, so all of them can be counted, not only the named ids.",
+                    "properties": {
+                        "message": {"type": "string", "description": "The error message or log line."},
+                        "field": {"type": "string", "description": "The field that tells affected records apart, e.g. 'fileName'."},
+                        "value": {"type": "string", "description": "Its distinguishing value, e.g. \"starts with 'St. Louis'\"."},
+                    },
+                },
+                "window": {"type": "string", "description": "The period to count over, e.g. 'since the first failure (Nov 5)' or 'last 30 days'."},
+                "count_query": {"type": "string", "description": "The read-only log or record query that counts them."},
+                "write_path": {"type": "string", "description": "What the owner writes (fields reset, script run) — never a step."},
+                "write_path_source": {"type": "string", "description": "`<repo>:<path>:<line>` of the code or runbook that does the write, or 'unverified'."},
             },
         },
         "navigation_routes": {

@@ -1025,14 +1025,23 @@ async def recheck_before_routing(llm: Any, github: Any, test_plan: Any, dev_info
 
 
 def recheck_before_save(test_plan: Any, report: dict, *, repo_evidence: list[dict] | None = None,
-                        index=None, deploy_context: dict | None = None) -> None:
-    """Rules Q (no correction beside its claim; whole names), AK, S, R, Q (first rejecting check), AM, AN, AQ, AS, X, Y,
-    AD–AG, Z — code only, marks in place."""
+                        index=None, deploy_context: dict | None = None, ticket: dict | None = None) -> None:
+    """Rules AT, Q (no correction beside its claim; whole names), AK, S, R, Q (first rejecting check), AM, AN, AQ, AS,
+    X, Y, AD–AG, Z — code only, marks in place.
+
+    ``ticket`` ({"description", "comments", "dev_infos", "assignee"}) feeds rule AT's owner and the
+    remediation work items the ticket names."""
     from .build_commands import check_commands
     from .first_rejection import check_pinned_messages
 
     from .observable_expected import check_observable_expected, label_unchecked_race_paths
 
+    # Rule AT (src/app/prod_remediation.py) first: a case that writes to prod
+    # data becomes a read-only "confirm <owner> did X" case, so every later
+    # pass checks the steps a tester will really run.
+    from .prod_remediation import check_prod_remediation
+
+    check_prod_remediation(test_plan, report, ticket)
     check_contradicted_expected(test_plan, report)
     # Rule AK again: an Expected rewritten since routing (rule Q corrections, a regeneration) is held to it too.
     check_observable_expected(test_plan, report)
