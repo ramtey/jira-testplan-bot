@@ -1026,7 +1026,7 @@ async def recheck_before_routing(llm: Any, github: Any, test_plan: Any, dev_info
 
 def recheck_before_save(test_plan: Any, report: dict, *, repo_evidence: list[dict] | None = None,
                         index=None, deploy_context: dict | None = None) -> None:
-    """Rules Q (no correction beside its claim; whole names), AK, S, R, Q (first rejecting check), AM, AN, AQ, X, Y,
+    """Rules Q (no correction beside its claim; whole names), AK, S, R, Q (first rejecting check), AM, AN, AQ, AS, X, Y,
     AD–AG, Z — code only, marks in place."""
     from .build_commands import check_commands
     from .first_rejection import check_pinned_messages
@@ -1059,6 +1059,12 @@ def recheck_before_save(test_plan: Any, report: dict, *, repo_evidence: list[dic
     from .navigation_routes import check_navigation_citations
 
     check_navigation_citations(test_plan, report)
+    # Rule AS (src/app/fixture_state.py): list steps that index rows as if the
+    # list starts empty, test values that break the field's validation, and
+    # steps gated on a section whose render condition was not checked.
+    from .fixture_state import check_fixture_state
+
+    check_fixture_state(test_plan, report, index)
     check_runnable(test_plan, report)
     for f in check_commands(test_plan, repo_evidence):
         report.setdefault("findings", []).append({

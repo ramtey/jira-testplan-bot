@@ -1,0 +1,71 @@
+{
+  "_note": "Synthetic, sanitized SK-3123 (plan 866 v1) cases for rule AS. No hosts, accounts, tokens or customer data. Observed on the test environment: a new Buyer Net Sheet opens with Miscellaneous Fees already holding two account-default fees (Pest Inspection $100, Home Inspection $325); fee names need at least 2 characters; the Additional details section renders only when additional.length > 0, which is false for Buyer and Seller.",
+  "ticket_key": "SK-3123",
+  "repository": "acme/calc-web",
+  "observed_cases": {
+    "happy_path": [
+      {
+        "title": "Add and remove Miscellaneous Fees on a new Buyer Net Sheet",
+        "surface": "web_ui",
+        "preconditions": "Signed in; open a new Buyer Net Sheet.",
+        "steps": [
+          "Expand Miscellaneous Fees.",
+          "Tap calc-line-items-customFees-add-button twice.",
+          "Fill row 0 name 'Pest Inspection' amount 100 and row 1 name 'Home Inspection' amount 325.",
+          "Tap ⊖ on row 0.",
+          "Tap Done."
+        ],
+        "expected": "Miscellaneous Fees shows Home Inspection $325. No row 1 remains.",
+        "expected_verified": true
+      },
+      {
+        "title": "Forms-file-backed calculation header actions",
+        "surface": "web_ui",
+        "preconditions": "A Buyer calculation linked to a Forms file.",
+        "steps": ["Open the calculation from the Forms file."],
+        "expected": "The header shows Add Another, Preview and Save Net Sheet.",
+        "expected_verified": true
+      }
+    ],
+    "edge_cases": [
+      {
+        "title": "Add two fees",
+        "surface": "web_ui",
+        "steps": ["Expand Miscellaneous Fees.", "Add 2 fees.", "Tap Done."],
+        "expected": "Exactly 2 fees are shown and the trigger reads their total.",
+        "expected_verified": true
+      },
+      {
+        "title": "Remove a middle fee",
+        "surface": "web_ui",
+        "steps": [
+          "Expand Miscellaneous Fees.",
+          "Add 3 fees: A $10, B $20, C $30.",
+          "Tap ⊖ on B (row 1).",
+          "Tap Done."
+        ],
+        "expected": "A and C remain; the trigger reads $40.",
+        "expected_verified": true
+      },
+      {
+        "title": "Line items in Additional details",
+        "surface": "web_ui",
+        "steps": [
+          "If the Additional details and closing costs section is shown, expand it.",
+          "Add a line item 'Courier Fee' $50."
+        ],
+        "expected": "The line item is saved with the calculation.",
+        "expected_verified": true
+      }
+    ]
+  },
+  "fixture_facts_after_fix": {
+    "happy_path:0": [
+      {"kind": "list_start", "target": "Miscellaneous Fees", "fact": "prefilled from account defaults", "source": "acme/calc-web:apps/web/src/lib/calculator/default-line-items.ts:3"},
+      {"kind": "validation", "target": "fee name", "fact": "min length 2 characters", "source": "acme/calc-web:apps/web/src/lib/calculator/line-items-schema.ts:5"}
+    ],
+    "edge_cases:2": [
+      {"kind": "render_condition", "target": "Additional details and closing costs", "fact": "additional.length > 0", "holds_in_scope": "false", "source": "acme/calc-web:apps/web/src/components/calculator/desktop-calculator-form.tsx:11"}
+    ]
+  }
+}

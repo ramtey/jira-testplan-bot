@@ -553,3 +553,74 @@ def test_deploy_step_removal_shifts_navigation_route_steps():
     assert case.get("deploy_check_replaced") is True
     assert case["navigation_routes"][0]["step"] == 1
     assert nr.check_navigation_citations(p, {}) == 0
+
+
+# --- shared preconditions are part of the case's setup (SK-1323 eval, 2026-12-04) ----------------
+# A rule-AR-era eval run wrote the setup once as S3 ("a newly created test
+# account … the way to reach this screen was not checked") and the case said
+# only "Precondition: S1 and S3 passed". The critic never saw S3's text, so the
+# email sign-up that blocks the name step went unchecked.
+
+S3_NEW_ACCOUNT = ("A newly created test account that is on the onboarding personal-info screen (the one with "
+                  "'First name' and 'Last name' inputs). Use a new account on a reserved test domain, e.g. "
+                  "qa+sk1323-<n>@example.com. The way to reach this screen was not checked in code.")
+
+
+def shared_plan(case):
+    p = plan(happy=[case])
+    p.shared_preconditions = [{"id": "S1", "text": "An iOS build containing c0ac4a1 with the software keyboard on."},
+                              {"id": "S2", "text": "Signed out, on the Identify screen."},
+                              {"id": "S3", "text": S3_NEW_ACCOUNT}]
+    return p
+
+
+def s3_case():
+    case = onboarding_case()
+    case["preconditions"] = "Precondition: S1 and S3 passed."
+    return case
+
+
+def test_the_critic_is_shown_the_shared_preconditions_a_case_relies_on():
+    p = shared_plan(s3_case())
+    items = nr.collect_route_items(p)
+    assert [sp["id"] for sp in items[0]["shared"]] == ["S1", "S3"]
+    msg = nr.build_route_message(items, PRS, None)
+    assert "Shared precondition S3 (part of this case's setup): A newly created test account" in msg
+    assert "Signed out, on the Identify screen" not in msg  # S2 is not this case's
+    assert "shared precondition it relies on" in nr.ROUTE_SYSTEM_PROMPT
+    assert "shared_precondition" in json.dumps(nr.REPORT_ROUTES_TOOL)
+
+
+@pytest.mark.asyncio
+async def test_a_route_blocked_by_a_shared_precondition_is_rewritten_without_it():
+    p = shared_plan(s3_case())
+    route = {**ONBOARDING_ROUTE, "contradicted_by_case": {
+        "why": "S3 is a newly created email account, and email sign-up always saves first and last name",
+        "source": f"{REPO}:{SIGN_UP}:30-33", "shared_precondition": "S3"}}
+    changes, _ = await run(p, [{"id": "happy_path:0", "steps": [route], "rewrite": ONBOARDING_REWRITE}])
+    assert changes["rewritten"] == ["happy_path:0"]
+    case = p.happy_path[0]
+    assert "S3" not in case["preconditions"] and case["preconditions"].startswith("Precondition: S1 passed.")
+    assert "Route precondition (rule AQ): flag requireOnboardingName on" in case["preconditions"]
+    assert case["route_check"]["dropped_shared_preconditions"] == ["S3"]
+    assert "email sign-up always saves" in case["route_check"]["reason"]
+
+
+@pytest.mark.asyncio
+async def test_a_shared_precondition_named_only_in_the_why_is_also_dropped():
+    p = shared_plan(s3_case())
+    route = {**ONBOARDING_ROUTE, "contradicted_by_case": {
+        "why": "S3's new email account always has a name", "source": f"{REPO}:{SIGN_UP}:30-33"}}
+    await run(p, [{"id": "happy_path:0", "steps": [route], "rewrite": ONBOARDING_REWRITE}])
+    assert p.happy_path[0]["route_check"]["dropped_shared_preconditions"] == ["S3"]
+
+
+@pytest.mark.parametrize("pre, ids, out", [
+    ("Precondition: S1 and S3 passed.", {"S3"}, "Precondition: S1 passed."),
+    ("Precondition: S3 passed (top of plan). Signed in.", {"S3"}, "Signed in."),
+    ("Precondition: Build check, S2 and S3 passed.", {"S2"}, "Precondition: Build check and S3 passed."),
+    ("Precondition: S13 passed.", {"S1"}, "Precondition: S13 passed."),
+    ("Precondition: S1 passed.", set(), "Precondition: S1 passed."),
+])
+def test_drop_shared_refs(pre, ids, out):
+    assert nr.drop_shared_refs(pre, ids) == out

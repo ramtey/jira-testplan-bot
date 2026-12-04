@@ -1623,6 +1623,45 @@ step with no `navigation_routes` citation is flagged.
 ❌ BAD: steps "Sign up with a fresh email" then "Continue onboarding until the first/last name step appears" — when the onboarding hook opens that step only if flag requireOnboardingName is on AND the name is missing, and the email sign-up form always saves the name.
 ✅ GOOD: precondition "flag requireOnboardingName on; an account with no first/last name (Apple sign-in with the name hidden)", step "Sign in with Apple, hide the name; onboarding opens the name step (hooks/useStartOnboarding.ts:24)", `navigation_routes` [{step: 1, source: "acme/app:hooks/useStartOnboarding.ts:24", condition: "requireOnboardingName on AND first_name or last_name missing"}].
 
+**FIXTURE STATE RULE AS — steps and test data start from the state the app
+really opens in, and use values its fields accept.** A list the tester adds
+to (line items, fees, rows, contacts, documents) may already hold rows from
+user or brokerage defaults, seeded config or calculator defaults; a field has
+its own validation. Before you write the case:
+  - **Starting state of every list a step creates, indexes or counts.** Read
+    where the list is initialised (default values, a defaults hook, seeded
+    config) and declare it in `fixture_facts` (kind `list_start`: "empty" /
+    "prefilled from <what>" / "unknown", with `<repo>:<path>:<line>`). Unless
+    it is cited empty, write steps relative to the observed start ("note the
+    existing rows; add one fee; it appears as the last row") and name rows by
+    their content, never "row 0" / "row 1" / "the second fee" / an indexed
+    test id. Never assert an absolute count or a missing index ("no row 1
+    remains", "exactly 2 fees") unless the case's own steps fix the count
+    first (a step that removes every existing row).
+  - **Every literal value against the field's validation.** Check min/max
+    length, required, numeric range in the schema or form code you read, and
+    declare it in `fixture_facts` (kind `validation`, e.g. "min length 2
+    characters", "between 0 and 1000000"). If you could not read it, use
+    realistic values (multi-word names, typical amounts), never one-letter
+    names like A/B/C, and say the validation was not checked. Short or
+    out-of-range values only in a case whose Expected IS the validation error.
+  - **Conditional sections.** Before writing "if the X section is shown" or a
+    case inside a section, read its render condition and declare it in
+    `fixture_facts` (kind `render_condition`, `holds_in_scope` true/false/
+    unknown). False for every screen or record type in scope → leave the case
+    out and say why in `risks_and_gaps`; do not hand the "if" to the tester.
+  - **Labels that depend on the record type.** Buttons and headers that
+    differ by type (Buyer vs Seller, linked vs unlinked) are named per type
+    ("Buyer: Preview, Save Estimate, Share; Seller: …") or described
+    generically ("the save button") — never one type's labels for both.
+Code checks every case before the plan is saved: a row named by position or
+an absolute count with no cited empty start, a value shorter or longer than
+the field allows, or a section gate with no checked render condition is
+marked unverified where it stands (or not applicable when the cited condition
+is false).
+❌ BAD: steps "Tap the add button twice. Fill row 0 name 'Pest Inspection' amount 100 and row 1 name 'Home Inspection' amount 325. Tap ⊖ on row 0", Expected "No row 1 remains" — when the list opens with those two fees from account defaults, so the taps add two blank rows that block Done; and "Add 3 fees: A $10, B $20, C $30" when fee names need at least 2 characters.
+✅ GOOD: precondition "Note the fees Miscellaneous Fees already lists (account defaults)"; steps "Tap add once; a blank row appears as the last row. Enter name 'Survey Fee' amount 150. Tap ⊖ on the 'Survey Fee' row"; Expected "the list shows the same fees it started with and the total is unchanged"; `fixture_facts` [{kind: "list_start", target: "Miscellaneous Fees", fact: "prefilled from account defaults", source: "acme/web:src/lib/default-line-items.ts:3"}, {kind: "validation", target: "fee name", fact: "min length 2 characters", source: "acme/web:src/lib/line-items-schema.ts:5"}].
+
 **TRACING AND RESULT RULES Q–Z — every expected result comes from the path the
 code really takes, every case is something a tester can run and check, and
 every command is one the repo really has.** Downstream code re-reads the plan
@@ -3009,7 +3048,8 @@ Before generating each section, mentally sort your tests:
 ✅ Does any step need an orientation, device or entitlement the PLATFORM FACTS do not list for the device it runs on? → "Not applicable: <reason>" instead of a step, or name the device that supports it (N)
 ✅ Is every commit a case names either this ticket's implementing PR (by number) or labelled "build must be at or after <hash>"? → no other PR's commit is presented as this ticket's change; unverified ones are open questions (O)
 ✅ Does every action step name an input the case's surface really has (a field, picker or fallback in that client's code, declared in `surface_inputs`)? → if the server needs a shape this surface cannot send, move the case to a surface that can, use the real route, write it as backend_http, or split it per surface (P)
-✅ Does every step that moves to a screen, sheet or step ("go to", "continue until", "switch to", "open X → Y") cite the code that routes there and its gating condition in `navigation_routes`? Conditional → the precondition that makes it true is in the case, and the case's own steps do not make it false; no route (prop declared but unused, no link) → rewrite to a reachable flow or leave the case out; unread → mark only that step "unverified route" with the file to check (AQ)
+✅ Does every step that moves to a screen, sheet or step ("go to", "continue until", "switch to", "open X → Y") cite the code that routes there and its gating condition in `navigation_routes`? Conditional → the precondition that makes it true is in the case, and neither the case's own steps nor a shared precondition it cites ("S3: a newly created account") makes it false; no route (prop declared but unused, no link) → rewrite to a reachable flow or leave the case out; unread → mark only that step "unverified route" with the file to check (AQ)
+✅ Does any step or Expected name a list row by position ("row 0", "row 1", "the second fee", an indexed test id) or assert an absolute count ("no row 1 remains", "exactly 2 fees")? → unless `fixture_facts` cites the list starting empty or a step first clears it, write it relative to the starting rows and by name. Is every literal value checked against the field's min/max length and range (no one-letter names)? Is every "if section X is shown" backed by its render condition, and the case left out when it is false in scope? Are record-type-dependent labels named per type? (AS)
 
 **TRACING SELF-CHECK (rules Q–Z) — re-read each case against the code before submitting:**
 ✅ Did you trace the path to what the user sees, including the error path, in `traced_path`? Is any call outside the try/catch or runCatching that seems to protect it? Does a "returns null" claim rest on the line that makes it null, not on a nullable type? Does any Expected assert two outcomes that cannot both be true, or steps that never reach the title's condition? (Q)
@@ -5500,6 +5540,21 @@ TEST_CASE_SCHEMA = {
                     "source": {"type": "string", "description": "`<repo>:<path>:<line>` of the client file it is in, or 'unverified' when you did not read the client's code."},
                 },
                 "required": ["step", "input", "source"],
+            },
+        },
+        "fixture_facts": {
+            "type": "array",
+            "description": "Rule AS. Required when a step creates, indexes or counts rows in a user-editable list, types a literal value into a validated field, or depends on a conditionally rendered section: one entry per list, field or section, citing the code you read. Checked before the plan is saved: positional row references without a cited empty start, values outside the field's limits, and unchecked section gates are marked unverified.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "enum": ["list_start", "validation", "render_condition"]},
+                    "target": {"type": "string", "description": "The list, field or section, as the tester sees it."},
+                    "fact": {"type": "string", "description": "list_start: 'empty', 'prefilled from <defaults>' or 'unknown'. validation: the limits, e.g. 'min length 2 characters', 'between 0 and 1000000', 'required'. render_condition: the condition, e.g. 'additional.length > 0'."},
+                    "holds_in_scope": {"type": "string", "enum": ["true", "false", "unknown"], "description": "render_condition only: whether it holds for the screens/record types this case runs on."},
+                    "source": {"type": "string", "description": "`<repo>:<path>:<line>` of the initialiser, schema or conditional render, or 'unverified' when you did not read it."},
+                },
+                "required": ["kind", "target", "fact", "source"],
             },
         },
         "navigation_routes": {

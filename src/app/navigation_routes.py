@@ -159,6 +159,43 @@ def strip_dispute(text: str) -> str:
     return DISPUTED_RE.sub("", text, count=1)
 
 
+def shared_setup(test_plan: Any, case: dict) -> list[dict]:
+    """The shared preconditions a case relies on ("Precondition: S1 and S3
+    passed"). Their text is part of the case's own setup: a route the case
+    needs can be made false by S3 as easily as by the case's own line."""
+    pre = case.get("preconditions") or ""
+    if not isinstance(pre, str) or not pre:
+        return []
+    out = []
+    for sp in getattr(test_plan, "shared_preconditions", None) or []:
+        sid = str(sp.get("id") or "").strip() if isinstance(sp, dict) else ""
+        if sid and (sp.get("text") or "").strip() and re.search(rf"(?<![\w-]){re.escape(sid)}(?![\w-])", pre):
+            out.append({"id": sid, "text": sp["text"].strip()})
+    return out
+
+
+_SHARED_REF_RE = re.compile(r"Precondition:\s*(?P<names>[^.:]*?)\s+passed(?P<rest>[^.]*\.?)")
+
+
+def drop_shared_refs(pre: str, ids: set[str]) -> str:
+    """Remove shared-precondition ids from a case's "Precondition: … passed"
+    references (a rewrite that replaced the setup they described)."""
+    if not ids or not isinstance(pre, str):
+        return pre
+
+    def fix(m: re.Match) -> str:
+        names = [n.strip() for n in re.split(r"\s*,\s*|\s+and\s+", m.group("names")) if n.strip()]
+        keep = [n for n in names if n not in ids]
+        if keep == names:
+            return m.group(0)
+        if not keep:
+            return ""
+        joined = keep[0] if len(keep) == 1 else ", ".join(keep[:-1]) + " and " + keep[-1]
+        return f"Precondition: {joined} passed{m.group('rest')}"
+
+    return re.sub(r"\s{2,}", " ", _SHARED_REF_RE.sub(fix, pre)).strip()
+
+
 def collect_route_items(test_plan: Any) -> list[dict]:
     items = []
     for section, i, case in _cases(test_plan):
@@ -167,7 +204,8 @@ def collect_route_items(test_plan: Any) -> list[dict]:
         nav, disputed = navigation_steps(case), disputed_steps(case)
         if nav or disputed:
             items.append({"id": f"{section}:{i}", "section": section, "_case": case,
-                          "nav_steps": nav, "disputed": disputed})
+                          "nav_steps": nav, "disputed": disputed,
+                          "shared": shared_setup(test_plan, case)})
     return items
 
 
@@ -182,7 +220,7 @@ A plan is written from a diff. The generator often writes "continue onboarding u
 For each case you get the step numbers to check. For each of those steps:
 1. Find the code that routes to the step's target from where the case is at that point: router.push / navigate / replace calls, a sheet switch handler and the control that calls it, a conditional render, a link, a redirect. Search the client's repo (search_code), then READ the file (read_file). A search hit alone is not a read.
 2. Record every condition that gates that route: feature flags (name them), data state (e.g. "first_name or last_name missing"), platform, role. Cite the file and line of each.
-3. Check the case's OWN setup against those conditions. If an earlier step or precondition makes a condition false (an email sign-up form that always saves first and last name, when the route needs them missing), set `contradicted_by_case`, citing the file that shows it.
+3. Check the case's OWN setup against those conditions. Its setup is its steps, its preconditions AND every shared precondition it relies on ("Precondition: S3 passed" — the text of S3 is given under the case). If any of them makes a condition false (an email sign-up form that always saves first and last name, or "a newly created test account", when the route needs the name missing), set `contradicted_by_case`, citing the file that shows it; when the clash is in a shared precondition, set its `shared_precondition` to that id.
 4. Give a status:
    - "unconditional": the route is always offered from there.
    - "conditional": offered only under conditions. Give `precondition`, the test data or setup that makes them true ("an account with no first/last name, e.g. Apple sign-in with the name hidden; LD flag X on in the test environment"), `tester_can_produce` (can a tester set that up on the test environment?), and any documented `alternate_entry` (deep link, settings entry, home card) with its file. An alternate entry has conditions too (a home card that shows only for an empty profile): set `works_with_case_setup` to false when the case's own setup also blocks it.
@@ -220,7 +258,8 @@ _ROUTE_ITEM = {
         "tester_can_produce": {"type": "boolean"},
         "contradicted_by_case": {
             "type": "object",
-            "properties": {"why": {"type": "string"}, "source": {"type": "string"}},
+            "properties": {"why": {"type": "string"}, "source": {"type": "string"},
+                           "shared_precondition": {"type": "string", "description": "Id of the shared precondition (e.g. S3) that makes the condition false, when the clash is there."}},
             "required": ["why", "source"],
         },
         "alternate_entry": {
@@ -296,7 +335,10 @@ def build_route_message(items: list[dict], pull_requests: list[dict], exploratio
                 + json.dumps(declared, ensure_ascii=False)) if declared else ""
         parts.append(
             f"### {item['id']} (surface: {c.get('surface')})\nTitle: {c.get('title')}\n"
-            f"Preconditions: {c.get('preconditions') or '-'}\nSteps:\n{steps}\n"
+            f"Preconditions: {c.get('preconditions') or '-'}\n"
+            + "".join(f"  Shared precondition {sp['id']} (part of this case's setup): {sp['text']}\n"
+                      for sp in item.get("shared") or [])
+            + f"Steps:\n{steps}\n"
             f"Expected: {c.get('expected')}\nCheck steps: {check}{disputed}{decl}")
     parts.append("## PULL REQUESTS AND DIFFS (may be cut to fit; the routing code may not be here)")
     per_pr = _DIFF_BUDGET // max(1, len(pull_requests))
@@ -499,6 +541,8 @@ def apply_route_verdicts(test_plan: Any, items: list[dict], verdicts: dict[str, 
         blocked: list[tuple[int, str]] = []
         added_pre: list[str] = []
         statuses: set[str] = set()
+        shared_ids = {sp["id"] for sp in item.get("shared") or []}
+        clashing_shared: set[str] = set()
 
         for n in sorted(set(item["nav_steps"]) | set(item["disputed"])):
             if not 1 <= n <= len(steps):
@@ -522,6 +566,9 @@ def apply_route_verdicts(test_plan: Any, items: list[dict], verdicts: dict[str, 
                         or _valid_rewrite(v.get("rewrite"), read_files)):
                     blocked.append((n, f"the route needs {_conditions_text(r)} ({r.get('route_source')}), but "
                                        f"{(contra.get('why') or '').strip()} ({contra.get('source')})"))
+                    named = {str(contra.get("shared_precondition") or "").strip()} | set(
+                        re.findall(r"(?<![\w-])S\d+(?![\w-])", contra.get("why") or ""))
+                    clashing_shared |= named & shared_ids
                     alt = _alternate_backed(r, read_files, texts)
                     if alt is not None and alt.get("works_with_case_setup") is True:
                         item.setdefault("_alts", {})[n] = (alt, r)
@@ -601,12 +648,15 @@ def apply_route_verdicts(test_plan: Any, items: list[dict], verdicts: dict[str, 
                      "condition": (e.get("condition") or "").strip()}
                     for e in rw.get("navigation_routes") or []
                     if isinstance(e, dict) and cited_read(e.get("source"), read_files)]
-                pres = [p for p in [case.get("preconditions") or "", *added_pre,
+                # The shared setup that blocked the route no longer applies to the rewritten flow.
+                pres = [p for p in [drop_shared_refs(case.get("preconditions") or "", clashing_shared), *added_pre,
                                     (f"Route precondition (rule AQ): {rw['preconditions'].strip()}"
                                      if (rw.get("preconditions") or "").strip() else "")] if p]
                 new["preconditions"] = " ".join(pres)
                 new["route_check"] = {**record, "status": "rewritten",
-                                      "why": (rw.get("why") or "").strip()}
+                                      "why": (rw.get("why") or "").strip(),
+                                      **({"dropped_shared_preconditions": sorted(clashing_shared)}
+                                         if clashing_shared else {})}
                 replacements[(item["section"], int(cid.split(":")[1]))] = new
                 changes["rewritten"].append(cid)
                 findings.append(_finding(item, "fixed", f"rewritten to a reachable flow — {reason}"))
