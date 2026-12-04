@@ -165,13 +165,27 @@ def extract_named_references(text: str) -> list[dict]:
 # --- code sources ------------------------------------------------------------
 
 
-def readable_code_paths(dev_infos: list[dict] | None) -> set[str]:
-    """Paths of every file the linked PRs changed that GitHub actually returned.
+def readable_code_paths(dev_infos: list[dict] | None, *, index=None,
+                        exploration: dict | None = None) -> set[str]:
+    """Paths of every file the linked PRs changed that GitHub actually returned,
+    plus every file read whole at the ref (``index``, a SourceIndex) and every
+    file code exploration read and cited (its findings are kept only for files
+    it read).
 
     A PR whose enrichment failed contributes nothing: its file list is what a
     ``pr:`` citation would have to be checked against, and we never saw it.
+    A label that lives outside the diff (SK-2017's "Template 1" in the
+    settings map, rule AR) is backed by the file that was read, not only by
+    the PR's own files.
     """
     paths: set[str] = set()
+    for _repo, path in (getattr(index, "files", None) or {}):
+        if isinstance(path, str) and path.strip():
+            paths.add(path.strip())
+    for f in (exploration or {}).get("findings") or []:
+        path = f.get("path") if isinstance(f, dict) else None
+        if isinstance(path, str) and path.strip():
+            paths.add(path.strip())
     for entry in dev_infos or []:
         if not isinstance(entry, dict):
             continue
@@ -278,8 +292,8 @@ def find_unbacked_references(case: dict, code_paths: set[str]) -> list[dict]:
         kind, _ = _split_source(ref["source"])
         if kind == "pr":
             reason = (
-                f"cites {ref['source']}, which is not among the PR files that "
-                "could be read"
+                f"cites {ref['source']}, which is not among the files that "
+                "were read (PR files, files read at the ref, code exploration)"
             )
         elif kind:
             reason = f"rests on {ref['source']} — ticket or spec text, not code"

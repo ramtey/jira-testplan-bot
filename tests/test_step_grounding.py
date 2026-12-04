@@ -244,7 +244,29 @@ def test_a_pr_citation_from_a_pr_github_refused_does_not_count():
     ]
     refs = find_unbacked_references(case, readable_code_paths(_dev_info(readable=False)))
     connect = next(r for r in refs if r["element"] == "Connect")
-    assert "not among the PR files that could be read" in connect["reason"]
+    assert "not among the files that were read" in connect["reason"]
+
+
+def test_a_label_cited_from_a_file_read_outside_the_diff_is_backed():
+    """SK-2017: "Template 1" lives in the web settings map, not in the PR. A
+    file read whole at the ref, or read and cited by code exploration, backs
+    the citation; a path nothing read still does not."""
+    from src.app.source_facts import SourceFile, SourceIndex
+
+    settings_map = "apps/web/src/app/settings/lib/pdf-templates.ts"
+    case = copy.deepcopy(EDGE_0)
+    case["grounded_in"] = [f"pr:{settings_map}:9-13"]
+    case["step_grounding"] = [
+        {"step": 6, "element": "Connect", "kind": "control", "source": f"pr:{settings_map}:9-13"},
+    ]
+    dev = _dev_info(readable=True)
+    assert find_unbacked_references(case, readable_code_paths(dev))
+    index = SourceIndex(files={("acme/net-calc", settings_map): SourceFile("acme/net-calc", settings_map, "abc", "")})
+    assert find_unbacked_references(case, readable_code_paths(dev, index=index)) == []
+    exploration = {"findings": [{"repo": "acme/net-calc", "path": settings_map, "lines": "9-13"}]}
+    assert find_unbacked_references(case, readable_code_paths(dev, exploration=exploration)) == []
+    other = {"findings": [{"repo": "acme/net-calc", "path": "apps/web/src/other.ts"}]}
+    assert find_unbacked_references(case, readable_code_paths(dev, exploration=other))
 
 
 def test_a_declared_reference_resting_on_the_ticket_is_unbacked_even_beside_code():

@@ -1899,6 +1899,19 @@ data nobody has confirmed. The change being deployed is not setup: it is the
 build check (rule B), never a `required_setup` item, and never `blocked_by_setup`
 unless the deployment state shows the change NOT INCLUDED everywhere it was read.
 
+**AR. A fact the code holds is never setup.** A UI label, display name, button
+or card text, route, testID or enum value is not something anyone provisions:
+it is in the repo. Before you put one in `required_setup` or
+`blocked_by_setup`, search the ticket's repos for the id it belongs to — every
+client app (web and mobile both), not only the one the case targets — and when
+any client defines it (`"template-1": { label: "Template 1" }`), use that value
+in the steps and cite the file:line. If no file you read defines it, keep the
+case runnable: write the step with the id and "label unverified" (e.g. "pick
+the template-1 card; label unverified"), assert the outcome, and never block
+the case or send the tester to engineering for it. Only accounts, fixtures,
+credentials, flags and data that are not in code are setup. A code-fact block
+is released before the plan is saved, with the label looked up in the repos.
+
 **AG. Every case is complete, and claims about the repo come from its files.**
 Never output a case with an empty title or no steps; if you cannot write steps
 for it, it is not a case (make it a `code_review_checks` entry or a risk).
@@ -3019,6 +3032,7 @@ Before generating each section, mentally sort your tests:
 ✅ Does any case state a count or limit? → `environment_topology` says the pods and whether the state is per pod or shared, and a per-pod limit is given as the range a tester sees (AD)
 ✅ Does every case have a `verification_channel`, and does every `unit_test_only` case name its test? (AE)
 ✅ Does every case list the accounts and data it needs in `required_setup`, and is a case whose setup is not confirmed marked `blocked_by_setup`? (AF)
+✅ Is anything in `required_setup` / `blocked_by_setup` a label, display name, route, testID or enum value? Those are in the code, not setup: look the value up in every client app and cite it, or mark only that label "unverified" and keep the case runnable (AR)
 ✅ Does every case have a title and steps? Is every claim about a repo's scripts or tests read from its package.json or build files? (AG)
 ✅ Does every regression line name the changed symbol and a caller chain (`<file>:<line>` per hop) from its area's entry point to it? Does the area call the CHANGED symbol, not an unchanged sibling it shares a file or helper with? Untraced → leave it out, or 🟢 with the missing hop named, never 🔴 (AO)
 ✅ Does every case and regression line that sends an HTTP request say who it runs as and with what auth? Traced edge → proxy → hooks (auth, host) → handler: does any earlier layer answer this input before the check Expected names? Host-header/spoofing cases behind a CDN/WAF that cannot be ruled out: which layer answers from outside, and which unit test asserts the app's own answer? Outage-only triggers: which test asserts it, or which team runs it manually? (AM)
@@ -5627,7 +5641,7 @@ TEST_CASE_SCHEMA = {
         },
         "required_setup": {
             "type": "array",
-            "description": "Rule AF. Accounts and data this case needs beyond a default test login (a second tenant, a deactivated user, an account with no subscriber, a record in a given state).",
+            "description": "Rule AF. Accounts and data this case needs beyond a default test login (a second tenant, a deactivated user, an account with no subscriber, a record in a given state). Never a UI label, display name, route, testID or enum value: those are in the code (rule AR).",
             "items": {
                 "type": "object",
                 "properties": {
@@ -5640,7 +5654,7 @@ TEST_CASE_SCHEMA = {
         },
         "blocked_by_setup": {
             "type": "string",
-            "description": "Rule AF. Set when a `required_setup` item is not confirmed to exist: what is missing and who can provide it. The case stays in the plan, marked blocked.",
+            "description": "Rule AF. Set when a `required_setup` item is not confirmed to exist: what is missing and who can provide it. The case stays in the plan, marked blocked. Never for a label, name, route, testID or enum value the code holds (rule AR): cite it, or mark that label unverified and keep the case runnable.",
         },
         "before_change": {
             "type": "array",

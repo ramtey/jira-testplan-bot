@@ -1,0 +1,100 @@
+{
+ "_note": "Synthetic, sanitized version of SK-2017 (plan 864 v1). The repo is renamed acme/net-calc; file paths and the template-1 -> \"Template 1\" label map match the real client code. observed_cases are the three v1 cases that were marked BLOCKED BY SETUP for the template's display name, which both clients define. No secrets, tokens, customer data or internal hostnames.",
+ "ticket_key": "SK-2017",
+ "issue_type": "Bug",
+ "summary": "Seller net sheet PDF: chart overlaps the legend and Net at Close shows $- for underwater sales",
+ "description": "When a seller owes more than the sale price (an underwater sale), the chart on the Template 1 PDF draws a full circle through the Loan Balance and Closing Costs legend rows, and Net at Close shows \"$-135,377\" with no cents.\n\nSteps: Seller, sale price $234,234, mortgage balance $353,356, share the estimate as a PDF with the default template.\n\nAcceptance criteria:\n1. The chart is an upper half circle only; nothing is drawn below its flat edge or over the legend rows.\n2. For an underwater sale there is no Net at Close slice; the loan and closing-cost slices split the half circle in proportion.\n3. Net at Close shows the minus sign before the dollar sign, with the cents as a superscript (\"-$135,377\" + \".24\").\n4. A profitable sale still shows the Net at Close slice.",
+ "repository": "acme/net-calc",
+ "pull_request": {
+  "repository": "acme/net-calc",
+  "number": 1458,
+  "title": "SK-2017 fix: keep underwater seller PDF charts within a semicircle",
+  "url": "https://github.com/acme/net-calc/pull/1458",
+  "state": "merged",
+  "merged": true,
+  "merged_at": "2026-12-02T06:23:57Z",
+  "head_sha": "7dcb7cd5aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "base_sha": "5e1f00aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "body": "The chart now divides the upper semicircle among positive amounts. For an underwater sale the slices show how the amount owed splits between the loan and costs. The card prints the signed net proceeds with cents."
+ },
+ "patches": {
+  "apps/server/src/utils/generateSellerNetSheetImage.ts": "@@ -12,20 +12,24 @@ export interface SellerChartInput {\n-/** Slices of the full ring, in drawing order. */\n-export function ringSlices({ salePrice, loanBalance, closingCosts }: SellerChartInput) {\n+/** Slices of the upper semicircle, in drawing order. Only positive amounts get a slice. */\n+export function semicircleSlices({ salePrice, loanBalance, closingCosts }: SellerChartInput) {\n   const net = salePrice - loanBalance - closingCosts;\n   const parts = [\n-    { key: \"net\", value: net, color: NET_COLOR },\n-    { key: \"loan\", value: loanBalance, color: LOAN_COLOR },\n-    { key: \"costs\", value: closingCosts, color: COSTS_COLOR },\n-  ];\n-  const total = salePrice;\n+    { key: \"net\", value: Math.max(net, 0), color: NET_COLOR },\n+    { key: \"loan\", value: Math.max(loanBalance, 0), color: LOAN_COLOR },\n+    { key: \"costs\", value: Math.max(closingCosts, 0), color: COSTS_COLOR },\n+  ].filter((p) => p.value > 0);\n+  const total = parts.reduce((sum, p) => sum + p.value, 0);\n   let start = Math.PI;\n   return parts.map((p) => {\n-    const sweep = (p.value / total) * Math.PI;\n+    const sweep = total > 0 ? (p.value / total) * Math.PI : 0;\n     const slice = { ...p, start, end: start + sweep };\n     start += sweep;\n     return slice;\n   });\n }\n \n-export function formatNet(net: number) {\n-  return { main: `$${Math.round(net).toLocaleString(\"en-US\")}`, cents: \"\" };\n+/** \"-$135,377\" with \".24\" as a superscript; the sign goes before the dollar sign. */\n+export function formatNet(net: number) {\n+  const sign = net < 0 ? \"-\" : \"\";\n+  const abs = Math.abs(net);\n+  const dollars = Math.trunc(abs).toLocaleString(\"en-US\");\n+  const cents = Math.round((abs - Math.trunc(abs)) * 100).toString().padStart(2, \"0\");\n+  return { main: `${sign}$${dollars}`, cents: `.${cents}` };\n }\n"
+ },
+ "deploy_state": [],
+ "shared_preconditions": [
+  {
+   "id": "S2",
+   "text": "You know which template in the share flow's template chooser is server template-1, the dark card with the chart above the Loan Balance and Closing Costs rows, as in the ticket screenshots. Its display name is not in the code we read, so confirm it with engineering. Only template-1 calls generateSellerNetSheetImage (apps/server/src/pdf-templates/index.ts:29-105)."
+  }
+ ],
+ "observed_cases": {
+  "happy_path:0": {
+   "title": "Underwater seller sale: template-1 PDF chart is an upper half circle above the legend, and Net at Close shows a leading minus sign with cents",
+   "priority": "high",
+   "surface": "mobile",
+   "preconditions": "BLOCKED BY SETUP (rule AF): The display name of template-1 in the chooser is unconfirmed (owner: calculator engineering). — run once it exists. Precondition: Build check passed for net-calc (see Build check at the top of the plan). Precondition: S1 and S2 passed.",
+   "steps": [
+    "Unverified — not checked against the mobile app (acme/net-calc apps/expo)'s inputs (rule P): On Dashboard Home select Seller and tap `main-action-card`. Enter sale price $234,234 (the ticket's underwater deal).",
+    "Unverified — not checked against the mobile app (acme/net-calc apps/expo)'s inputs (rule P): Add a mortgage/loan balance of $353,356 in the seller loan balance sheet (`seller-loan-balance-sheet`). Open the results.",
+    "On the results screen, note the Closing Costs total and the Net at Close the calculator shows. Net should be negative: 234,234 − 353,356 − closing costs.",
+    "Unverified — not checked against the mobile app (acme/net-calc apps/expo)'s inputs (rule P): Start sharing the estimate. In the template chooser pick the template-1 chart card from S2 and tap `choose-template-use-button`.",
+    "Open the PDF preview (`preview-pdf-frame`) and look at the chart card."
+   ],
+   "expected": "1. The ring is a half circle on top only. No arc is drawn below its flat bottom edge, and no ring passes behind or through the Loan Balance and Closing Costs rows. The ticket's first screenshot shows the old full-circle state, which counts as a fail.\n2. There is no orange Net at Close slice.\n3. The half circle is split between the loan slice and the closing-costs slice in proportion to those two amounts. For example, with closing costs of about $16,255 the loan slice takes about 95.6% of the arc (353,356 ÷ 369,611).\n4. The legend shows a row for the loan balance and a row for closing costs, and neither row is overlapped.\n5. Net at Close shows the minus sign before the dollar sign (\"-$135,377\" style, using the net from step 3), with the real cents as a smaller superscript (\".24\" for the ticket's figures). The old \"$-135,377\" form counts as a fail.",
+   "required_setup": [
+    {
+     "need": "The display name of template-1 in the template chooser",
+     "status": "unconfirmed",
+     "how_to_get": "Ask the calculator engineering team."
+    }
+   ],
+   "blocked_by_setup": "The display name of template-1 in the chooser is unconfirmed (owner: calculator engineering).",
+   "expected_source": "apps/server/src/utils/generateSellerNetSheetImage.ts:110-114",
+   "verification_channel": "outside_ui"
+  },
+  "happy_path:1": {
+   "title": "Profitable seller sale (control): the template-1 chart still fills the half circle with a Net at Close slice, and net shows cents",
+   "priority": "high",
+   "surface": "mobile",
+   "preconditions": "BLOCKED BY SETUP (rule AF): The display name of template-1 is unconfirmed (calculator engineering). — run once it exists. Precondition: Build check passed for net-calc (see Build check at the top of the plan). Precondition: S1 and S2 passed.",
+   "steps": [
+    "Unverified — not checked against the mobile app (acme/net-calc apps/expo)'s inputs (rule P): On Dashboard Home select Seller, tap `main-action-card` and enter sale price $535,000.",
+    "Unverified — not checked against the mobile app (acme/net-calc apps/expo)'s inputs (rule P): Add a mortgage balance of $353,356 in `seller-loan-balance-sheet`. Note the Closing Costs and the positive Net at Close on the results screen.",
+    "Unverified — not checked against the mobile app (acme/net-calc apps/expo)'s inputs (rule P): Share, pick the template-1 chart card, tap `choose-template-use-button`, and open `preview-pdf-frame`."
+   ],
+   "expected": "1. The ring is a half circle with an orange Net at Close slice on the left, a light loan slice across the top, and a blue closing-costs slice on the right, matching the ticket's second screenshot. Nothing is drawn below the half circle.\n2. The slices are proportional. For example, with closing costs of $36,226.75 the net slice is 27.2% of the arc (145,417.25 ÷ 535,000).\n3. Net at Close shows \"$145,417\" style dollars, using the value you noted, followed by a superscript with the real cents (\".25\" for the ticket's figures).",
+   "required_setup": [
+    {
+     "need": "The display name of template-1",
+     "status": "unconfirmed",
+     "how_to_get": "calculator engineering"
+    }
+   ],
+   "blocked_by_setup": "The display name of template-1 is unconfirmed (calculator engineering).",
+   "expected_source": "apps/server/src/utils/generateSellerNetSheetImage.ts:110-114",
+   "verification_channel": "outside_ui"
+  },
+  "edge_cases:0": {
+   "title": "Barely underwater (sale price equals loan balance): chart is a half circle and Net at Close shows minus the closing costs",
+   "priority": "high",
+   "surface": "mobile",
+   "preconditions": "BLOCKED BY SETUP (rule AF): The display name of template-1 is unconfirmed. — run once it exists. Precondition: Build check passed for net-calc (see Build check at the top of the plan). Precondition: S1 and S2 passed.",
+   "steps": [
+    "Unverified — not checked against the mobile app (acme/net-calc apps/expo)'s inputs (rule P): As a Seller, enter sale price $353,356 on `main-action-card` and a mortgage balance of $353,356 in `seller-loan-balance-sheet`.",
+    "Note the Closing Costs and Net at Close on the results screen. Net should be about minus the closing costs.",
+    "Unverified — not checked against the mobile app (acme/net-calc apps/expo)'s inputs (rule P): Share with the template-1 chart card and open `preview-pdf-frame`."
+   ],
+   "expected": "1. The ring is a half circle on top only, with no orange net slice.\n2. The loan and closing-costs slices together fill exactly the half circle.\n3. Net at Close shows \"-$<dollars>\" with a superscript of the real cents, matching the negative net you noted.\n4. The legend rows are not overlapped.",
+   "required_setup": [
+    {
+     "need": "The display name of template-1",
+     "status": "unconfirmed",
+     "how_to_get": "calculator engineering"
+    }
+   ],
+   "blocked_by_setup": "The display name of template-1 is unconfirmed.",
+   "expected_source": "apps/server/src/utils/generateSellerNetSheetImage.ts:110-114",
+   "verification_channel": "outside_ui"
+  }
+ }
+}

@@ -1212,7 +1212,9 @@ async def generate_single(
         # lets quarantine move a case whose expected result is a guess too
         # (SK-2579's "again using Connect"). See src/app/step_grounding.py.
         unbacked_steps = check_step_grounding(
-            test_plan, readable_code_paths(single_ticket_dev_info),
+            test_plan, readable_code_paths(
+                single_ticket_dev_info, index=None if isinstance(source_index, str) else source_index,
+                exploration=exploration),
             notes=note_texts(request.comments),
         )
         if unbacked_steps:
@@ -1237,6 +1239,13 @@ async def generate_single(
         _record_ci_claims(provenance, flag_ci_claims(test_plan, repo_evidence))
         # Rules S, R, X, Y, Z: marks in place, before the grounding re-read so
         # a downgraded expected result counts in quarantine.
+        # Rule AR: a setup block on a label, name, route, testID or enum value
+        # is answered from the ticket's repos, never left blocked
+        # (src/app/code_facts.py). Before rule AF's save-time check.
+        await llm_usage.timed("code_facts", _resolve_code_facts(
+            test_plan, [request.development_info], provenance, repo_evidence=repo_evidence,
+            index=source_index, label=request.ticket_key,
+        ))
         _recheck_before_save(test_plan, provenance, repo_evidence=repo_evidence, index=source_index,
                              label=request.ticket_key, deploy_context=evidence.get("deploy_context"))
         # Re-read every label, element, expected result and client token the
@@ -1472,6 +1481,28 @@ async def _recheck_before_routing(llm, test_plan, dev_infos: list, provenance: d
     )
     for g in gaps:
         provenance.setdefault("critics_unavailable", []).append(g)
+
+
+async def _resolve_code_facts(test_plan, dev_infos: list, provenance: dict, *, repo_evidence, index,
+                              label: str) -> None:
+    """Rule AR (src/app/code_facts.py): release setup blocks the repos answer."""
+    from ..code_facts import resolve_code_fact_blocks, ticket_repos
+    from ..github_client import GitHubClient
+
+    idx = None if isinstance(index, str) else index
+    report = provenance.setdefault("plan_recheck", {})
+    try:
+        summary = await resolve_code_fact_blocks(
+            test_plan, report, repos=ticket_repos(dev_infos, repo_evidence, idx), github=GitHubClient(), index=idx)
+    except Exception as e:  # the save-time guard (rule AF) still releases the blocks, marked unverified
+        logger.warning("rule AR code-fact search failed for %s: %s", label, e, exc_info=True)
+        provenance.setdefault("critics_unavailable", []).append(
+            f"the repo search for labels behind setup blocks (rule AR) could not run ({type(e).__name__})")
+        return
+    if summary.get("released"):
+        provenance["code_facts"] = {**summary, "ids_are": "raw body positions before quarantine"}
+        logger.info("rule AR for %s: %d setup block(s) on code facts released (%d found, %d unverified)",
+                    label, len(summary["released"]), summary["found"], summary["unverified"])
 
 
 def _recheck_before_save(test_plan, provenance: dict, *, repo_evidence, index, label: str,
@@ -1958,7 +1989,8 @@ async def generate_multi(
             provenance["error_body_variants_added"] = variants
         # Step check before quarantine; see generate_single.
         unbacked_steps = check_step_grounding(
-            test_plan, readable_code_paths(multi_ticket_dev_info),
+            test_plan, readable_code_paths(
+                multi_ticket_dev_info, index=None if isinstance(batch_index, str) else batch_index),
             notes=note_texts([c for t in tickets_data for c in (t.get("comments") or [])]),
         )
         if unbacked_steps:
@@ -1977,6 +2009,11 @@ async def generate_multi(
         scope = run_scope_checks(test_plan, batch_dev_infos)
         _record_scope(provenance, scope, "batch")
         _record_ci_claims(provenance, flag_ci_claims(test_plan, batch_repo_evidence))
+        # Rule AR; see generate_single.
+        await llm_usage.timed("code_facts", _resolve_code_facts(
+            test_plan, batch_dev_infos, provenance, repo_evidence=batch_repo_evidence,
+            index=batch_index, label="batch",
+        ))
         _recheck_before_save(test_plan, provenance, repo_evidence=batch_repo_evidence, index=batch_index,
                              label="batch", deploy_context=evidence.get("deploy_context"))
         await llm_usage.timed("grounding_reread", _verify_grounding(

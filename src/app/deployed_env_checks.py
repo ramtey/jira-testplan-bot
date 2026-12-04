@@ -854,8 +854,13 @@ def release_deploy_blocks(case: dict, section: str, ctx: dict | None, report: di
 
 def check_setup(test_plan: Any, report: dict, deploy_context: dict | None = None) -> int:
     n = 0
+    from .code_facts import release_code_fact_blocks
+
     for section, _, case in _cases(test_plan, ALL_CASE_SECTIONS):
         release_deploy_blocks(case, section, deploy_context, report)
+        # Rule AR: a label, name, route, testID or enum value is a fact in
+        # code, never setup (src/app/code_facts.py).
+        release_code_fact_blocks(case, section, report)
         pre = _text(case.get("preconditions"))
         if SETUP_MARKER.split("{")[0] in pre:
             continue
