@@ -188,3 +188,13 @@ async def test_a_plan_generated_by_hand_on_a_queued_ticket_is_queued(monkeypatch
     out, tasks = await _queue(status="Ready to Test")
     assert out == {"action": "queued"}
     assert [t.func for t in tasks] == [auto_post.auto_post_own_plan]
+
+
+@pytest.mark.asyncio
+async def test_an_unsaved_plan_says_why_it_was_not_queued(monkeypatch, caplog):
+    monkeypatch.setattr(settings, "auto_post_status", "In Testing")
+    with caplog.at_level("WARNING", logger=auto_post.logger.name):
+        out, tasks = await _queue(plan={"not_persisted": True, "persistence_error": "db down"})
+    assert out is None and tasks == []
+    assert any("SK-1 not queued; the plan was not persisted (db down)" in r.getMessage()
+               for r in caplog.records)

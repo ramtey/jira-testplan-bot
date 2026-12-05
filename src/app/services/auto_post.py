@@ -202,18 +202,29 @@ async def queue_if_in_testing(background_tasks, ticket_key: str, plan: dict) -> 
     Returns {"action": "queued"} when queued, else None. A status read that
     fails queues nothing and is logged; the sweep still picks the ticket up.
     """
-    if not posting_statuses() or plan.get("plan_id") is None or plan.get("no_source"):
-        return None
     key = ticket_key.upper()
+    if not posting_statuses():
+        logger.info("auto-post: %s not queued; auto-post is switched off", key)
+        return None
+    if plan.get("no_source"):
+        logger.info("auto-post: %s not queued; no_source refusal, nothing to post", key)
+        return None
+    if plan.get("plan_id") is None:
+        # A plan that was generated but not saved: nothing for the post to load.
+        logger.warning("auto-post: %s not queued; the plan was not persisted (%s)",
+                       key, plan.get("persistence_error") or "no plan_id")
+        return None
     try:
         current = await JiraClient().get_issue_status(key)
     except Exception:
         logger.warning("auto-post: could not read %s's status after generating", key, exc_info=True)
         return None
     if not posts_on(current):
+        logger.info("auto-post: %s not queued; it is in %s", key, current or "an unknown status")
         await log_not_in_testing(key, plan, current, trigger=TRIGGER_GENERATE)
         return None
     background_tasks.add_task(auto_post_own_plan, JiraClient(), key, trigger=TRIGGER_GENERATE)
+    logger.info("auto-post: queued plan %s on %s after generating", plan.get("plan_id"), key)
     return {"action": "queued"}
 
 
@@ -327,6 +338,11 @@ async def _verify_plan(jira, members: list[str], original: dict, created_at, *, 
         return original, {}, (SKIPPED, SKIP_GROUNDING_MOVED,
                              "the replacement has no recorded grounding PRs; regenerate with source evidence before auto-replacing")
     problem = (FAILED, FAIL_FRESHNESS_UNKNOWN, "verification did not complete")
+    # What was in flight, so a deadline says which read ran out the clock
+    # instead of a bare "timed out" (SK-3346: 100 grounding PRs, read one by
+    # one, timed out on every sweep for a day with nothing saying why).
+    stage = "starting"
+    n_prs = len(grounding_entries(original))
     try:
         async with asyncio.timeout(VERIFICATION_TIMEOUT_S):
             for attempt in range(VERIFICATION_ATTEMPTS):
@@ -334,6 +350,8 @@ async def _verify_plan(jira, members: list[str], original: dict, created_at, *, 
                     await asyncio.sleep(VERIFICATION_RETRY_DELAY_S * attempt)
                 body = copy.deepcopy(original)
                 try:
+                    stage = (f"re-reading {n_prs} grounding PR(s) on GitHub "
+                             f"(attempt {attempt + 1} of {VERIFICATION_ATTEMPTS})")
                     report = await recheck_pr_states(body, phase=PHASE_POST, created_at=created_at)
                     permanent = [r for r in report["refuse"] if r not in report.get("retryable_refusals", [])]
                     if permanent:
@@ -347,6 +365,8 @@ async def _verify_plan(jira, members: list[str], original: dict, created_at, *, 
                     refreshed = {c["url"] for c in report["changes"]}
                     problem = None
                     for member in members:
+                        stage = (f"reading {member}'s development panel from Jira "
+                                 f"(attempt {attempt + 1} of {VERIFICATION_ATTEMPTS})")
                         serialized = copy.deepcopy(plan_service.serialize_issue(await jira.get_issue(member)))
                         for pr in (serialized.get("development_info") or {}).get("pull_requests") or []:
                             if (isinstance(pr, dict) and classify_pr_state(pr) == PR_STATE_MERGED
@@ -365,7 +385,10 @@ async def _verify_plan(jira, members: list[str], original: dict, created_at, *, 
                     logger.warning("auto-post verification read failed (%s)", type(exc).__name__)
                     problem = (FAILED, FAIL_FRESHNESS_UNKNOWN, f"verification read failed ({type(exc).__name__})")
     except TimeoutError:
-        problem = (FAILED, FAIL_FRESHNESS_UNKNOWN, "verification timed out")
+        last = problem[2] if problem and problem[2] != "verification did not complete" else None
+        problem = (FAILED, FAIL_FRESHNESS_UNKNOWN,
+                   f"verification timed out after {VERIFICATION_TIMEOUT_S}s while {stage}"
+                   + (f" (previous attempt: {last})" if last else ""))
     action, reason, detail = problem
     return original, {}, (action, reason,
         f"{detail}. Automatic verification retries exhausted; the existing Jira plan was kept. "
@@ -482,6 +505,7 @@ async def auto_post_own_plan(
             logger.exception("auto-post: could not record the outcome for %s", key)
         else:
             if _is_new(outcome, previous):
+                _log_outcome(outcome, trigger)
                 _alert(outcome)
                 try:
                     await auto_post_repository.add_event(
@@ -491,6 +515,23 @@ async def auto_post_own_plan(
                 except Exception:
                     logger.exception("auto-post: could not log the event for %s", key)
     return outcome
+
+
+def _log_outcome(outcome: AutoPostOutcome, trigger: str) -> None:
+    """Put a new non-posted outcome in the process log, with its reason.
+
+    The outcome itself only went to Mongo and, for some, a desktop alert, so
+    the backend log showed a generate-triggered post as nothing at all: the
+    three SK-3346/7/8 runs left only their `POST /plan 200` lines. Called on
+    a changed outcome only, as the alert is, so a sweep repeating the same
+    skip every few minutes does not flood the log.
+    """
+    if outcome.action == POSTED:
+        return
+    logger.warning(
+        "auto-post %s %s (%s): %s%s", outcome.action, outcome.ticket_key, trigger,
+        outcome.reason, f" — {outcome.detail}" if outcome.detail else "",
+    )
 
 
 # Outcomes worth interrupting someone for. Everything else is either a post,

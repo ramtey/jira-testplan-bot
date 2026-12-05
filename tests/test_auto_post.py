@@ -769,3 +769,111 @@ async def test_unreadable_merge_tree_retries_instead_of_requesting_regeneration(
     assert check.await_count == 3
     assert out.reason == auto_post.FAIL_FRESHNESS_UNKNOWN
     h.post_one.assert_not_awaited()
+
+
+# --- SK-3346/7/8: a spec-only plan borrowing every sibling's PRs ------------
+#
+# SK-3346, SK-3347 and SK-3348 had no PR of their own, so each plan borrowed
+# its siblings' PRs under SK-2963: 100 grounding PRs. The post re-read them one
+# by one at ~0.9s each, so one pass outlasted the 90s verification budget and
+# every post (generate-triggered and every sweep after) failed "verification
+# timed out", saying nothing about why. Scaled down here: 60 PRs at 50ms
+# against a 1.5s budget — 3s one after another, well under 1s six at a time.
+
+_MANY = 60
+
+
+def _borrowed_plan_stored(n=_MANY):
+    stored = _stored()
+    body = json.loads(stored.body)
+    body["source_provenance"] = {"pull_requests": [{
+        "url": f"https://github.com/example-org/svc/pull/{i}", "used_as_grounding": True,
+        "state": "merged", "head_sha": "a" * 40, "merge_commit_sha": "b" * 40,
+        "borrowed": True, "ticket_key": f"SK-{100 + i % 6}",
+    } for i in range(n)]}
+    body["source_provenance"]["spec_only"] = "written from ACs; PRs borrowed from siblings"
+    stored.body = json.dumps(body)
+    return stored
+
+
+def _slow_github(delay=0.05):
+    async def read(*args, **kwargs):
+        await auto_post.asyncio.sleep(delay)
+        return SimpleNamespace(
+            merged=True, head_sha="a" * 40, merge_commit_sha="b" * 40,
+            merged_at="2026-10-15T00:00:00Z", files_changed=[],
+        )
+    return read
+
+
+async def test_generated_plan_on_ticket_in_testing_queues_and_the_post_runs(monkeypatch):
+    """The whole generate door for a ticket like SK-3346: the plan is queued,
+    and the queued post gets through verification and posts (mocked)."""
+    from fastapi import BackgroundTasks
+
+    monkeypatch.setattr(settings, "auto_post_status", "In Testing")
+    monkeypatch.setattr(auto_post, "VERIFICATION_TIMEOUT_S", 1.5)
+    tasks = BackgroundTasks()
+    status_reader = MagicMock(get_issue_status=AsyncMock(return_value="In Testing"))
+    with patch.object(auto_post, "JiraClient", return_value=status_reader):
+        queued = await auto_post.queue_if_in_testing(tasks, "SK-1", {"plan_id": 7})
+    assert queued == {"action": "queued"}
+    assert [t.func for t in tasks.tasks] == [auto_post.auto_post_own_plan]
+
+    with _Harness() as h:
+        auto_post.plan_repository.get_plan_with_cases.return_value = (_borrowed_plan_stored(), [])
+        auto_post.GitHubClient.fetch_pr_details.side_effect = _slow_github()
+        task = tasks.tasks[0]
+        out = await task.func(h.jira, *task.args[1:], **task.kwargs)
+        assert auto_post.GitHubClient.fetch_pr_details.await_count == _MANY
+    assert out.action == auto_post.POSTED, out
+    h.post_one.assert_awaited_once()
+
+
+async def test_many_grounding_prs_are_read_at_once_not_one_by_one(monkeypatch):
+    from src.app import pr_state_recheck
+
+    monkeypatch.setattr(auto_post, "VERIFICATION_TIMEOUT_S", 1.5)
+    with _Harness() as h:
+        auto_post.plan_repository.get_plan_with_cases.return_value = (_borrowed_plan_stored(), [])
+        in_flight = peak = 0
+
+        async def counted(*args, **kwargs):
+            nonlocal in_flight, peak
+            in_flight += 1
+            peak = max(peak, in_flight)
+            try:
+                return await _slow_github()()
+            finally:
+                in_flight -= 1
+        auto_post.GitHubClient.fetch_pr_details.side_effect = counted
+        out = await auto_post.auto_post_own_plan(h.jira, "SK-1")
+    assert out.action == auto_post.POSTED
+    # Concurrent, and bounded: GitHub polices bursts separately from quota.
+    assert peak == pr_state_recheck.FETCH_CONCURRENCY
+
+
+async def test_a_verification_deadline_names_what_was_still_reading(monkeypatch, caplog):
+    """The old one-by-one reads (concurrency 1) still time out here, and the
+    outcome now says which read ran out the clock, and is logged."""
+    from src.app import pr_state_recheck
+
+    monkeypatch.setattr(auto_post, "VERIFICATION_TIMEOUT_S", 1.5)
+    monkeypatch.setattr(pr_state_recheck, "FETCH_CONCURRENCY", 1)
+    with _Harness() as h, caplog.at_level("WARNING", logger=auto_post.logger.name):
+        auto_post.plan_repository.get_plan_with_cases.return_value = (_borrowed_plan_stored(), [])
+        auto_post.GitHubClient.fetch_pr_details.side_effect = _slow_github()
+        out = await auto_post.auto_post_own_plan(h.jira, "SK-1", trigger=auto_post.TRIGGER_GENERATE)
+    assert (out.action, out.reason) == (auto_post.FAILED, auto_post.FAIL_FRESHNESS_UNKNOWN)
+    assert f"timed out after 1.5s while re-reading {_MANY} grounding PR(s) on GitHub (attempt 1 of 3)" in out.detail
+    h.post_one.assert_not_awaited()
+    logged = [r.getMessage() for r in caplog.records]
+    assert any("auto-post failed SK-1 (generate): freshness_unknown" in m and "re-reading" in m for m in logged)
+
+
+async def test_a_repeated_outcome_is_not_logged_again(caplog):
+    with _Harness(rows=[_row(keys=("SK-1", "SK-2"))]) as h, \
+            caplog.at_level("WARNING", logger=auto_post.logger.name):
+        h.record.return_value = {"action": auto_post.SKIPPED, "reason": auto_post.SKIP_NO_OWN_PLAN, "plan_id": None}
+        await auto_post.auto_post_own_plan(h.jira, "SK-1")
+    assert not [r for r in caplog.records if "auto-post skipped" in r.getMessage()]

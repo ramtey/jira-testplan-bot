@@ -36,6 +36,7 @@ key fingerprints, are unchanged.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from datetime import datetime, timezone
@@ -62,6 +63,13 @@ CASE_SECTIONS = ("happy_path", "edge_cases", "integration_tests", "security_nega
 #: More cited files than this in one PR are not compared file by file; the
 #: tree check then reports that it could not confirm the grounding.
 MAX_COMPARED_FILES = 40
+
+#: Grounding PRs re-read at once. A spec-only plan borrows every sibling's
+#: PRs (SK-3346: 100 grounding PRs from 6 siblings under SK-2963), and read
+#: one after another at ~0.9s each, a single pass outlasted auto-post's whole
+#: 90s verification budget, so every post of such a plan timed out. Six
+#: matches `fetch_files_at_ref`: well inside GitHub's concurrency guidance.
+FETCH_CONCURRENCY = 6
 
 UNVERIFIED_SUFFIX = " (unverified at post time: {why})"
 _UNVERIFIED_MARK_RE = re.compile(r" \(unverified at post time: [^)]*\)")
@@ -173,14 +181,20 @@ async def fetch_current(github, entries: list[dict]) -> dict[str, dict | None]:
 
     None for a PR GitHub did not answer about: unread, never "unchanged".
     """
+    sem = asyncio.Semaphore(FETCH_CONCURRENCY)
+
+    async def read(url: str):
+        async with sem:
+            try:
+                return await github.fetch_pr_details(url, include_patch=False, include_comments=False)
+            except Exception:
+                logger.warning("pr_state_recheck: could not re-read %s", url, exc_info=True)
+                return None
+
+    urls = [e["url"] for e in entries]
+    details = await asyncio.gather(*(read(u) for u in urls))
     out: dict[str, dict | None] = {}
-    for e in entries:
-        url = e["url"]
-        try:
-            d = await github.fetch_pr_details(url, include_patch=False, include_comments=False)
-        except Exception:
-            logger.warning("pr_state_recheck: could not re-read %s", url, exc_info=True)
-            d = None
+    for url, d in zip(urls, details):
         if d is None:
             out[url] = None
             continue
