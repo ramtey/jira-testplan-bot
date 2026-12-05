@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from src.app import build_commands as bc
+from src.app import evidence_checks as ev
 from src.app.build_targets import check_clause
 from src.app.code_exploration import Workspace
 
@@ -146,6 +147,63 @@ def test_a_script_package_json_does_not_define_is_flagged():
     bc.check_commands(plan, [{"commands": facts}])
     assert "has no script 'test:unit'" in plan.happy_path[0]["steps"][0]
     assert not plan.happy_path[0]["steps"][1].startswith(bc.COMMAND_MARKER)
+
+
+@pytest.mark.parametrize("steps,marked", [
+    (["From the repo root, run `pnpm run test`."], True),
+    (["From the repo root, run `npx jest`."], True),
+    (["Run `pnpm run test`."], True),
+    (["Run `pnpm run test` in `apps/client`."], False),
+    (["Change into `apps/client`.", "Run `npx jest components/Feedback.test.tsx`."], False),
+    (["Run `pnpm --filter @acme/client test`."], False),
+])
+def test_a_named_test_uses_its_own_workspace_script(steps, marked):
+    target = "apps/client/components/Feedback.test.tsx"
+    manifests = {
+        "package.json": '{"scripts": {"test": "turbo test --filter=api"}}',
+        "apps/client/package.json": '{"name": "@acme/client", "scripts": {"test": "jest"}}',
+        "apps/api/package.json": '{"name": "api", "scripts": {"test": "vitest"}}',
+    }
+    tree = [*manifests, target, "pnpm-lock.yaml"]
+    paths = bc.command_files(tree, tests=[target])
+    assert paths == ["apps/client/package.json", "package.json"]
+    facts = bc.read_command_facts(tree, {p: manifests[p] for p in paths}, "web", tests=[target])
+    prompt = "\n".join(bc.render_command_facts(facts))
+    assert f"Test {target} is owned by apps/client/package.json" in prompt
+    assert "`turbo test --filter=api`" in prompt and "`jest`" in prompt
+    case = {"title": "Run Feedback.test.tsx", "steps": list(steps)}
+    findings = bc.check_commands(_plan(integration_tests=[case]), [{"commands": facts}])
+    assert bool(findings) is marked
+    if marked:
+        assert "apps/client/package.json" in findings[0]["reason"]
+        assert case["steps"][0].startswith(bc.COMMAND_MARKER)
+        if "from" in steps[0].lower() and "pnpm" in steps[0]:
+            assert "targets api" in findings[0]["reason"]
+
+
+@pytest.mark.asyncio
+async def test_repo_evidence_reads_the_test_owner_and_allows_an_exact_root_filter():
+    test = "apps/client/components/Feedback.test.tsx"
+    manifests = {
+        "package.json": '{"scripts": {"test": "turbo test --filter=@acme/client"}}',
+        "apps/client/package.json": '{"name": "@acme/client", "scripts": {"test": "jest"}}',
+    }
+    class RepoGitHub:
+        async def list_tree(self, repo, ref):
+            assert ref == "abc123"
+            return [*manifests, test]
+
+        async def fetch_files_at_ref(self, repo, ref, paths, **kw):
+            assert ref == "abc123"
+            files = {**manifests, test: "test('closes the feedback dialog', () => {});"}
+            return {p: files[p] for p in paths if p in files}
+
+    prs = [{"repository": "acme/monorepo", "head_sha": "abc123",
+            "files_changed": [{"filename": test}]}]
+    evidence = await ev.gather_repo_evidence(RepoGitHub(), prs)
+    assert "apps/client/package.json (@acme/client)" in ev.render_repo_evidence(evidence)
+    case = {"steps": [f"From the repo root, run `pnpm test` for {test}."]}
+    assert bc.check_commands(_plan(integration_tests=[case]), evidence) == []
 
 
 def test_the_android_build_check_names_each_variants_id():

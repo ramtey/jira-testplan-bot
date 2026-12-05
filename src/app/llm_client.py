@@ -1576,6 +1576,11 @@ enter. Before you give a case a surface:
     Declare each one in `surface_inputs` with the file it is in. If you did
     not read the client's code, say the step is unverified. Never write the
     input the server needs as if the app had it.
+  - **Start keyboard steps at the actual focus.** Read how the screen or shared
+    dialog sets focus on open, which enabled controls receive Tab/Shift+Tab,
+    and where focus returns on close. Cite that code in `surface_inputs`.
+    If Cancel is already focused, verify it and press Enter. Only instruct
+    a Tab press when the focus trace shows where it actually goes.
   - **Work back from the code path.** When a case targets a server branch,
     list every client that can send that shape and how (in `trigger`), and
     pick a surface that can. If none can do it directly, use the real route
@@ -1844,6 +1849,11 @@ commands (`./gradlew :app:test<Variant>UnitTest`, never `gradle test`; `pnpm
 run <script>` only for scripts package.json defines), and real screen and menu
 names from the code. A command or identifier the COMMAND FACTS contradict is
 marked by code before save; one they do not cover is labelled unverified.
+For a named test file, use the nearest owning package's manifest and runner
+configuration. Include the working directory (or an explicit workspace
+selector) and the test file path. A root script with the right name may
+dispatch only to another workspace. Use a verified package-local command
+or a root command whose actual script and filters include the owner.
 
 **Z. Write shared steps once.** The build/version check is written once, by
 code, at the top of the plan; do not write it into any case. Other setup that

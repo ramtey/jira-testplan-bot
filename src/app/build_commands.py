@@ -14,8 +14,9 @@ This module reads, per repo and at the commit under test:
   ``build.gradle(.kts)``, each variant's real application id (base id, flavour
   override, flavour suffix, build-type suffix), the module's Gradle path, and
   whether a Gradle wrapper is committed.
-* **Node:** the ``package.json`` script names and the package manager the
-  lockfile implies.
+* **Node:** the ``package.json`` scripts and the package manager the lockfile
+  implies. For selected workspace tests, read the nearest owning manifest
+  so a matching script name at the repo root is not mistaken for coverage.
 * **iOS:** the bundle ids ``build_targets`` already parses.
 
 ``render_command_facts`` gives the generator these as facts, and
@@ -31,6 +32,7 @@ the ticket's first PR in each repo, not an intermediate commit of the same PRs.
 
 from __future__ import annotations
 
+import json
 import posixpath
 import re
 from typing import Any, Iterable
@@ -145,8 +147,6 @@ def parse_android_variants(path: str, text: str) -> dict | None:
 # ---------------------------------------------------------------------------
 
 def parse_package_scripts(text: str | None) -> list[str] | None:
-    import json
-
     try:
         data = json.loads(text or "")
     except ValueError:
@@ -164,6 +164,27 @@ def package_manager(tree: Iterable[str]) -> str | None:
     return "npm" if "package.json" in tree else None
 
 
+_JS_TEST_RE = re.compile(r"\.(?:[cm]?js|jsx|[cm]?ts|tsx)$", re.I)
+
+
+def _test_manifests(tree: set[str], tests: Iterable[str]) -> dict[str, str]:
+    """The nearest committed package.json owns each selected JS/TS test."""
+    owners = {}
+    for path in tests:
+        if not _JS_TEST_RE.search(path):
+            continue
+        directory = posixpath.dirname(path)
+        while True:
+            manifest = posixpath.join(directory, "package.json")
+            if manifest in tree:
+                owners[path] = manifest
+                break
+            if not directory:
+                break
+            directory = posixpath.dirname(directory)
+    return owners
+
+
 # ---------------------------------------------------------------------------
 # Reading them (called from evidence_checks.gather_repo_evidence)
 # ---------------------------------------------------------------------------
@@ -177,7 +198,7 @@ def gradle_build_files(tree: Iterable[str]) -> list[str]:
 
 
 def read_command_facts(tree: list[str], texts: dict[str, str], platform: str | None,
-                       bundle_ids: list[str] | None = None) -> dict:
+                       bundle_ids: list[str] | None = None, *, tests: Iterable[str] = ()) -> dict:
     """What the repo's build config says commands and identifiers are.
 
     ``texts`` are the files read at the commit under test (gradle files,
@@ -206,13 +227,31 @@ def read_command_facts(tree: list[str], texts: dict[str, str], platform: str | N
         else:
             facts["package_scripts"] = scripts
         facts["package_manager"] = package_manager(tree)
+    owners = _test_manifests(tree_set, tests)
+    if any(path != "package.json" for path in owners.values()):
+        packages = {}
+        for path in sorted(set(owners.values()) | ({"package.json"} & tree_set)):
+            try:
+                data = json.loads(texts.get(path) or "")
+            except ValueError:
+                data = None
+            if not isinstance(data, dict):
+                if path not in facts["unread"]:
+                    facts["unread"].append(path)
+                continue
+            scripts = data.get("scripts")
+            packages[path] = {"name": data.get("name"), "scripts": scripts if isinstance(scripts, dict) else {}}
+        facts["test_manifests"] = owners
+        facts["node_packages"] = packages
     if bundle_ids:
         facts["bundle_ids"] = list(bundle_ids)
     return facts
 
 
-def command_files(tree: list[str]) -> list[str]:
-    return gradle_build_files(tree) + (["package.json"] if "package.json" in tree else [])
+def command_files(tree: list[str], *, tests: Iterable[str] = ()) -> list[str]:
+    tree_set = set(tree)
+    manifests = set(_test_manifests(tree_set, tests).values()) | ({"package.json"} & tree_set)
+    return gradle_build_files(tree) + sorted(manifests)
 
 
 def render_command_facts(facts: dict | None) -> list[str]:
@@ -231,7 +270,16 @@ def render_command_facts(facts: dict | None) -> list[str]:
                    f"ids {ids}{'' if app['complete'] else ' (may be incomplete: several flavour dimensions or a suffix set in code)'}. "
                    f"Use the id of the variant the tester installs (a debug build is usually the suffixed one). "
                    f"Unit tests run per variant: {tasks}")
-    if facts.get("package_scripts") is not None:
+    if facts.get("test_manifests"):
+        for test, path in facts["test_manifests"].items():
+            out.append(f"Test {test} is owned by {path}; run it from {posixpath.dirname(path) or 'the repo root'} "
+                       "or use a command that explicitly selects that workspace")
+        for path, pkg in facts.get("node_packages", {}).items():
+            scripts = pkg["scripts"]
+            test_scripts = ", ".join(f"{name} = `{body}`" for name, body in scripts.items() if "test" in name)
+            out.append(f"{path} ({pkg['name'] or 'unnamed'}) defines scripts {', '.join(sorted(scripts)) or '(none)'}"
+                       + (f". Test scripts: {test_scripts}" if test_scripts else ""))
+    elif facts.get("package_scripts") is not None:
         pm = facts.get("package_manager") or "npm"
         out.append(f"package.json scripts ({pm}): {', '.join(facts['package_scripts']) or '(none)'}; "
                    f"run them as `{pm} run <script>`. Any other script name does not exist")
@@ -283,11 +331,83 @@ _GRADLE_TASK_RE = re.compile(r"(?:\./gradlew|\bgradle)\s+((?::[\w-]+)*:?test(\w*
 _PKG_TOKEN_RE = re.compile(r"\b[a-z][a-z0-9_]*(?:\.[a-zA-Z0-9_]+){2,}\b")
 _ANDROID_CTX_RE = re.compile(r"\badb\b|\bpackage\b|\bapplicationId\b|\bdumpsys\b|\bpm\s+(?:clear|list)\b|"
                              r"\bam\s+start\b|/data/data/|\brun-as\b|\bmonkey\b", re.I)
-_SCRIPT_RE = re.compile(r"\b(npm|pnpm|yarn|bun)\s+run\s+([\w:.-]+)")
+_NODE_COMMAND_RE = re.compile(
+    r"\b(?:(?:npm|pnpm|yarn|bun)\s+"
+    r"(?:(?:--filter|-F|-C|--dir|--prefix|--workspace|-w)[ =]+[`'\"]?(?P<target>[@\w./-]+)[`'\"]?\s+)?"
+    r"(?:run\s+(?P<script>[\w:.-]+)|(?P<test>test)\b)|"
+    r"(?:npx\s+|(?:npm|pnpm|yarn) exec\s+(?:--\s+)?)(?P<runner>jest|vitest|mocha)\b)"
+)
+_ROOT_RE = re.compile(
+    r"\b(?:repo(?:sitory)?|workspace|monorepo|project)(?:'s)?[ -]root\b|"
+    r"\b(?:from|in|at) (?:the )?root\b|\broot package\.json\b", re.I,
+)
+_EXACT_TURBO_FILTER = re.compile(r"turbo (?:run )?[\w:.-]+ --filter[= ]([@\w/-]+)")
 _SIMCTL_RE = re.compile(r"\bsimctl\s+(?:launch|terminate|get_app_container|uninstall)\s+(?:booted\s+)?([\w.-]+)")
 
 
-def _issues(text: str, facts_by_repo: list[dict]) -> list[str]:
+def _mentions_path(text: str, path: str, *, allow_suffix: bool = False) -> bool:
+    prefix = r"(?<![\w.-])" if allow_suffix else r"(?<![\w/.-])(?:\./)?"
+    return bool(re.search(prefix + re.escape(path) + r"(?![\w/-]|\.\w)", text))
+
+
+def _test_owner(text: str, facts: list[dict]) -> tuple[dict, str] | None:
+    tests = [(f, test, path) for f in facts for test, path in f.get("test_manifests", {}).items()]
+    # A full path disambiguates duplicate filenames across workspaces.
+    exact = [(f, path) for f, test, path in tests if _mentions_path(text, test)]
+    matches = exact or [(f, path) for f, test, path in tests
+                        if _mentions_path(text, posixpath.basename(test), allow_suffix=True)]
+    if matches and all(f is matches[0][0] and p == matches[0][1] for f, p in matches):
+        return matches[0]
+    return None
+
+
+def _package_selection(text: str, packages: dict) -> list[str]:
+    if _ROOT_RE.search(text):
+        return ["package.json"]
+    return [p for p in packages if posixpath.dirname(p) and _mentions_path(text, posixpath.dirname(p))]
+
+
+def _test_script_issue(command: re.Match, text: str, cwd: str,
+                       owner: tuple[dict, str]) -> str | None:
+    facts, manifest = owner
+    packages = facts.get("node_packages", {})
+    name = command["script"] or command["test"]
+    target = command["target"]
+    display = command[0].rstrip()
+    if target:
+        selected = [
+            path for path, pkg in packages.items()
+            if target == pkg["name"] or posixpath.normpath(target) == (posixpath.dirname(path) or ".")
+        ]
+    else:
+        selected = _package_selection(text, packages) or _package_selection(cwd, packages)
+    if not selected and manifest == "package.json" and not target:
+        selected = [manifest]
+    if len(selected) != 1 or selected[0] not in packages:
+        return f"cannot verify the package for `{display}`; name the working directory or workspace owning the test ({manifest})"
+    executed = selected[0]
+    if command["runner"]:
+        if executed != manifest:
+            return f"cannot verify that `{display}` from {executed} uses the test's configuration in {manifest}"
+        return None
+    scripts = packages[executed]["scripts"]
+    if name not in scripts:
+        return f"`{display}`: {executed} has no script '{name}'; the test is owned by {manifest}"
+    if executed == manifest:
+        return None
+    # Only interpret the simple one-package filter. Other workspace dispatch
+    # syntax requires evidence, rather than guessing what it runs.
+    body = scripts[name]
+    scope = _EXACT_TURBO_FILTER.fullmatch(body.strip()) if isinstance(body, str) else None
+    owner_name = packages.get(manifest, {}).get("name")
+    if scope and owner_name and scope[1] == owner_name:
+        return None
+    if scope and owner_name:
+        return f"`{display}` in {executed} targets {scope[1]}, but the test is owned by {manifest}"
+    return f"cannot verify that `{display}` in {executed} reaches the test owned by {manifest}"
+
+
+def _issues(text: str, facts_by_repo: list[dict], case_context: str = "", cwd_context: str = "") -> list[str]:
     issues: list[str] = []
     wrapper = any(f.get("gradle_wrapper") for f in facts_by_repo)
     if wrapper and _BARE_GRADLE_RE.search(text):
@@ -313,14 +433,24 @@ def _issues(text: str, facts_by_repo: list[dict]) -> list[str]:
                 if any(tok == b or tok.startswith(b + ".") for b in bases):
                     issues.append(f"application id `{tok}` is not a variant's id "
                                   f"(variants: {', '.join(sorted(ids))})")
-    scripts = [(f.get("package_manager"), set(f["package_scripts"])) for f in facts_by_repo
-               if f.get("package_scripts") is not None]
-    if scripts:
-        known = set().union(*(s for _, s in scripts))
-        for m in _SCRIPT_RE.finditer(text):
-            if m.group(2) not in known:
-                issues.append(f"`{m.group(1)} run {m.group(2)}`: package.json has no script "
-                              f"'{m.group(2)}' (scripts: {', '.join(sorted(known))[:200]})")
+    commands = list(_NODE_COMMAND_RE.finditer(text))
+    if commands:
+        line_owner = _test_owner(text, facts_by_repo)
+        owner = line_owner or _test_owner(case_context, facts_by_repo)
+        for command in commands:
+            name = command["script"] or command["test"] or ""
+            if owner and (command["runner"] or "test" in name or line_owner):
+                issue = _test_script_issue(command, text, cwd_context, owner)
+                if issue:
+                    issues.append(issue)
+                continue
+            if not name or command["target"]:
+                continue
+            scripts = [f["package_scripts"] for f in facts_by_repo if f.get("package_scripts") is not None]
+            if scripts and not any(name in names for names in scripts):
+                known = sorted({s for names in scripts for s in names})
+                issues.append(f"`{command[0]}`: package.json has no script "
+                              f"'{name}' (scripts: {', '.join(known)[:200]})")
     bundles = {b for f in facts_by_repo for b in f.get("bundle_ids") or []}
     if bundles:
         for m in _SIMCTL_RE.finditer(text):
@@ -342,18 +472,24 @@ def check_commands(test_plan: Any, repo_evidence: list[dict] | None) -> list[dic
             if not isinstance(case, dict):
                 continue
             steps = case.get("steps") or []
+            context = "\n".join(s for s in [case.get("title"), case.get("unit_test_ref"),
+                                case.get("preconditions"), case.get("how_to_verify"), *steps]
+                                if isinstance(s, str))
+            cwd = case.get("preconditions") if isinstance(case.get("preconditions"), str) else ""
             for n, step in enumerate(steps):
                 if not isinstance(step, str) or COMMAND_MARKER in step:
                     continue
-                issues = _issues(step, facts)
+                issues = _issues(step, facts, context, cwd)
                 if issues:
                     steps[n] = f"{COMMAND_MARKER} {'; '.join(issues)} — {step}"
                     findings.append({"case_id": f"{section}:{i}", "where": f"step {n + 1}",
                                      "rule": "Y", "reason": "; ".join(issues)})
+                if re.search(r"\bcd\s|\b(?:change|switch) (?:to|into)\b", step, re.I):
+                    cwd = step
             for key in ("expected", "preconditions", "how_to_verify"):
                 text = case.get(key)
                 if isinstance(text, str) and COMMAND_MARKER not in text:
-                    issues = _issues(text, facts)
+                    issues = _issues(text, facts, context, cwd)
                     if issues:
                         case[key] = f"{COMMAND_MARKER} {'; '.join(issues)} — {text}"
                         findings.append({"case_id": f"{section}:{i}", "where": key, "rule": "Y",

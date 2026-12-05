@@ -2294,7 +2294,7 @@ async def gather_repo_evidence(github, pull_requests: list[dict] | None, mention
         # the same commit. Rule T: the merge base of the ticket's first PR.
         from .build_commands import command_files, read_command_facts, ticket_base
 
-        cmd_paths = [p for p in command_files(tree) if p not in manifests]
+        cmd_paths = [p for p in command_files(tree, tests=tests) if p not in manifests]
         # Rule F: build scripts the Dockerfiles call can install dependencies too.
         scripts = {p for df in dockerfiles for p in dockerfile_scripts(first.get(df) or "", tree)}
         wanted = sorted({m for m in manifests if m in tree} | set(cmd_paths) | scripts)
@@ -2303,7 +2303,8 @@ async def gather_repo_evidence(github, pull_requests: list[dict] | None, mention
         try:
             entry["commands"] = read_command_facts(
                 tree, {**version_texts, **files}, entry["platform"],
-                (entry["app_version"] or {}).get("bundle_ids") if entry["platform"] == "ios" else None)
+                (entry["app_version"] or {}).get("bundle_ids") if entry["platform"] == "ios" else None,
+                tests=tests)
         except Exception as e:  # unread is never "no commands"
             logger.warning("build commands of %s unreadable: %s", repo, e)
             entry["commands"] = None

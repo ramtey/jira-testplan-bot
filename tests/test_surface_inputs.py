@@ -302,6 +302,17 @@ async def test_no_linked_prs_is_a_gap():
     assert "not checked against their surface's inputs" in gap
 
 
+@pytest.mark.asyncio
+async def test_an_unavailable_critic_marks_the_keyboard_path():
+    case = {"title": "Cancel from the dialog", "surface": "web_ui",
+            "steps": ["Press Tab to reach Cancel and press Enter."]}
+    p = plan(case)
+    changes, gap = await si.run_surface_input_critic(
+        ScriptedLLM([]), FakeGitHub(), p, [{"pull_requests": []}])
+    assert gap and changes["unchecked"] == ["happy_path:0"]
+    assert case["steps"][0].startswith(si.UNCHECKED_FOCUS_MARKER)
+
+
 def test_only_runnable_ui_cases_are_checked():
     p = plan(county_only_case(),
              {"title": "api", "surface": "backend_http", "steps": []},
@@ -337,6 +348,51 @@ def test_prompt_and_schema_carry_rule_p():
     assert "leave the city blank" in SYSTEM_PROMPT  # the SK-2948 shape, as the BAD example
     assert "(P)" in SYSTEM_PROMPT.split("FINAL CHECKLIST")[1]
     assert "surface_inputs" in TEST_CASE_SCHEMA["properties"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verdict_type", ["button_only", "contradicted", "contradicted_no_rewrite", "supported"])
+async def test_keyboard_focus_steps_need_the_dialog_focus_path(monkeypatch, verdict_type):
+    dialog = "src/components/ConfirmDialog.tsx"
+    focus_source = f"{WEB_REPO}:{dialog}:1"
+    monkeypatch.setitem(FILES, (WEB_REPO, dialog),
+                        '<Dialog onOpenAutoFocus={() => cancelRef.current.focus()}>\n'
+                        '  <button ref={cancelRef}>Cancel</button><button>Remove</button>\n'
+                        '</Dialog>')
+    target = "Remove" if verdict_type == "supported" else "Cancel"
+    step = f"When the dialog opens, press Tab to reach {target}, then press Enter."
+    p = plan({"title": "Keyboard confirmation", "surface": "web_ui", "steps": [step],
+              "expected": "Focus returns to the trigger."})
+    trace = {"focus_source": focus_source, "focus_path": "Cancel starts focused. Tab moves to Remove."}
+    contradicted = verdict_type.startswith("contradicted")
+    report = {"step": 1, "kind": "action", "input": target, "source": f"{WEB_REPO}:{dialog}:2",
+              "performable": not contradicted}
+    if verdict_type != "button_only":
+        report.update(trace)
+    replacement = "Confirm initial focus is on Cancel and press Enter."
+    verdict = {"id": "happy_path:0", "verdict": "not_performable" if contradicted else "performable",
+               "reason": "Cancel starts focused." if contradicted else "The button is present.",
+               "steps": [report]}
+    if verdict_type == "contradicted":
+        verdict["alternatives"] = [{
+            "surface": "web_ui", "client": "web", "steps": [replacement],
+            "inputs": [{"step": 1, "input": "Cancel", "source": report["source"], **trace}],
+        }]
+
+    changes, gap = await si.run_surface_input_critic(
+        ScriptedLLM([verdict], reads=((WEB_REPO, dialog),)), FakeGitHub(), p, DEV)
+    assert gap is None and not changes["routed_out"]
+    case = p.happy_path[0]
+    got = case["steps"][0]
+    if verdict_type == "button_only":
+        assert got.startswith("Unverified") and not changes["performable"]
+    elif verdict_type == "contradicted_no_rewrite":
+        assert got.startswith("Not performable") and case["needs_manual_verification"]
+    elif verdict_type == "contradicted":
+        assert got == replacement and changes["rewritten"] == ["happy_path:0"]
+        assert case["expected"] == "Focus returns to the trigger."
+    else:
+        assert got == step and changes["performable"] == ["happy_path:0"]
 
 
 # --- found in the live SK-2948 run -------------------------------------------

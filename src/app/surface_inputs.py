@@ -73,10 +73,17 @@ ALLOWED_SURFACES = frozenset({"web_ui", "mobile", "backend_http"})
 NOT_PERFORMABLE_MARKER = "Not performable on {client} — {why} (rule P):"
 NOT_OBSERVABLE_MARKER = "Not observable on {client} — {why} (rule P):"
 UNCHECKED_MARKER = "Unverified — not checked against {client}'s inputs (rule P):"
+UNCHECKED_FOCUS_MARKER = "Unverified — keyboard focus path was not checked (rule P):"
 _MARKED_RE = re.compile(r"^\s*(?:Not performable on |Not observable on |Unverified — )", re.I)
 
 #: Steps code writes (deploy checks) or that only observe are not actions on an input.
 _CODE_STEP_RE = re.compile(r"^\s*(?:Build check|Deploy check)\b", re.I)
+_KEYBOARD_FOCUS_RE = re.compile(
+    r"\b(?:tab(?:bing)? (?:to|until|through|past|once|twice|moves?|lands?)|"
+    r"(?:press|hit|use|next)\s+[`'\" ]*(?:shift\s*\+\s*)?tab\b(?!\s+(?:bar|strip|button))|"
+    r"(?:press|hit)\s+[`'\" ]*(?:enter|space(?:bar)?)\b[^.\n]*\bfocus\w*|"
+    r"(?:initial|keyboard) focus|focus (?:lands?|returns?|moves?))", re.I,
+)
 
 MAX_TURNS = 8
 MAX_SEARCHES = 10
@@ -119,6 +126,7 @@ For each case:
 1. Find the client app behind its surface: the mobile app for `mobile`, the web app the steps name for `web_ui`. Search the org for its repo and screens (search_code). The PRs below may not contain it.
 2. Find the screens and inputs that app really exposes for the case's steps: form fields, pickers, toggles, and the limits on them (an address that can only be picked from autocomplete, a required field, a field the screen does not have). Also find its fallbacks: what it sends when an input is left empty, for example the profile's county or a saved service area. Read the files with read_file. A search hit alone is not a read.
 3. For every step, say whether it is an "action" (the tester enters, picks, taps or leaves something empty) or an "observe" step (reads a result). For every action step, name the input it uses and cite `repo:path:line` from a file you READ. A step that needs an input the surface does not have is not performable. Say why, citing the file that shows the limit. An observe step asking for something this surface never shows (a debug-only banner, a field the screen does not render) is `performable: false` too, with the file that shows it.
+   For keyboard focus steps, trace the starting control after the previous action (including on dialog open), the enabled controls in tab order, and where the key press or close moves focus. Read the shared dialog/focus primitive or a test that exercises it if the screen delegates that behavior. Report the trace in `focus_path` and its read citation in `focus_source`, including for a same-surface rewrite. A button's presence is insufficient. If the dialog opens with Cancel focused, "Tab to Cancel" at that point is not performable as written. Give a same-surface alternative that confirms focus on Cancel and activates it directly. Keep legitimate Tab presses that test tab order, focus trapping, or focus after dismissal.
 4. When a case targets a server branch (a code path that runs only for some request shape, for example "the formula path when no city is sent"), list every client that can send that shape and how (`clients`), including clients the case does not use. Cite the file for each.
 5. If the case's surface cannot perform it, give `alternatives`, in this order of preference:
    - the same intent on a surface whose client CAN send that shape (for example a web app with separate city and county fields), with steps naming that client's inputs;
@@ -129,10 +137,15 @@ For each case:
 
 Verdicts:
 - "performable": every action step names an input this surface has, with a citation from a file you read.
-- "not_performable": at least one action step needs an input this surface does not have. `steps` must name it, with the file that shows the limit.
+- "not_performable": at least one action step needs an input this surface does not have or assumes a keyboard transition the current focus state does not allow. `steps` must name it, with the file that shows the limit.
 - "unsure": you could not find or read the client's code for this (budget spent, repo not found). Never answer "performable" for a step you did not check.
 
 Judge only whether the surface can perform the steps, never whether the code is correct. Spend searches on steps that shape a request (address, empty fields, optional inputs, file types, dates). A plain "open the results" needs none. Call report_surface_inputs exactly once, with one verdict per case id."""
+
+_FOCUS_FIELDS = {
+    "focus_path": {"type": "string", "description": "The starting focus and what this step does to it."},
+    "focus_source": {"type": "string", "description": "repo:path:line read for initial focus, tab order or focus restoration."},
+}
 
 _STEP_ITEM = {
     "type": "object",
@@ -143,6 +156,7 @@ _STEP_ITEM = {
         "source": {"type": "string", "description": "repo:path:line of the file you read that shows it (or its absence/limit)."},
         "performable": {"type": "boolean"},
         "why": {"type": "string"},
+        **_FOCUS_FIELDS,
     },
     "required": ["step", "kind", "performable"],
 }
@@ -174,6 +188,7 @@ REPORT_SURFACE_TOOL = {
                                     "can_trigger": {"type": "boolean"},
                                     "how": {"type": "string"},
                                     "source": {"type": "string"},
+                                            **_FOCUS_FIELDS,
                                 },
                                 "required": ["surface", "client", "can_trigger"],
                             },
@@ -309,12 +324,35 @@ def _unbacked_action_steps(case: dict, reports: dict[int, dict],
         if not _is_action_step(text):
             continue
         r = reports.get(n)
+        if _KEYBOARD_FOCUS_RE.search(text) and not _focus_is_backed(r, read_files):
+            out.append(n)
+            continue
         if r and r.get("kind") == "observe":
             continue
         if r and r.get("performable") is True and cited_read(r.get("source"), read_files):
             continue
         out.append(n)
     return out
+
+
+def _focus_is_backed(report: dict | None, read_files: set[tuple[str, str]]) -> bool:
+    if not report:
+        return False
+    trace = report.get("focus_path")
+    return bool(isinstance(trace, str) and trace.strip() and cited_read(report.get("focus_source"), read_files))
+
+
+def _mark_unchecked_keyboard(items: list[dict], changes: dict) -> None:
+    """Keep inferred keyboard paths visibly unverified even if the critic cannot run."""
+    for item in items:
+        steps = item["_case"].get("steps") or []
+        marked = False
+        for i, step in enumerate(steps):
+            if isinstance(step, str) and _KEYBOARD_FOCUS_RE.search(step):
+                steps[i] = _prefix(step, UNCHECKED_FOCUS_MARKER)
+                marked = True
+        if marked:
+            changes["unchecked"].append(item["id"])
 
 
 def _mark_unobservable(case: dict, reports: dict[int, dict], read_files: set[tuple[str, str]],
@@ -351,7 +389,11 @@ def _valid_alternative(alt: dict, read_files: set[tuple[str, str]]) -> bool:
     if not inputs or not all(cited_read(i.get("source"), read_files) for i in inputs.values()):
         return False
     # Every input it cites must point at one of its own steps.
-    return all(isinstance(n, int) and 1 <= n <= len(steps) for n in inputs)
+    return (
+        all(isinstance(n, int) and 1 <= n <= len(steps) for n in inputs)
+        and all(not _KEYBOARD_FOCUS_RE.search(step) or _focus_is_backed(inputs.get(n), read_files)
+                for n, step in enumerate(steps, 1))
+    )
 
 
 def _owner(pull_requests: list[dict]) -> str:
@@ -418,7 +460,13 @@ def apply_surface_verdicts(test_plan: Any, items: list[dict], verdicts: dict[str
             continue
 
         failing = [r for r in reports.values() if r.get("kind") == "action" and r.get("performable") is False]
-        backed_failing = [r for r in failing if cited_read(r.get("source"), read_files)]
+        steps = case.get("steps") or []
+        focus_steps = {n for n, step in enumerate(steps, 1)
+                       if isinstance(step, str) and _KEYBOARD_FOCUS_RE.search(step)}
+        backed_failing = [
+            r for r in failing if cited_read(r.get("source"), read_files)
+            and (r["step"] not in focus_steps or _focus_is_backed(r, read_files))
+        ]
         if v["verdict"] == "not_performable" and backed_failing:
             reason = (v.get("reason") or "").strip() or "; ".join(
                 (r.get("why") or "").strip() for r in backed_failing if r.get("why")) or \
@@ -476,6 +524,15 @@ def apply_surface_verdicts(test_plan: Any, items: list[dict], verdicts: dict[str
                 _mark_unobservable(case, reports, read_files, client)
                 case["surface_check"] = {**record, "status": "marked_route_exists",
                                          "working_route": route}
+                changes["marked"].append(cid)
+            elif all(r["step"] in focus_steps for r in backed_failing):
+                # A wrong transition does not prove the case is unreachable.
+                for r in backed_failing:
+                    n = r["step"]
+                    steps[n - 1] = _prefix(steps[n - 1], NOT_PERFORMABLE_MARKER.format(
+                        client=client, why=r.get("why") or reason))
+                case["needs_manual_verification"] = True
+                case["surface_check"] = {**record, "status": "partly_checked"}
                 changes["marked"].append(cid)
             else:
                 # Nothing a tester can do produces it: out of the checklist, reason attached.
@@ -539,6 +596,7 @@ async def run_surface_input_critic(llm: Any, github: Any, test_plan: Any,
     prs = [pr for dev in dev_infos for pr in ((dev or {}).get("pull_requests") or [])
            if isinstance(pr, dict) and pr.get("repository")]
     if not prs or not hasattr(llm, "_post_messages"):
+        _mark_unchecked_keyboard(items, changes)
         return changes, (f"no linked PRs to search from, so {len(items)} UI case(s) were not checked "
                          "against their surface's inputs (rule P)") if not prs else None
     result = _new_result()
@@ -551,8 +609,10 @@ async def run_surface_input_critic(llm: Any, github: Any, test_plan: Any,
             report_tool=REPORT_SURFACE_TOOL, max_turns=MAX_TURNS, result=result)
     except Exception as e:  # never fails the plan; the gap says what was skipped
         logger.warning("surface input critic failed: %s", e, exc_info=True)
+        _mark_unchecked_keyboard(items, changes)
         return changes, f"the surface input critic could not run ({type(e).__name__}), {gap_tail}"
     if raw is None:
+        _mark_unchecked_keyboard(items, changes)
         return changes, f"the surface input critic {result['error']}, {gap_tail}"
     changes = apply_surface_verdicts(test_plan, items, parse_surface_verdicts(raw), ws.read_files,
                                      protected_titles=protected_titles, pull_requests=prs)
