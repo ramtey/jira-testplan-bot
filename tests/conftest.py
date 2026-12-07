@@ -147,6 +147,14 @@ def isolated_evidence_root(monkeypatch: pytest.MonkeyPatch, tmp_path):
     monkeypatch.setattr(settings, "uat_evidence_root", str(root))
 
 
+@pytest.fixture
+def enable_sk_workflow(monkeypatch: pytest.MonkeyPatch):
+    """Opt the fixture project into the workflow routes' configured gate (d9f08fb)."""
+    from src.app.config import settings
+
+    monkeypatch.setattr(settings, "workflow_project_prefixes", ["SK"])
+
+
 @pytest.fixture(autouse=True)
 def no_watch_schedule(monkeypatch: pytest.MonkeyPatch):
     """Run every test as if the watcher had no active hours.

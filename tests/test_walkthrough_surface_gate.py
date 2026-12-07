@@ -21,7 +21,6 @@ import pytest
 from fastapi.testclient import TestClient
 
 from src.app import uat_readiness, uat_surface, video_walkthrough, workflow_routes
-from src.app.config import settings
 from src.app.main import app
 from src.app.repositories import walkthrough_repository
 
@@ -33,9 +32,7 @@ FIXTURE = Path(__file__).parent / "fixtures" / "sk3014" / "plan734_surfaces.json
 PLAN_CREATED = datetime(2026, 11, 10, 18, 0, tzinfo=timezone.utc)
 
 
-@pytest.fixture(autouse=True)
-def _enable_sk_workflow(monkeypatch):
-    monkeypatch.setattr(settings, "workflow_project_prefixes", ["SK"])
+pytestmark = pytest.mark.usefixtures("enable_sk_workflow")
 
 
 def _sk3014_plan() -> dict:

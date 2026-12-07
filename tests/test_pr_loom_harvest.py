@@ -380,7 +380,7 @@ async def test_per_pr_failures_dont_taint_batch():
 _endpoint_client = TestClient(app)
 
 
-def test_pr_looms_endpoint_returns_urls_and_status():
+def test_pr_looms_endpoint_returns_urls_and_status(enable_sk_workflow):
     """The endpoint is a thin wrapper — mock the harvester and verify shape."""
     with patch.object(
         workflow_routes,
@@ -403,7 +403,7 @@ def test_pr_looms_endpoint_returns_urls_and_status():
     }
 
 
-def test_pr_looms_endpoint_passes_status_through_when_empty():
+def test_pr_looms_endpoint_passes_status_through_when_empty(enable_sk_workflow):
     """no_looms / no_prs / no_token all come back as 200 with their status —
     the frontend uses them to explain *why* nothing was found."""
     with patch.object(
@@ -420,9 +420,8 @@ def test_pr_looms_endpoint_passes_status_through_when_empty():
     }
 
 
-def test_pr_looms_endpoint_skips_non_sk_projects_with_skipped_status():
-    """SK-project gate matches the workflow POST. Non-SK returns status='skipped'
-    so the frontend can render nothing at all (silent for foreign projects)."""
+def test_pr_looms_endpoint_skips_projects_outside_the_configured_prefixes(enable_sk_workflow):
+    """Unconfigured projects return status='skipped' so the frontend stays silent."""
     with patch.object(
         workflow_routes,
         "_harvest_loom_urls_from_merged_prs",
@@ -440,7 +439,7 @@ def test_pr_looms_endpoint_skips_non_sk_projects_with_skipped_status():
     harvest.assert_not_called()
 
 
-def test_pr_looms_endpoint_accepts_lowercase_project_key():
+def test_pr_looms_endpoint_accepts_lowercase_project_key(enable_sk_workflow):
     """URLs sometimes come through lowercased (link normalization,
     copy/paste). The gate should still allow SK-anything through."""
     with patch.object(

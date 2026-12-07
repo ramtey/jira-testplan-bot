@@ -23,6 +23,8 @@ from src.app.services.walkthrough_audit import classify
 
 from .test_walkthrough_surface_gate import _jira_stub, _pass_to_uat, _ui_plan
 
+pytestmark = pytest.mark.usefixtures("enable_sk_workflow")
+
 
 def _video(root: Path, rel: str, *, age_days: float = 0) -> Path:
     p = root / rel
@@ -133,8 +135,7 @@ def test_never_moved_there_is_not_judged():
     assert classify(None, [], []) is None
 
 
-def test_find_missing_only_flags_tickets_that_need_a_walkthrough(monkeypatch):
-    monkeypatch.setattr(settings, "workflow_project_prefixes", ["SK"])
+def test_find_missing_only_flags_tickets_that_need_a_walkthrough():
     jira = _jira_stub()
     jira.search_project_issues = AsyncMock(return_value=[{"key": "SK-1"}, {"key": "SK-2"}])
     jira.last_entered_status = AsyncMock(return_value=MOVED)
