@@ -806,6 +806,88 @@ def _slow_github(delay=0.05):
     return read
 
 
+def _recently_merged_plan(n):
+    stored = _borrowed_plan_stored(n)
+    body = json.loads(stored.body)
+    for entry in body["source_provenance"]["pull_requests"]:
+        entry.update(state="open", repository="example-org/svc", merge_commit_sha=None)
+    stored.body = json.dumps(body)
+    return stored
+
+
+def _mock_new_merges(n):
+    auto_post.plan_repository.get_plan_with_cases.return_value = (_recently_merged_plan(n), [])
+    details = auto_post.GitHubClient.fetch_pr_details.return_value
+    details.merged_at = "2026-10-17T00:00:00Z"
+    details.files_changed = [SimpleNamespace(filename="src/service.py", status="modified")]
+
+
+async def test_merged_trees_are_compared_six_prs_at_a_time(monkeypatch):
+    from src.app.pr_state_recheck import FETCH_CONCURRENCY
+
+    monkeypatch.setattr(auto_post, "VERIFICATION_TIMEOUT_S", 1.5)
+    n = FETCH_CONCURRENCY + 2
+    in_flight = peak = 0
+
+    async def read(_github, repo, ref, paths, **kwargs):
+        nonlocal in_flight, peak
+        in_flight += 1
+        peak = max(peak, in_flight)
+        try:
+            await auto_post.asyncio.sleep(0.01)
+            return {path: "the same code" for path in paths}
+        finally:
+            in_flight -= 1
+
+    with _Harness() as h, patch.object(auto_post.GitHubClient, "fetch_files_at_ref", read), \
+            patch.object(auto_post.plan_repository, "update_plan_body", AsyncMock()) as save:
+        _mock_new_merges(n)
+        out = await auto_post.auto_post_own_plan(h.jira, "SK-1")
+    assert out.action == auto_post.POSTED, out
+    assert peak == FETCH_CONCURRENCY
+    saved = json.loads(save.await_args.kwargs["body"])
+    assert len(saved["pr_state_refresh"]["changes"]) == n
+    h.post_one.assert_awaited_once()
+
+
+async def test_merge_tree_timeout_names_the_comparison_stage_and_cancels_reads(monkeypatch):
+    monkeypatch.setattr(auto_post, "VERIFICATION_TIMEOUT_S", 0.2)
+    in_flight = 0
+
+    async def read(_github, *args, **kwargs):
+        nonlocal in_flight
+        in_flight += 1
+        try:
+            await auto_post.asyncio.Future()
+        finally:
+            in_flight -= 1
+
+    with _Harness() as h, patch.object(auto_post.GitHubClient, "fetch_files_at_ref", read):
+        _mock_new_merges(8)
+        out = await auto_post.auto_post_own_plan(h.jira, "SK-1")
+    assert (out.action, out.reason) == (auto_post.FAILED, auto_post.FAIL_FRESHNESS_UNKNOWN)
+    assert "while comparing merged trees for 8 grounding PR(s) on GitHub (attempt 1 of 3)" in out.detail
+    assert in_flight == 0
+    h.post_one.assert_not_awaited()
+
+
+async def test_merge_tree_read_failure_retries_without_a_definite_mismatch():
+    async def read(_github, repo, ref, paths, **kwargs):
+        if ref == "b" * 40:
+            raise TimeoutError
+        return {path: "the grounded code" for path in paths}
+
+    with _Harness() as h, patch.object(auto_post.GitHubClient, "fetch_files_at_ref", autospec=True,
+                                      side_effect=read) as fetch:
+        _mock_new_merges(1)
+        out = await auto_post.auto_post_own_plan(h.jira, "SK-1")
+    assert (out.action, out.reason) == (auto_post.FAILED, auto_post.FAIL_FRESHNESS_UNKNOWN)
+    assert "could not be confirmed" in out.detail
+    assert "the merge commit (TimeoutError)" in out.detail
+    assert fetch.await_count == 2 * auto_post.VERIFICATION_ATTEMPTS
+    h.post_one.assert_not_awaited()
+
+
 async def test_generated_plan_on_ticket_in_testing_queues_and_the_post_runs(monkeypatch):
     """The whole generate door for a ticket like SK-3346: the plan is queued,
     and the queued post gets through verification and posts (mocked)."""

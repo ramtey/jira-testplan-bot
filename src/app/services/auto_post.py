@@ -346,13 +346,21 @@ async def _verify_plan(jira, members: list[str], original: dict, created_at, *, 
     try:
         async with asyncio.timeout(VERIFICATION_TIMEOUT_S):
             for attempt in range(VERIFICATION_ATTEMPTS):
+                attempt_label = f"(attempt {attempt + 1} of {VERIFICATION_ATTEMPTS})"
+
+                def comparing_trees(count: int) -> None:
+                    nonlocal stage
+                    stage = f"comparing merged trees for {count} grounding PR(s) on GitHub {attempt_label}"
+
                 if attempt:
+                    stage = f"waiting to retry verification {attempt_label}"
                     await asyncio.sleep(VERIFICATION_RETRY_DELAY_S * attempt)
                 body = copy.deepcopy(original)
                 try:
-                    stage = (f"re-reading {n_prs} grounding PR(s) on GitHub "
-                             f"(attempt {attempt + 1} of {VERIFICATION_ATTEMPTS})")
-                    report = await recheck_pr_states(body, phase=PHASE_POST, created_at=created_at)
+                    stage = f"re-reading {n_prs} grounding PR(s) on GitHub {attempt_label}"
+                    report = await recheck_pr_states(
+                        body, phase=PHASE_POST, created_at=created_at, on_compare_trees=comparing_trees,
+                    )
                     permanent = [r for r in report["refuse"] if r not in report.get("retryable_refusals", [])]
                     if permanent:
                         return body, report, (SKIPPED, SKIP_GROUNDING_MOVED, "; ".join(report["refuse"]))
@@ -365,12 +373,12 @@ async def _verify_plan(jira, members: list[str], original: dict, created_at, *, 
                     refreshed = {c["url"] for c in report["changes"]}
                     problem = None
                     for member in members:
-                        stage = (f"reading {member}'s development panel from Jira "
-                                 f"(attempt {attempt + 1} of {VERIFICATION_ATTEMPTS})")
+                        stage = f"reading {member}'s development panel from Jira {attempt_label}"
                         serialized = copy.deepcopy(plan_service.serialize_issue(await jira.get_issue(member)))
                         for pr in (serialized.get("development_info") or {}).get("pull_requests") or []:
                             if (isinstance(pr, dict) and classify_pr_state(pr) == PR_STATE_MERGED
                                     and _parse_ts(pr.get("merged_at")) is None and pr.get("url")):
+                                stage = f"re-reading merge metadata for {pr['url']} on GitHub {attempt_label}"
                                 metadata = await GitHubClient().fetch_pr_metadata(pr["url"])
                                 if metadata and metadata.get("merged") is True:
                                     pr["merged_at"] = metadata.get("merged_at")

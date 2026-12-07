@@ -39,6 +39,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 
@@ -64,7 +65,7 @@ CASE_SECTIONS = ("happy_path", "edge_cases", "integration_tests", "security_nega
 #: tree check then reports that it could not confirm the grounding.
 MAX_COMPARED_FILES = 40
 
-#: Grounding PRs re-read at once. A spec-only plan borrows every sibling's
+#: Grounding PRs re-read or compared at once. A spec-only plan borrows every sibling's
 #: PRs (SK-3346: 100 grounding PRs from 6 siblings under SK-2963), and read
 #: one after another at ~0.9s each, a single pass outlasted auto-post's whole
 #: 90s verification budget, so every post of such a plan timed out. Six
@@ -237,11 +238,13 @@ async def merged_tree_matches(github, entry: dict, cur: dict, cited: list[str]) 
         return True, {"files": []}
     if len(picked) > MAX_COMPARED_FILES:
         return None, {"why": f"{len(picked)} cited files is more than the {MAX_COMPARED_FILES} compared"}
+    read_at = "the grounded head"
     try:
         at_head = await github.fetch_files_at_ref(repo, head, picked, max_bytes=2_000_000)
+        read_at = "the merge commit"
         at_merge = await github.fetch_files_at_ref(repo, merge, picked, max_bytes=2_000_000)
     except Exception as exc:
-        return None, {"why": f"the files could not be read ({type(exc).__name__})"}
+        return None, {"why": f"the files could not be read at {read_at} ({type(exc).__name__})"}
     unread = [f for f in picked if f not in at_head or f not in at_merge]
     if unread:
         return None, {"why": f"could not read {', '.join(unread[:5])} at both commits", "files": picked}
@@ -574,12 +577,14 @@ def _empty_report(phase: str, when: str, created_at: Any) -> dict:
 
 
 async def recheck_pr_states(plan: dict, *, phase: str, github=None, created_at: Any = None,
-                            now: datetime | None = None) -> dict:
+                            now: datetime | None = None,
+                            on_compare_trees: Callable[[int], None] | None = None) -> dict:
     """Re-read every grounding PR and bring ``plan`` in line, in place. Never raises.
 
     Returns the report. ``report["refuse"]`` non-empty means the plan's
     grounding is out of date and it must not be posted as it is; the plan is
     then left untouched. ``report["modified"]`` says whether the plan changed.
+    ``on_compare_trees`` reports how many PRs enter the tree comparison stage.
     """
     when = _fmt(now or _now())
     report = _empty_report(phase, when, created_at or plan.get("created_at"))
@@ -598,12 +603,27 @@ async def recheck_pr_states(plan: dict, *, phase: str, github=None, created_at: 
         current = {e["url"]: None for e in entries}
         report["error"] = f"{type(exc).__name__}: {exc}"
 
-    cited = cited_paths(plan)
+    kinds = {e["url"]: classify(e, current.get(e["url"])) for e in entries}
+    to_compare = [e for e in entries if kinds[e["url"]] == "merged"]
+    comparisons = {}
+    if to_compare:
+        if on_compare_trees is not None:
+            on_compare_trees(len(to_compare))
+        cited = cited_paths(plan)
+        sem = asyncio.Semaphore(FETCH_CONCURRENCY)
+
+        async def compare(entry: dict) -> tuple[bool | None, dict]:
+            async with sem:
+                return await merged_tree_matches(github, entry, current[entry["url"]], cited)
+
+        results = await asyncio.gather(*(compare(e) for e in to_compare))
+        comparisons = {e["url"]: result for e, result in zip(to_compare, results)}
+
     merged: list[tuple[dict, dict]] = []
     states: dict[str, dict] = {}
     for e in entries:
         cur = current.get(e["url"])
-        kind = classify(e, cur)
+        kind = kinds[e["url"]]
         label = _label(e)
         if kind == "unreadable":
             report["unreadable"].append(label)
@@ -629,7 +649,7 @@ async def recheck_pr_states(plan: dict, *, phase: str, github=None, created_at: 
             report["refuse"].append(f"{label} was closed without merging after the plan was written, so the "
                                     f"code its cases were written from was abandoned — regenerate the plan")
         elif kind == "merged":
-            ok, detail = await merged_tree_matches(github, e, cur, cited)
+            ok, detail = comparisons[e["url"]]
             change = {"pr": label, "url": e["url"], "from": e.get("state"), "to": PR_STATE_MERGED,
                       "merged_at": cur.get("merged_at"), "merge_commit_sha": cur.get("merge_commit_sha"),
                       "head_sha": e.get("head_sha"), "files_compared": detail.get("files") or []}
@@ -643,7 +663,7 @@ async def recheck_pr_states(plan: dict, *, phase: str, github=None, created_at: 
             else:
                 report["refuse"].append(
                     f"{label} merged after the plan was written, and the merged code could not be confirmed "
-                    f"identical to what the plan was written from ({detail.get('why')}) — regenerate the plan")
+                    f"identical to what the plan was written from ({detail.get('why')}) — retry verification")
                 report["retryable_refusals"].append(report["refuse"][-1])
     if report["refuse"]:
         return report

@@ -95,6 +95,10 @@ async def lifespan(_app: FastAPI):
     upsert on the assumption that at most one document matches. Index creation
     is idempotent, so re-running on every boot is free.
     """
+    # launchd captures stderr in the backend log. Keep dependency loggers at
+    # the root's WARNING level while giving the app its own threshold.
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
+    logging.getLogger(__package__).setLevel(settings.log_level)
     try:
         await ensure_indexes()
     except Exception:
