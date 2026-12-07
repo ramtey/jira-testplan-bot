@@ -4374,6 +4374,8 @@ TICKET INFORMATION
                             "one — it may implement this ticket's behaviour; cite it only "
                             "where its diff actually shows that behaviour.\n"
                         )
+                        if pr.get("borrow_reason"):
+                            prompt += f"  Borrowed because: {pr['borrow_reason']}\n"
                     if pr.get('source_branch'):
                         prompt += f"  Branch: {pr.get('source_branch')}\n"
 

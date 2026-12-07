@@ -1946,7 +1946,7 @@ class JiraClient:
         }
 
     async def _get_development_info(
-        self, issue_id: str, issue_key: str
+        self, issue_id: str, issue_key: str, *, enrich: bool = True
     ) -> tuple[DevelopmentInfo | None, bool]:
         """
         Fetch development information (commits, PRs, branches) for a Jira issue.
@@ -1965,6 +1965,11 @@ class JiraClient:
 
         Note: This works with GitHub, Bitbucket, and other integrations.
         For Bitbucket, use applicationType='stash' (legacy naming).
+
+        ``enrich=False`` returns the PRs as Jira's development panel lists
+        them (title, branch, status, URL) without reading GitHub, so a caller
+        can choose which PRs are worth a diff before paying for one — see
+        ``enrich_pull_request``.
         """
         commits: list[Commit] = []
         pull_requests: list[PullRequest] = []
@@ -2047,7 +2052,9 @@ class JiraClient:
 
                     if pr_response.status_code == 200:
                         pr_data = pr_response.json()
-                        extracted_prs = await self._extract_pull_requests(pr_data)
+                        extracted_prs = await self._extract_pull_requests(
+                            pr_data, enrich=enrich
+                        )
                         pull_requests.extend(extracted_prs)
                     else:
                         unavailable = True
@@ -2068,7 +2075,7 @@ class JiraClient:
 
         # Fetch repository context from the first GitHub PR (Phase 4)
         repository_context = None
-        github_client = GitHubClient() if settings.github_token else None
+        github_client = GitHubClient() if settings.github_token and enrich else None
         if github_client:
             for pr in pull_requests:
                 if pr.url and "github.com" in pr.url:
@@ -2124,17 +2131,20 @@ class JiraClient:
 
         return branches
 
-    async def _extract_pull_requests(self, pr_data: dict) -> list[PullRequest]:
+    async def _extract_pull_requests(
+        self, pr_data: dict, *, enrich: bool = True
+    ) -> list[PullRequest]:
         """
         Extract pull request information from PR data.
 
-        If GitHub token is configured, enriches PRs with GitHub API data.
+        If GitHub token is configured and ``enrich`` is set, enriches PRs
+        with GitHub API data.
         """
         pull_requests = []
         details = pr_data.get("detail", [])
 
         # Initialize GitHub client if token is available
-        github_client = GitHubClient() if settings.github_token else None
+        github_client = GitHubClient() if settings.github_token and enrich else None
 
         for detail in details:
             prs = detail.get("pullRequests", [])
@@ -2153,70 +2163,80 @@ class JiraClient:
                     author=jira_author.get("name") or jira_author.get("displayName") if isinstance(jira_author, dict) else None,
                 )
 
-                # Enrich with GitHub data if available
-                if github_client and pr_url and "github.com" in pr_url:
-                    try:
-                        gh_details = await github_client.fetch_pr_details(pr_url, include_patch=True, include_comments=True)
-                        if not gh_details:
-                            # fetch_pr_details returns None for every failure.
-                            # We got here with a client, so a token exists and
-                            # this is a refusal, not an absent configuration.
-                            pr_obj.github_enrichment_failed = True
-                            logger.warning(
-                                "GitHub returned no detail for %s; its diff is "
-                                "missing from this plan", pr_url,
-                            )
-                        if gh_details:
-                            pr_obj.github_description = gh_details.description
-                            # GitHub is the authority on state; Jira's
-                            # dev-status mirror can lag by hours, and a stale
-                            # "OPEN" on a PR that was closed unmerged is
-                            # exactly what let SK-2563 be planned from an
-                            # abandoned branch. Overwrite, don't merge.
-                            pr_obj.status = _github_pr_status(gh_details)
-                            pr_obj.number = gh_details.number
-                            pr_obj.head_sha = gh_details.head_sha
-                            pr_obj.merge_commit_sha = gh_details.merge_commit_sha
-                            pr_obj.base_sha = gh_details.base_sha
-                            if gh_details.author:
-                                pr_obj.author = gh_details.author
-                            pr_obj.files_changed = [
-                                FileChange(
-                                    filename=fc.filename,
-                                    status=fc.status,
-                                    additions=fc.additions,
-                                    deletions=fc.deletions,
-                                    changes=fc.changes,
-                                    # Only keep the patch for runtime source files;
-                                    # config/tooling diffs add noise without value.
-                                    patch=fc.patch if (fc.patch and _is_patchable_file(fc.filename)) else None,
-                                )
-                                for fc in gh_details.files_changed
-                            ]
-                            pr_obj.total_additions = gh_details.total_additions
-                            pr_obj.total_deletions = gh_details.total_deletions
-                            await _attach_full_files(github_client, pr_obj)
-                            pr_obj.comments = [
-                                PRComment(
-                                    author=comment.author,
-                                    body=comment.body,
-                                    created_at=comment.created_at,
-                                    comment_type=comment.comment_type,
-                                )
-                                for comment in gh_details.comments
-                            ]
-                            pr_obj.merged_at = gh_details.merged_at
-                            logger.info(
-                                f"Enriched PR {pr_obj.title} with GitHub data: "
-                                f"{len(gh_details.files_changed)} files changed, {len(gh_details.comments)} comments"
-                            )
-                    except Exception as e:
-                        pr_obj.github_enrichment_failed = True
-                        logger.warning(f"Failed to enrich PR with GitHub data: {e}")
+                if github_client:
+                    await self._enrich_pull_request(github_client, pr_obj)
 
                 pull_requests.append(pr_obj)
 
         return pull_requests
+
+    async def enrich_pull_request(self, pr_obj: PullRequest) -> None:
+        """Add GitHub's diff, files, comments and authoritative state to a PR
+        read with ``enrich=False``. No-op without a GitHub token."""
+        if settings.github_token:
+            await self._enrich_pull_request(GitHubClient(), pr_obj)
+
+    async def _enrich_pull_request(self, github_client, pr_obj: PullRequest) -> None:
+        pr_url = pr_obj.url
+        if pr_url and "github.com" in pr_url:
+            try:
+                gh_details = await github_client.fetch_pr_details(pr_url, include_patch=True, include_comments=True)
+                if not gh_details:
+                    # fetch_pr_details returns None for every failure.
+                    # We got here with a client, so a token exists and
+                    # this is a refusal, not an absent configuration.
+                    pr_obj.github_enrichment_failed = True
+                    logger.warning(
+                        "GitHub returned no detail for %s; its diff is "
+                        "missing from this plan", pr_url,
+                    )
+                if gh_details:
+                    pr_obj.github_description = gh_details.description
+                    # GitHub is the authority on state; Jira's
+                    # dev-status mirror can lag by hours, and a stale
+                    # "OPEN" on a PR that was closed unmerged is
+                    # exactly what let SK-2563 be planned from an
+                    # abandoned branch. Overwrite, don't merge.
+                    pr_obj.status = _github_pr_status(gh_details)
+                    pr_obj.number = gh_details.number
+                    pr_obj.head_sha = gh_details.head_sha
+                    pr_obj.merge_commit_sha = gh_details.merge_commit_sha
+                    pr_obj.base_sha = gh_details.base_sha
+                    if gh_details.author:
+                        pr_obj.author = gh_details.author
+                    pr_obj.files_changed = [
+                        FileChange(
+                            filename=fc.filename,
+                            status=fc.status,
+                            additions=fc.additions,
+                            deletions=fc.deletions,
+                            changes=fc.changes,
+                            # Only keep the patch for runtime source files;
+                            # config/tooling diffs add noise without value.
+                            patch=fc.patch if (fc.patch and _is_patchable_file(fc.filename)) else None,
+                        )
+                        for fc in gh_details.files_changed
+                    ]
+                    pr_obj.total_additions = gh_details.total_additions
+                    pr_obj.total_deletions = gh_details.total_deletions
+                    await _attach_full_files(github_client, pr_obj)
+                    pr_obj.comments = [
+                        PRComment(
+                            author=comment.author,
+                            body=comment.body,
+                            created_at=comment.created_at,
+                            comment_type=comment.comment_type,
+                        )
+                        for comment in gh_details.comments
+                    ]
+                    pr_obj.merged_at = gh_details.merged_at
+                    logger.info(
+                        f"Enriched PR {pr_obj.title} with GitHub data: "
+                        f"{len(gh_details.files_changed)} files changed, {len(gh_details.comments)} comments"
+                    )
+            except Exception as e:
+                pr_obj.github_enrichment_failed = True
+                logger.warning(f"Failed to enrich PR with GitHub data: {e}")
 
     async def _find_prs_from_text(
         self,
@@ -2740,23 +2760,18 @@ class JiraClient:
             )
         return children
 
-    _MAX_SIBLINGS_TO_BORROW_FROM = 8
+    #: Children of one parent read for sibling borrowing. SK-2963 has 33; the
+    #: old cap of 8 in creation order read the oldest ones, not the relevant.
+    _MAX_SIBLINGS_TO_SCAN = 100
 
-    async def get_sibling_development_info(
-        self, parent_key: str, exclude_key: str
-    ) -> list[tuple[str, DevelopmentInfo | None, bool]]:
-        """Development info for the other children of ``parent_key``.
+    async def get_sibling_issues(self, parent_key: str) -> list[dict]:
+        """Every child of ``parent_key`` (the asking ticket included), with
+        what ``sibling_borrow`` needs to judge relevance: summary, plain-text
+        description, components, labels and the keys of linked issues.
 
-        For a ticket with no PR of its own whose implementation landed under
-        a sibling — SK-2627, a QA-only ticket whose email was built in
-        SK-2630's PRs. Returns ``(key, info, unavailable)`` per sibling, in
-        creation order, with the same meaning of ``unavailable`` as
-        ``_get_development_info``.
-
-        Raises if the sibling list itself cannot be fetched. Unlike
-        ``_get_children``, which degrades to ``[]`` because it only feeds
-        prompt context, an empty answer here is reported to the tester as
-        "no sibling has a PR", so a failure must not look like one.
+        One search call, no dev-status and no GitHub. Raises if the list
+        cannot be fetched: an empty answer is reported to the tester as "no
+        sibling has a PR", so a failure must not look like one.
         """
         if not re.match(r"^[A-Z][A-Z0-9_]*-\d+$", parent_key):
             return []
@@ -2766,25 +2781,45 @@ class JiraClient:
                 headers={**self._headers(), "Content-Type": "application/json"},
                 json={
                     "jql": f"parent = {parent_key} ORDER BY created ASC",
-                    "fields": ["summary"],
-                    "maxResults": self._MAX_SIBLINGS_TO_BORROW_FROM + 1,
+                    "fields": ["summary", "description", "components", "labels",
+                               "issuelinks"],
+                    "maxResults": self._MAX_SIBLINGS_TO_SCAN,
                 },
             )
             r.raise_for_status()
             issues = (r.json() or {}).get("issues") or []
+        out: list[dict] = []
+        for i in issues:
+            if not (i.get("key") and i.get("id")):
+                continue
+            f = i.get("fields") or {}
+            try:
+                description = extract_text_from_adf(f["description"]) if f.get("description") else ""
+            except Exception:
+                description = ""
+            linked = [
+                (link.get("inwardIssue") or link.get("outwardIssue") or {}).get("key")
+                for link in f.get("issuelinks") or []
+            ]
+            out.append({
+                "key": i["key"],
+                "id": i["id"],
+                "summary": f.get("summary") or "",
+                "description": description or "",
+                "components": [c.get("name") for c in f.get("components") or [] if c.get("name")],
+                "labels": list(f.get("labels") or []),
+                "linked_keys": [k for k in linked if k],
+            })
+        return out
 
-        siblings = [
-            (i.get("id"), i.get("key"))
-            for i in issues
-            if i.get("key") and i.get("id") and i.get("key") != exclude_key
-        ][: self._MAX_SIBLINGS_TO_BORROW_FROM]
-        results: list[tuple[str, DevelopmentInfo | None, bool]] = []
-        # Sequential: each call can fan out to GitHub, whose search API is
-        # paced (see github_client); a gather here would trip the throttle.
-        for issue_id, key in siblings:
-            info, unavailable = await self._get_development_info(issue_id, key)
-            results.append((key, info, unavailable))
-        return results
+    async def get_issue_pull_requests(
+        self, issue_id: str, issue_key: str
+    ) -> tuple[list[PullRequest], bool]:
+        """``(prs, unavailable)`` from the development panel, unenriched: titles,
+        branches, states and URLs only. Enrich the ones worth reading with
+        ``enrich_pull_request``."""
+        info, unavailable = await self._get_development_info(issue_id, issue_key, enrich=False)
+        return list(info.pull_requests if info else []), unavailable
 
     async def _get_linked_issues(self, issue_links_data: list[dict]) -> LinkedIssues | None:
         """

@@ -388,16 +388,29 @@ def spec_only_notice(spec_only: dict) -> dict:
         f"plan was written from its {spec_only.get('ac_count', 0)} acceptance "
         "criteria."
     ]
+    considered = spec_only.get("sibling_prs_considered") or 0
+    dropped = spec_only.get("sibling_prs_dropped") or []
     if borrowed:
+        n = len(spec_only.get("borrowed_prs") or []) or None
+        what = f"{n} pull request{'s' if n != 1 else ''}" if n else "pull requests"
+        of = f" (of {considered} under {spec_only.get('parent_key')})" if considered else (
+            f" (under {spec_only.get('parent_key')})")
         parts.append(
-            "Cases were checked against pull requests from "
-            f"{', '.join(borrowed)} (under {spec_only.get('parent_key')}), "
-            "which may be where this ticket's behaviour was built."
+            f"Cases were checked against {what} from {', '.join(borrowed)}{of}, "
+            "chosen because each names this ticket or code it names, is linked "
+            "to it in Jira, or shares its terms; they may be where this "
+            "ticket's behaviour was built."
         )
     elif spec_only.get("sibling_lookup_failed"):
         parts.append(
             "The lookup for pull requests on related tickets failed, so no "
             "implementation was checked — not because none exists."
+        )
+    elif spec_only.get("parent_key") and considered:
+        parts.append(
+            f"None of the {considered} pull requests on other tickets under "
+            f"{spec_only['parent_key']} qualified for borrowing, so no "
+            "implementation was checked."
         )
     elif spec_only.get("parent_key"):
         parts.append(
@@ -406,6 +419,9 @@ def spec_only_notice(spec_only: dict) -> dict:
         )
     else:
         parts.append("No implementation was checked.")
+    if dropped:
+        from .sibling_borrow import describe_dropped
+        parts.append(describe_dropped(dropped))
     unavailable = spec_only.get("siblings_dev_status_unavailable") or []
     if unavailable:
         parts.append(

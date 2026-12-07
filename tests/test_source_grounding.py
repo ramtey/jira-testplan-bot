@@ -565,11 +565,29 @@ async def test_a_no_source_skip_is_recorded_as_skipped_not_ok():
 # ─── no PR of its own, but ACs: write from the ACs (SK-2627) ─────────────────
 
 
-def _sibling_lookup(result=None, exc=None):
-    mock = AsyncMock(return_value=result or [], side_effect=exc)
-    return patch.object(
-        plan_service.JiraClient, "get_sibling_development_info", mock
-    ), mock
+def _sibling_lookup(siblings=None, prs=None, exc=None, unavailable=()):
+    """Patch the three Jira reads ``sibling_borrow`` makes: the parent's
+    children (``siblings``, rows as ``get_sibling_issues`` returns them),
+    each child's unenriched PRs (``prs`` by key) and the GitHub enrichment."""
+    from contextlib import ExitStack
+
+    rows = AsyncMock(return_value=list(siblings or []), side_effect=exc)
+
+    async def panel(_self, _issue_id, key):
+        return list((prs or {}).get(key, [])), key in unavailable
+
+    enrich = AsyncMock()
+    stack = ExitStack()
+    stack.enter_context(patch.object(plan_service.JiraClient, "get_sibling_issues", rows))
+    stack.enter_context(patch.object(plan_service.JiraClient, "get_issue_pull_requests", panel))
+    stack.enter_context(patch.object(plan_service.JiraClient, "enrich_pull_request", enrich))
+    return stack, rows
+
+
+def _row(key, summary="", description="", linked_keys=()):
+    return {"key": key, "id": key.split("-")[1], "summary": summary,
+            "description": description, "components": [], "labels": [],
+            "linked_keys": list(linked_keys)}
 
 
 @pytest.mark.asyncio
@@ -590,34 +608,44 @@ async def test_a_ticket_with_acs_and_no_pr_gets_a_plan_written_from_its_acs():
 @pytest.mark.asyncio
 async def test_sibling_prs_are_borrowed_and_attributed():
     """SK-2627's email was built in SK-2630's PRs."""
-    from src.app.models import DevelopmentInfo, PullRequest
+    from src.app.models import PullRequest
 
-    sibling = DevelopmentInfo(
-        commits=[],
-        pull_requests=[
-            PullRequest(
-                title="SK-2630 feat: add file-share invite email endpoint",
-                status="MERGED",
-                url="https://github.com/acme/user-service/pull/49",
-                repository="acme/user-service",
-                merged_at="2026-09-24T23:44:53Z",
-                number=49,
-            )
-        ],
-        branches=[],
+    pr = PullRequest(
+        title="SK-2630 feat: add file-share invite email endpoint",
+        status="MERGED",
+        url="https://github.com/acme/user-service/pull/49",
+        repository="acme/user-service",
+        merged_at="2026-09-24T23:44:53Z",
+        number=49,
     )
-    lookup, mock = _sibling_lookup([("SK-2630", sibling, False), ("SK-2623", None, False)])
+    unrelated = PullRequest(
+        title="SK-2623 feat: rename billing export columns",
+        status="MERGED",
+        url="https://github.com/acme/billing/pull/7",
+        repository="acme/billing",
+    )
+    lookup, mock = _sibling_lookup(
+        [_row("SK-2627"), _row("SK-2630", linked_keys=["SK-2627"]), _row("SK-2623")],
+        {"SK-2630": [pr], "SK-2623": [unrelated]},
+    )
     with lookup:
         response, captured = await _generate(
             None, ticket_key="SK-2627", parent_key="SK-2620"
         )
 
-    mock.assert_awaited_once_with("SK-2620", "SK-2627")
+    mock.assert_awaited_once_with("SK-2620")
     prs = captured["development_info"]["pull_requests"]
     assert [(pr["number"], pr["borrowed_from"]) for pr in prs] == [(49, "SK-2630")]
+    assert "linked to SK-2627 in Jira" in prs[0]["borrow_reason"]
     entry = response["source_provenance"]["pull_requests"][0]
     assert entry["ticket_key"] == "SK-2630" and entry["borrowed"] is True
-    assert "SK-2630" in response["source_notice"]["message"]
+    assert entry["borrow_reason"] == prs[0]["borrow_reason"]
+    message = response["source_notice"]["message"]
+    assert "SK-2630" in message
+    # The unrelated PR was considered, and the plan says so and why.
+    assert "1 other pull request" in message and "SK-2623" in message
+    dropped = response["source_provenance"]["spec_only"]["sibling_prs_dropped"]
+    assert [(d["key"], d["url"]) for d in dropped] == [("SK-2623", unrelated.url)]
 
 
 @pytest.mark.asyncio

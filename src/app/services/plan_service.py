@@ -42,6 +42,7 @@ from datetime import datetime, timezone
 
 from ..config import NON_TESTABLE_ISSUE_TYPES, settings
 from ..copy_only import audit_plan_shape
+from .. import sibling_borrow
 from ..db.models.plan import PlanFormat
 from ..db.models.run import RunType
 from ..db.mongo import get_db
@@ -430,9 +431,11 @@ async def _load_seed_regressions(ticket_key: str, parent_key: str) -> list[dict]
         return []
 
 
-async def _borrow_sibling_sources(ticket_key: str, parent_key: str | None) -> dict:
-    """Usable PRs from the other children of ``parent_key``, each tagged with
-    the sibling it belongs to.
+async def _borrow_sibling_sources(ticket_key: str, parent_key: str | None,
+                                  summary: str = "", description: str | None = None) -> dict:
+    """PRs from the other children of ``parent_key`` that are relevant to this
+    ticket, each tagged with the sibling it belongs to and why it was
+    borrowed (``sibling_borrow``), plus every PR considered and left out.
 
     ``lookup_failed`` is kept apart from "no sibling has a PR": the plan
     tells the tester which one happened, and only the second is a finding.
@@ -442,12 +445,15 @@ async def _borrow_sibling_sources(ticket_key: str, parent_key: str | None) -> di
         "borrowed_from": [],
         "dev_status_unavailable": [],
         "lookup_failed": False,
+        "siblings_considered": 0,
+        "prs_considered": 0,
+        "prs_dropped": [],
     }
     if not parent_key:
         return out
     try:
-        siblings = await JiraClient().get_sibling_development_info(
-            parent_key, ticket_key
+        result = await sibling_borrow.borrow(
+            JiraClient(), ticket_key, summary, description, parent_key
         )
     except Exception:
         logger.exception(
@@ -455,14 +461,26 @@ async def _borrow_sibling_sources(ticket_key: str, parent_key: str | None) -> di
         )
         out["lookup_failed"] = True
         return out
-    for key, info, unavailable in siblings:
-        if unavailable:
-            out["dev_status_unavailable"].append(key)
-        filtered, _ = filter_development_info(development_info_to_dict(info))
+    out["dev_status_unavailable"] = result["dev_status_unavailable"]
+    out["siblings_considered"] = result["siblings_considered"]
+    out["prs_considered"] = result["prs_considered"]
+    out["prs_dropped"] = list(result["prs_dropped"])
+    for key, pr, reason in result["selected"]:
+        # GitHub, read only now, is the authority on state: a PR Jira still
+        # lists as open may have been closed unmerged.
+        filtered, _ = filter_development_info({"pull_requests": [asdict(pr)]})
         prs = (filtered or {}).get("pull_requests") or []
-        if prs:
+        if not prs:
+            out["prs_dropped"].append({
+                "key": key, "title": pr.title, "url": pr.url,
+                "reason": "closed without merging (GitHub)",
+            })
+            continue
+        if key not in out["borrowed_from"]:
             out["borrowed_from"].append(key)
-            out["pull_requests"].extend({**pr, "borrowed_from": key} for pr in prs)
+        out["pull_requests"].extend(
+            {**p, "borrowed_from": key, "borrow_reason": reason} for p in prs
+        )
     return out
 
 
@@ -481,13 +499,23 @@ async def _write_from_acs(
     sibling they came from), and the ``spec_only`` record that the prompt and
     the rendered plan both read.
     """
-    borrowed = await _borrow_sibling_sources(request.ticket_key, parent_key)
+    borrowed = await _borrow_sibling_sources(
+        request.ticket_key, parent_key, request.summary, request.description
+    )
     spec_only = {
         "ac_count": ac_count,
         "parent_key": parent_key,
         "borrowed_from": borrowed["borrowed_from"],
         "sibling_lookup_failed": borrowed["lookup_failed"],
         "siblings_dev_status_unavailable": borrowed["dev_status_unavailable"],
+        "siblings_considered": borrowed["siblings_considered"],
+        "sibling_prs_considered": borrowed["prs_considered"],
+        "borrowed_prs": [
+            {"key": pr["borrowed_from"], "title": pr.get("title"), "url": pr.get("url"),
+             "reason": pr["borrow_reason"]}
+            for pr in borrowed["pull_requests"]
+        ],
+        "sibling_prs_dropped": borrowed["prs_dropped"],
     }
     dev = dict(request.development_info or {})
     if borrowed["pull_requests"]:
@@ -507,13 +535,16 @@ async def _write_from_acs(
         ):
             entry["ticket_key"] = pr["borrowed_from"]
             entry["borrowed"] = True
+            entry["borrow_reason"] = pr["borrow_reason"]
     dev["spec_only"] = spec_only
     provenance["spec_only"] = spec_only_notice(spec_only)
     logger.info(
         "spec_only: %s has no PR of its own; writing from %d AC(s), borrowing "
-        "PRs from %s%s",
+        "%d of %d sibling PR(s) from %s%s",
         request.ticket_key,
         ac_count,
+        len(borrowed["pull_requests"]),
+        borrowed["prs_considered"],
         borrowed["borrowed_from"] or "no sibling",
         " (sibling lookup failed)" if borrowed["lookup_failed"] else "",
     )
