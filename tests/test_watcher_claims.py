@@ -9,7 +9,6 @@ import os
 from contextvars import ContextVar
 from datetime import timedelta
 
-from app.db.base import _as_aware
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -21,7 +20,7 @@ from motor.motor_asyncio import AsyncIOMotorClient
 
 from src.app.config import settings
 from src.app.db import mongo
-from src.app.db.base import utcnow
+from src.app.db.base import _as_aware, utcnow
 from src.app.db.models.plan import GeneratedPlan, PlanFormat
 from src.app.db.models.run import Run, RunStatus, RunType
 from src.app.repositories import jira_ticket_repository, ticket_lease_repository
