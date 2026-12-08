@@ -9,8 +9,16 @@ Implementation:
 
 1. Compare the stored live plan with the replacement. Every existing manual,
    regression, security, and unit-covered case must retain its executable
-   content. Additional cases and reordered cases are allowed. Changed or
-   missing cases produce `coverage_review`, naming up to five affected tests.
+   content. Additional cases and reordered or renumbered cases are allowed.
+   Anything else produces `coverage_review`. Each live case is first matched to
+   its counterpart by identity, with the progress remap's matcher. The hold
+   then reports it in one group: missing (no counterpart, or a weak match),
+   left the manual checklist (moved to needs-spec, code review, pre-existing,
+   low-confidence regression, or unit-covered only), lost an assertion (empty
+   steps and expected, or a request case's status no longer named), or
+   reworded. Reworded cases still hold. The grouping exists so a reviewer can
+   find the real loss: on SK-2721 the earlier wording named five intact cases
+   out of 40 and missed the two that left the checklist.
 2. Re-read grounding PRs and compare recorded/current commits. A replacement
    without recorded grounding PRs requires regeneration. New commits or
    different merged code stop posting. An unchanged head that has since merged

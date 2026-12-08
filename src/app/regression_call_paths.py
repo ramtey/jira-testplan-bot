@@ -497,6 +497,18 @@ async def check_regression_call_paths(test_plan: Any, dev_infos: list, report: d
         chain_m = _CHAIN_RE.search(body)
         hops = [p for p in cited_paths(chain_m.group(1))] if chain_m else []
         hops = [p for p in hops if _is_source(p)]
+        # A line can cite more than one changed file ("at risk via a.ts (moved to
+        # b.ts)"). The chain says which one the feature reaches: when it ends at a
+        # changed file the line cites, that is the target. Taking the first one
+        # cited instead appended it after the chain's real end, and the last hop
+        # was then checked backwards (SK-2721 plan 881: "formsErrors.ts does not
+        # call mapFormsError (formsFiles.ts)").
+        if hops and not path_matches(hops[-1], target):
+            end = next((c for c in changed if path_matches(hops[-1], c)
+                        and any(path_matches(p, c) for p in cited_paths(cite_zone))), None)
+            if end is not None:
+                target = end
+                cited_target = next(p for p in cited_paths(cite_zone) if path_matches(p, target))
         if hops and not path_matches(hops[-1], target):
             hops.append(cited_target)
         # "Chain: <changed file>:<line>" alone is the generator saying the changed

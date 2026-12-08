@@ -142,6 +142,21 @@ def test_a_hop_that_does_not_call_the_next_is_untraced():
     assert f"missing hop: {BULK} does not call submit" in routed[LOW_CONFIDENCE_KEY][0]["why"]
 
 
+def test_the_target_is_the_changed_file_the_chain_ends_at_not_the_first_one_cited():
+    # SK-2721 plan 881, regression line "Forms files list still loads": the PR
+    # moved mapFormsError out of formsFiles.ts into formsErrors.ts, and the line
+    # cited both changed files ("at risk via formsFiles.ts (mapFormsError moved
+    # to formsErrors.ts)") with a chain ending at formsErrors.ts. Taking the
+    # first cited file as the target appended it after the chain's real end,
+    # checked the last hop backwards and moved the line out as Untraced.
+    line = (f"🟡 Sign-up email validation — at risk via {EDIT_VM}:5 (validate moved next to {WRAPPER}:8). "
+            f"Chain: {SIGNUP}:6 → {WRAPPER}:8.{RUN}")
+    plan, routed, result, _ = _run([line])
+    assert result["untraced"] == [] and result["not_at_risk"] == []
+    assert plan.regression_checklist == [line]
+    assert not routed[LOW_CONFIDENCE_KEY]
+
+
 def test_unreadable_hop_is_unchecked_never_moved():
     plan, _, result, report = _run([SIGNUP_LINE.replace(SIGNUP, "App/Features/Signup/Missing.swift")],
                                    github=FakeGitHub())
