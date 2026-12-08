@@ -1,8 +1,7 @@
 """UAT run routes: how a runner (through ``src/uat_mcp``) and the CLI reach runs.
 
-The runner never calls the tracker. Everything it writes lands here. The only
-route that posts is ``approve``, which a person calls from the review panel;
-the runner's MCP server has no tool that reaches the review routes.
+The runner never writes to the tracker. A person approves results or explicitly
+files a bug from the review panel; the runner has no tools for those routes.
 """
 
 from __future__ import annotations
@@ -10,13 +9,14 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, BackgroundTasks, HTTPException
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from .db.mongo import get_db
 from .repositories import uat_run_repository
 from .config import settings
-from .services import uat_dispatch, uat_review, uat_runs, walkthrough_audit
+from .services import uat_bug_drafts, uat_dispatch, uat_review, uat_runs, uat_video, walkthrough_audit
 from .services.uat_runs import RunRefused
 
 logger = logging.getLogger(__name__)
@@ -37,6 +37,8 @@ class RunnerResultRequest(BaseModel):
     not_run: dict[str, Any] | None = None
     evidence: list[dict[str, Any]] = []
     client_id: str | None = None
+    observed_environment: str | None = None
+    observed_build: str | None = None
     flaky: bool = False
     attempts: int = 1
     started_at: str | None = None
@@ -75,6 +77,11 @@ class ReviewDecision(BaseModel):
     # None to leave the ticket where it is.
     next_step: str | None = None
     notes: str | None = None
+
+
+class FileBugRequest(BaseModel):
+    confirmed: bool
+    reviewed_candidates: list[str]
 
 
 def _refused(e: RunRefused) -> HTTPException:
@@ -127,6 +134,47 @@ async def runs_for_ticket(ticket_key: str):
 async def get_review(run_id: int):
     """The run as the review panel shows it; also the formatter's input."""
     db = get_db()
+    return await uat_review.review_view(db, await _run(db, run_id))
+
+
+@router.get("/uat-runs/{run_id}/walkthrough")
+async def run_walkthrough(run_id: int):
+    run = await _run(get_db(), run_id)
+    if not uat_video.sources(run.evidence_dir):
+        raise HTTPException(status_code=404, detail="This run has no walkthrough recording.")
+    try:
+        video = await uat_video.prepare(run.evidence_dir)
+    except (uat_video.VideoError, OSError):
+        logger.exception("Could not prepare walkthrough for UAT run %s", run_id)
+        raise HTTPException(status_code=503, detail="Could not prepare this run's walkthrough.")
+    return FileResponse(video, media_type="video/mp4", filename=video.name,
+                        content_disposition_type="inline")
+
+
+@router.get("/uat-runs/{run_id}/bug-drafts/{result_id}/evidence/{index}")
+async def draft_evidence(run_id: int, result_id: int, index: int):
+    db = get_db()
+    run = await _run(db, run_id)
+    result = next((r for r in await uat_run_repository.results_for_run(db, run_id)
+                   if r.id == result_id and r.status == "failed"), None)
+    if result and 0 <= index < len(result.evidence):
+        path = uat_bug_drafts.evidence_file(run.evidence_dir, str(result.evidence[index].get("ref") or ""))
+        if path:
+            return FileResponse(path, media_type=uat_bug_drafts.evidence_type(path),
+                                headers={"X-Content-Type-Options": "nosniff"})
+    raise HTTPException(status_code=404, detail="No such evidence file in this run.")
+
+
+@router.post("/uat-runs/{run_id}/bug-drafts/{result_id}/file")
+async def file_bug(run_id: int, result_id: int, request: FileBugRequest):
+    if not request.confirmed:
+        raise HTTPException(status_code=422, detail="Confirm filing this specific bug in Jira.")
+    db = get_db()
+    run = await _run(db, run_id)
+    try:
+        await uat_bug_drafts.file_bug(db, run, result_id, reviewed_candidates=request.reviewed_candidates)
+    except RunRefused as e:
+        raise _refused(e)
     return await uat_review.review_view(db, await _run(db, run_id))
 
 
@@ -223,7 +271,7 @@ async def start_leg(run_id: int, leg: str, request: LegInfo):
 
 
 @router.post("/uat-runs/{run_id}/legs/{leg}/finalize")
-async def finalize_leg(run_id: int, leg: str, request: LegInfo):
+async def finalize_leg(run_id: int, leg: str, request: LegInfo, background_tasks: BackgroundTasks):
     """Close a leg after its runner exits. Every case it owed gets a result."""
     db = get_db()
     run = await _run(db, run_id)
@@ -231,6 +279,8 @@ async def finalize_leg(run_id: int, leg: str, request: LegInfo):
         run = await uat_runs.finalize_leg(db, run, leg, request.model_dump())
     except RunRefused as e:
         raise _refused(e)
+    if run.status == "awaiting_review" and uat_video.sources(run.evidence_dir):
+        background_tasks.add_task(uat_video.prepare_for_review, run.id, run.evidence_dir)
     return await uat_runs.run_view(db, run)
 
 

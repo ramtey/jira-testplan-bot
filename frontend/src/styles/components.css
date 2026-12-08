@@ -772,3 +772,7 @@ textarea.inp { padding: var(--s-4); height: auto; min-height: 80px; resize: vert
 .uat-preview { white-space: pre-wrap; font-family: var(--font-mono); font-size: var(--t-xs); color: var(--fg-muted); margin: 0; max-height: 360px; overflow: auto; }
 .uat-actions { display: flex; gap: var(--s-3); align-items: center; flex-wrap: wrap; }
 .uat-media { display: flex; align-items: center; gap: 4px; }
+.uat-draft { border: 1px solid var(--line); border-radius: var(--r-sm); padding: var(--s-3) var(--s-4); }
+.uat-draft .uat-detail { white-space: pre-line; overflow-wrap: anywhere; color: var(--fg); }
+.uat-draft-steps { margin: 2px 0; padding-inline-start: 20px; font-size: var(--t-xs); }
+.uat-draft-links { display: flex; flex-wrap: wrap; gap: var(--s-3); }

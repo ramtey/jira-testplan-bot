@@ -102,8 +102,16 @@ def build_prompt(run: dict, leg: str, profile: dict) -> str:
         "   Each case carries the builds of the repos it exercises; do not check the build yourself.",
         "2. should_continue before each case; stop when it says so.",
         "3. record_case_result as soon as each case is known (evidence for passed/failed,",
-        "   a not_run code and detail otherwise). A refusal means nothing was recorded: fix and resend.",
-        "4. finish_run at the end; record every case it lists as missing, then call it again.",
+        "   a not_run code and detail otherwise). For a failure, describe what actually happened",
+        "   in the evidence text and report the observed environment and build when known.",
+        "   A refusal means nothing was recorded: fix and resend.",
+        "4. Record the happy-path walkthrough during the run using get_uat_run.video_walkthrough.chapters.",
+        "   Film the chapters assigned to this leg only. Use the existing recording wrappers.",
+        "   Save finished MP4 parts directly in evidence_dir as NN-walkthrough-<leg>.mp4,",
+        "   with NN the zero-padded plan chapter order. Keep defect reproductions separate.",
+        "   Show the flow at a pace a reviewer can follow and note where setup changes.",
+        "   When no chapter can run, record the reason in the run evidence.",
+        "5. finish_run at the end; record every case it lists as missing, then call it again.",
         "Do not mark progress any other way and do not write to the tracker.",
     ]
     return "\n".join(lines)

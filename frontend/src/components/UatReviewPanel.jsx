@@ -3,12 +3,12 @@
  *
  * Shows the ticket's latest UAT run. While it awaits review the reviewer can
  * override any case (recorded with them as actor), pick the next step and
- * Approve & post — the only path from a run to Jira. The comment preview is
+ * Approve & post. Filing a bug is a separate action. The comment preview is
  * the same formatter the backend posts with.
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { API_BASE_URL, getJiraTicketUrl } from '../config'
+import { API_BASE_URL, useJiraTicketUrl } from '../config'
 import { Alert, Btn, Chip, Coll, ErrNote, SectLbl } from './ui'
 import Icon from './Icon'
 import {
@@ -107,6 +107,73 @@ function CaseRow({ c, open, onOverride, busy }) {
   )
 }
 
+function JiraLink({ issueKey }) {
+  const url = useJiraTicketUrl(issueKey)
+  return url ? <a href={url} target="_blank" rel="noreferrer">{issueKey}</a> : issueKey
+}
+
+function BugDraft({ draft, busy, onFile }) {
+  const [confirming, setConfirming] = useState(false)
+  const candidates = draft.candidates || []
+  if (draft.state === 'duplicate_check_unavailable') {
+    return <Alert tone="warning" title={draft.title}>Jira duplicate check unavailable. Reload to retry.</Alert>
+  }
+  return (
+    <div className="uat-draft">
+      <strong className="uat-case-title">{draft.title}</strong>
+      <div className="uat-detail"><strong>Where</strong> {draft.where}</div>
+      <div className="uat-detail"><strong>Goal</strong> {draft.expected}</div>
+      <div className="uat-detail"><strong>Steps to reproduce</strong></div>
+      {draft.steps?.length
+        ? <ol className="uat-draft-steps">{draft.steps.map((step, i) => <li key={i}>{step}</li>)}</ol>
+        : <div className="uat-detail">Reproduction steps are missing from the plan.</div>}
+      <div className="uat-detail"><strong>Expected</strong> {draft.expected}</div>
+      <div className="uat-detail"><strong>Actual</strong> {draft.actual}</div>
+      <div className="uat-detail"><strong>Related ticket</strong> <JiraLink issueKey={draft.linked_ticket} /></div>
+      {draft.likely_cause && <div className="uat-detail"><strong>Possible cause from Bug Lens</strong> {draft.likely_cause}</div>}
+      {draft.evidence?.some((item) => item.url) && (
+        <div className="uat-detail uat-draft-links">
+          <strong>Evidence</strong>
+          {draft.evidence.map((item, i) => item.url && (
+            <a key={i} href={item.url.startsWith('/') ? `${API_BASE_URL}${item.url}` : item.url}
+              target="_blank" rel="noreferrer">{item.label}</a>
+          ))}
+        </div>
+      )}
+      {candidates.length > 0 && (
+        <div className="uat-detail">
+          <strong>{draft.known_duplicate ? 'Already reported' : 'Possible duplicates'}</strong>
+          <ul className="uat-draft-steps">{candidates.map((candidate) => (
+            <li key={candidate.key}><JiraLink issueKey={candidate.key} /> {candidate.summary}</li>
+          ))}</ul>
+        </div>
+      )}
+      {draft.jira_key && <div className="uat-detail">Filed as <JiraLink issueKey={draft.jira_key} />.</div>}
+      {['filing', 'filing_unknown'].includes(draft.state) && (
+        <div className="uat-detail">Filing started. Check Jira to confirm whether the bug was created.</div>
+      )}
+      {draft.can_file && (
+        <div className="uat-case-actions">
+          {confirming ? (
+            <>
+              <span className="uat-muted">
+                Confirm you have approval to file{candidates.length ? ' and reviewed the possible duplicates' : ''}.
+              </span>
+              <Btn variant="primary" size="sm" loading={busy} onClick={() => {
+                setConfirming(false)
+                onFile(draft.result_id, candidates.map((candidate) => candidate.key))
+              }}>Confirm filing</Btn>
+              <Btn variant="secondary" size="sm" disabled={busy} onClick={() => setConfirming(false)}>Cancel</Btn>
+            </>
+          ) : (
+            <Btn variant="secondary" size="sm" disabled={busy} onClick={() => setConfirming(true)}>File bug</Btn>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
 function Group({ title, tone, cases, open, onOverride, busy, defaultOpen }) {
   if (!cases.length) return null
   return (
@@ -156,6 +223,7 @@ export default function UatReviewPanel({ ticketKey }) {
 
   useEffect(() => { load() }, [load])
 
+  const jiraUrl = useJiraTicketUrl(view?.ticket_key)
   const groups = useMemo(() => (view ? groupCases(view) : null), [view])
   const step = nextStep === undefined ? view?.derived_next_step ?? null : nextStep
   const preview = useMemo(
@@ -187,13 +255,17 @@ export default function UatReviewPanel({ ticketKey }) {
 
   const onOverride = (caseId, status, note) => post('review/results', { case_id: caseId, status, note })
 
+  const onFile = (resultId, candidates) => post(`bug-drafts/${resultId}/file`, {
+    confirmed: true,
+    reviewed_candidates: candidates,
+  })
+
   const awaiting = view.status === 'awaiting_review'
   const tracker = view.tracker || {}
   const stale = !view.plan?.live
   const agentPasses = groups.passed.filter((c) => c.result?.actor?.kind === 'agent')
   const otherPasses = groups.passed.filter((c) => c.result?.actor?.kind !== 'agent')
   const flatten = (byCode) => Object.entries(byCode)
-  const jiraUrl = getJiraTicketUrl(view.ticket_key)
   const commentUrl = jiraUrl && tracker.comment_id ? `${jiraUrl}?focusedCommentId=${tracker.comment_id}` : null
   const denials = Object.values(view.permission_denials || {}).reduce((n, d) => n + d.length, 0)
 
@@ -267,17 +339,25 @@ export default function UatReviewPanel({ ticketKey }) {
 
         <div className="uat-media uat-muted">
           <Icon name="paperclip" size={12} />{' '}
-          {view.media?.published?.link
-            ? <a href={view.media.published.link} target="_blank" rel="noreferrer">Walkthrough video</a>
-            : view.media?.published?.attachment_id
-              ? `${view.media.published.name} attached to the ticket`
-              : view.media?.published?.error || view.media?.published?.too_large
-                ? `Video not posted: ${view.media.published.error || 'too large after shrinking'}`
-                : view.media?.video
-                  ? `${view.media.video.parts.length} recording(s) will be shrunk and ${view.media.video.host === 'drive_folder' ? 'linked from Google Drive' : 'attached'} on approval`
-                  : 'No walkthrough video in this run'}
+          {view.media?.published?.link || view.media?.video?.url
+            ? <a href={view.media.published?.link || `${API_BASE_URL}${view.media.video.url}`}
+                target="_blank" rel="noreferrer">Watch walkthrough video</a>
+            : view.media?.published?.attachment_id && jiraUrl
+              ? <a href={`${new URL(jiraUrl).origin}/secure/attachment/${view.media.published.attachment_id}/${encodeURIComponent(view.media.published.name)}`}
+                  target="_blank" rel="noreferrer">Watch walkthrough video</a>
+              : 'No walkthrough recording for this run'}
           {(view.media?.fail_frames || []).length > 0 && ` · ${view.media.fail_frames.length} failure frame(s)`}
         </div>
+
+        {view.bug_drafts?.length > 0 && (
+          <div className="uat-decision">
+            <SectLbl>Bug drafts</SectLbl>
+            {view.bug_drafts.map((draft) => (
+              <BugDraft key={draft.result_id} draft={draft} busy={busy} onFile={onFile} />
+            ))}
+          </div>
+        )}
+        {actionError && <Alert tone="danger" title="Action failed">{actionError}</Alert>}
 
         {awaiting && (
           <div className="uat-decision">
@@ -296,7 +376,6 @@ export default function UatReviewPanel({ ticketKey }) {
             <Coll icon="message" title="Comment preview" preview="exactly what will be posted">
               <pre className="uat-preview">{preview}</pre>
             </Coll>
-            {actionError && <Alert tone="danger" title="Not done">{actionError}</Alert>}
             {!rejecting ? (
               <div className="uat-actions">
                 <Btn variant="primary" icon="send" loading={busy} disabled={stale}
@@ -307,7 +386,7 @@ export default function UatReviewPanel({ ticketKey }) {
               </div>
             ) : (
               <div className="uat-actions">
-                <span className="uat-muted">Nothing is posted; the runner's results never count.</span>
+                <span className="uat-muted">Run results stay out of Jira and won’t count.</span>
                 <Btn variant="danger" loading={busy} onClick={() => post('reject', { notes })}>Reject run</Btn>
                 <Btn variant="ghost" onClick={() => setRejecting(false)}>Cancel</Btn>
               </div>
@@ -330,13 +409,12 @@ export default function UatReviewPanel({ ticketKey }) {
               action={<Btn variant="secondary" size="sm" icon="refresh" loading={busy}
                 onClick={() => post('approve', { next_step: null })}>Retry post</Btn>}>
               {tracker.error || 'The approval is recorded. Retry resumes from the step that failed.'}
-              {actionError && <div>{actionError}</div>}
             </Alert>
           )
         )}
         {view.status === 'rejected' && (
           <Alert tone="muted" title="Rejected">
-            Nothing was posted.{view.review?.notes ? ` Notes: ${view.review.notes}` : ''}
+            Run results were rejected.{view.review?.notes ? ` Notes: ${view.review.notes}` : ''}
           </Alert>
         )}
       </div>

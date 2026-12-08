@@ -2,8 +2,8 @@
 
 The runner leaves raw simulator or browser recordings in the run's evidence
 directory, often in parts and far over Jira's attachment cap (run 27 left
-46 MB + 177 MB). On approval the parts are joined and re-encoded with ffmpeg
-(~1 MB per 90 s), and the result is published to the host named by
+46 MB + 177 MB). The parts are joined and re-encoded with ffmpeg for review
+(~1 MB per 90 s). On approval the result is published to the host named by
 ``UAT_VIDEO_HOST``:
 
 * ``jira`` (default): attached to the ticket. Works on any machine, no setup.
@@ -29,9 +29,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import shutil
 import tempfile
 from pathlib import Path
+from weakref import WeakValueDictionary
 
 from ..attachment_types import MAX_ATTACHMENT_BYTES
 from ..config import settings
@@ -42,6 +44,7 @@ VIDEO_HOSTS = ("jira", "drive_folder")
 FINAL_NAME = "walkthrough-final.mp4"
 DRIVE_ID_XATTR = "com.google.drivefs.item-id#S"
 _FFMPEG_TIMEOUT_S = 600
+_PREPARE_LOCKS: WeakValueDictionary[Path, asyncio.Lock] = WeakValueDictionary()
 
 
 class VideoError(RuntimeError):
@@ -60,7 +63,9 @@ def sources(evidence_dir: str | None) -> list[Path]:
     root = Path(evidence_dir).expanduser()
     if not root.is_dir():
         return []
-    videos = sorted(p for p in root.glob("*.mp4") if "walkthrough" in p.name and p.name != FINAL_NAME)
+    videos = sorted(p for p in root.glob("*.mp4") if "walkthrough" in p.name and p.name != FINAL_NAME
+                    and "-bug-" not in p.name.lower() and "\n" not in p.name and "\r" not in p.name
+                    and not p.is_symlink() and p.is_file())
     narrated = [p for p in videos if "narrated" in p.name]
     return narrated[-1:] if narrated else videos
 
@@ -120,6 +125,11 @@ async def _run(*cmd: str, timeout: float) -> tuple[int, str]:
         proc.kill()
         await proc.wait()
         return -1, f"timed out after {timeout:.0f}s"
+    except asyncio.CancelledError:
+        if proc.returncode is None:
+            proc.kill()
+        await proc.wait()
+        raise
     return proc.returncode, (out + err).decode(errors="replace")
 
 
@@ -129,36 +139,53 @@ async def prepare(evidence_dir: str) -> Path:
     Reuses an existing output newer than every part, so a retried approval
     does not re-encode. Raises VideoError with ffmpeg's last lines on failure.
     """
-    parts = sources(evidence_dir)
+    root = Path(evidence_dir).expanduser().resolve()
+    lock = _PREPARE_LOCKS.setdefault(root, asyncio.Lock())
+    async with lock:
+        return await _prepare(root)
+
+
+async def prepare_for_review(run_id: int, evidence_dir: str) -> None:
+    try:
+        await prepare(evidence_dir)
+    except (VideoError, OSError) as exc:
+        logger.warning("UAT run %s: walkthrough unavailable: %s", run_id, exc)
+
+
+async def _prepare(root: Path) -> Path:
+    parts = sources(str(root))
     if not parts:
         raise VideoError("no walkthrough recording in the evidence folder")
-    root = parts[0].parent
     out = root / FINAL_NAME
-    if out.exists() and out.stat().st_mtime >= max(p.stat().st_mtime for p in parts):
+    if not out.is_symlink() and out.is_file() and out.stat().st_mtime >= max(p.stat().st_mtime for p in parts):
         return out
     ffmpeg = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
     if not Path(ffmpeg).exists():
         raise VideoError("ffmpeg is not installed on this machine")
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
         listing = Path(tmp) / "parts.txt"
-        listing.write_text("".join(f"file '{p.as_posix()}'\n" for p in parts))
+        escaped = [p.as_posix().replace("'", "'\\''") for p in parts]
+        listing.write_text("".join(f"file '{path}'\n" for path in escaped))
         partial = Path(tmp) / FINAL_NAME
         # The recipe from the screen-recording work: 30 fps, long side at most
         # 1280, H.264 CRF 28, a silent AAC track (simulator recordings have no
         # audio, and players treat a missing track inconsistently).
         scale = ("scale='if(gt(iw,ih),min(1280,iw),-2)':'if(gt(iw,ih),-2,min(1280,ih))',fps=30")
+        # Narrated cuts are already the single selected input. Preserve
+        # their narration; raw simulator/browser captures get silent AAC.
+        audio = ("-map", "0:a?") if "narrated" in parts[0].name else (
+            "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000", "-map", "1:a", "-shortest")
         code, log = await _run(
             ffmpeg, "-y", "-loglevel", "error",
             "-f", "concat", "-safe", "0", "-i", str(listing),
-            "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
-            "-map", "0:v", "-map", "1:a", "-shortest", "-vf", scale,
+            *audio, "-map", "0:v", "-vf", scale,
             "-c:v", "libx264", "-crf", "28", "-preset", "medium", "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "64k", "-movflags", "+faststart", str(partial),
             timeout=_FFMPEG_TIMEOUT_S)
         if code != 0 or not partial.exists() or partial.stat().st_size == 0:
             tail = " ".join(log.strip().splitlines()[-3:])[:300]
             raise VideoError(f"ffmpeg could not make the video: {tail or f'exit {code}'}")
-        shutil.move(str(partial), out)
+        os.replace(partial, out)
     return out
 
 

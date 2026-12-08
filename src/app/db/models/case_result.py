@@ -58,6 +58,8 @@ class CaseResult(DocumentBase):
     # runner saw it, so a review still reads right after the plan changes.
     leg: str | None = None
     case_title: str | None = None
+    observed_environment: str | None = None
+    observed_build: str | None = None
     flaky: bool = False
     attempts: int = 1
     started_at: str | None = None

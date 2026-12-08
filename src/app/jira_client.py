@@ -1945,6 +1945,39 @@ class JiraClient:
             "Authorization": f"Basic {self._auth_header}",
         }
 
+    async def search_open_bug_candidates(self, ticket_key: str, phrases: list[str]) -> list[dict]:
+        if not re.fullmatch(r"[A-Z][A-Z0-9_]*-\d+", ticket_key):
+            raise ValueError("Invalid source issue key")
+        clauses = [f'issue in linkedIssues("{ticket_key}")']
+        clauses.extend(f'text ~ "{phrase}"' for phrase in phrases)
+        jql = ('issuetype = Bug AND statusCategory != Done AND (' +
+               " OR ".join(clauses) + ") ORDER BY created DESC")
+        async with retrying_client(timeout=8) as client:
+            response = await client.post(
+                f"{self.base_url}/rest/api/3/search/jql", headers=self._headers(),
+                json={"jql": jql, "fields": ["summary"], "maxResults": 20})
+            response.raise_for_status()
+        return [{"key": issue["key"], "summary": issue["fields"]["summary"]}
+                for issue in response.json()["issues"]]
+
+    async def create_uat_bug(self, source_key: str, summary: str, description: str) -> str:
+        """Create a bug and its Relates link in one Jira request."""
+        fields = {
+            "project": {"key": source_key.split("-")[0]},
+            "issuetype": {"name": "Bug"},
+            "summary": summary,
+            "description": markdown_to_adf(description),
+            "assignee": None,
+        }
+        update = {"issuelinks": [{"add": {"type": {"name": "Relates"},
+                                          "outwardIssue": {"key": source_key}}}]}
+        # A lost response may mean Jira already created the issue.
+        async with retrying_client(timeout=25, transport=httpx.AsyncHTTPTransport()) as client:
+            response = await client.post(f"{self.base_url}/rest/api/3/issue", headers=self._headers(),
+                                         json={"fields": fields, "update": update})
+            response.raise_for_status()
+        return response.json()["key"]
+
     async def _get_development_info(
         self, issue_id: str, issue_key: str, *, enrich: bool = True
     ) -> tuple[DevelopmentInfo | None, bool]:

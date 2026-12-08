@@ -2,7 +2,7 @@
 
 A run awaiting review is read here as the reviewer needs it (``review_view``).
 The reviewer may record their own result for any case (``record_override``),
-then approves or rejects. Approval is the only path to the tracker: agent
+then approves or rejects. On approval, agent
 results start to count on the checklist, the walkthrough and ``FAIL-`` frames
 are attached, the results comment is written (one per ticket, edited in place),
 and the chosen workflow transition runs. Each of those steps is recorded on the
@@ -30,7 +30,7 @@ from ..db.models.case_result import CaseResult
 from ..db.models.uat_run import UatRun
 from ..jira_client import JiraClient
 from ..repositories import case_result_repository, plan_repository, uat_run_repository
-from . import uat_video
+from . import uat_bug_drafts, uat_video
 from .uat_runs import RunRefused, _live_run_plan, _record, latest_by_case, run_view
 
 logger = logging.getLogger(__name__)
@@ -76,6 +76,8 @@ def _media(run: UatRun) -> dict:
     """
     out: dict[str, Any] = {"video": uat_video.plan(run.evidence_dir),
                            "published": (run.tracker or {}).get("video"), "fail_frames": []}
+    if out["video"]:
+        out["video"]["url"] = f"/uat-runs/{run.id}/walkthrough"
     if not run.evidence_dir:
         return out
     root = Path(run.evidence_dir)
@@ -108,11 +110,14 @@ async def review_view(db: AsyncIOMotorDatabase, run: UatRun) -> dict:
     """The run as the review panel shows it, and as the formatter posts it."""
     out = await run_view(db, run)
     results = latest_by_case(await uat_run_repository.results_for_run(db, run.id))
+    drafts = []
     for case in out["cases"]:
         r = results.get(case["id"])
         if case["result"] is not None and r is not None:
             case["result"]["actor"] = _actor_view(r.actor)
             case["result"]["review_approved"] = r.review_approved
+            if r.status == "failed":
+                drafts.append(uat_bug_drafts.ensure_draft(db, run, case.copy(), r))
         case.pop("case", None)
     found = await plan_repository.get_plan_with_cases(db, plan_id=run.plan_id)
     body = None
@@ -132,6 +137,7 @@ async def review_view(db: AsyncIOMotorDatabase, run: UatRun) -> dict:
         "duration_s": duration_s,
         "permission_denials": {n: l.get("permission_denials") or [] for n, l in run.legs.items()},
         "media": _media(run),
+        "bug_drafts": await asyncio.gather(*drafts),
         "derived_next_step": derive_next_step(out["counts"]),
         "needs_person_codes": sorted(NEEDS_PERSON_CODES),
         "review": run.review,

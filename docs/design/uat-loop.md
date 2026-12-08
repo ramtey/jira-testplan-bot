@@ -84,8 +84,10 @@ reviewer approves.
    still live, build check, cost, duration, permission denials), failures with
    frame and video timestamp, agent passes with assertion and evidence, flaky
    passes badged, Not Run grouped by reason. Per-case overrides are recorded as
-   results with the reviewer as actor. **Approve & post** carries the derived
-   next step, editable.
+   results with the reviewer as actor. Failed cases get a stored bug draft
+   after a read-only Jira duplicate search. Filing from a draft requires its
+   own **File bug** confirmation. **Approve & post** carries the derived next
+   step, editable.
 6. **Tracker output — only after approval.** One results comment (own marker,
    single slot per ticket, edited in place on later runs): plan version, build,
    counts, failures with evidence names, "still needs a person", next step, and
@@ -193,9 +195,10 @@ tester's own passes. The human actor is the `users` row named by
 6. Deploy-state sources must cover every repo a runner profile tests before
    unattended runs; a repo without one is marked "build: UI gate only" on its
    cases.
-7. The walkthrough is published on approval: the runner's recordings are
-   joined and shrunk with ffmpeg (~1 MB per minute), then sent to the host
-   `UAT_VIDEO_HOST` names (see "Walkthrough video hosting" below). Changed
+7. The runner's walkthrough recordings are joined and shrunk with ffmpeg
+   (~1 MB per minute) for playback in the review panel. Approval publishes
+   the file to the host `UAT_VIDEO_HOST` names (see "Walkthrough video hosting"
+   below). Changed
    2026-11-10 from "attached to the tracker": run 27's raw recordings were
    223 MB, far over the attachment cap, so the video silently became a line
    of text.

@@ -140,7 +140,7 @@ _EVIDENCE_SCHEMA = {
     "items": {
         "type": "object",
         "properties": {
-            "kind": {"type": "string", "enum": ["assertion", "screenshot", "video_ts", "unit_test", "http"]},
+            "kind": {"type": "string", "enum": ["assertion", "screenshot", "video_ts", "unit_test", "http", "log"]},
             "ref": {"type": "string", "description": "File path under the evidence dir, timestamp, or http evidence ref"},
             "at_s": {"type": "number", "description": "Seconds into the walkthrough video"},
             "text": {"type": "string", "description": "What was observed, in one sentence"},
@@ -193,6 +193,8 @@ async def list_tools() -> list[Tool]:
                         "type": "object",
                         "properties": {"code": {"type": "string"}, "detail": {"type": "string"}},
                     },
+                    "observed_environment": {"type": "string", "description": "Environment actually tested (when known)"},
+                    "observed_build": {"type": "string", "description": "Build or app version actually observed (when known)"},
                     "flaky": {"type": "boolean", "description": "Passed only on a retry"},
                     "attempts": {"type": "integer"},
                     "started_at": {"type": "string"},
@@ -322,7 +324,7 @@ async def _get_case(env: dict, case_id: str) -> dict:
 
 async def _record(env: dict, args: dict) -> dict:
     payload = {k: args.get(k) for k in ("case_id", "status", "not_run", "flaky", "attempts",
-                                        "started_at", "finished_at") if args.get(k) is not None}
+                                        "started_at", "finished_at", "observed_environment", "observed_build") if args.get(k) is not None}
     payload["evidence"] = args.get("evidence") or []
     payload["client_id"] = str(uuid.uuid4())
     entry = {"type": "result", "client_id": payload["client_id"], "payload": payload, "at": _now()}

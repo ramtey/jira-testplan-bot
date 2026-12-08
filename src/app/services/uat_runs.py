@@ -51,7 +51,7 @@ QUEUE_CLAIMS = "uat_queue_claims"
 QUEUE_LEASE_SECONDS = 180
 QUEUE_WORK_TIMEOUT_SECONDS = 120
 
-EVIDENCE_KINDS = frozenset({"assertion", "screenshot", "video_ts", "unit_test", "http"})
+EVIDENCE_KINDS = frozenset({"assertion", "screenshot", "video_ts", "unit_test", "http", "log"})
 
 
 class RunRefused(Exception):
@@ -462,7 +462,8 @@ async def route_round(db: AsyncIOMotorDatabase, run: UatRun, *, ticket: dict | N
     run.issue_type = run.issue_type or ticket["issue_type"]
     run.builds = ticket["builds"]
     run.ticket_snapshot = {**(run.ticket_snapshot or {}), "pr_count": ticket["pr_count"],
-                           "status": (run.ticket_snapshot or {}).get("status") or ticket["status"]}
+                           "status": (run.ticket_snapshot or {}).get("status") or ticket["status"],
+                           "environment": settings.uat_test_env}
     for cid in routing:
         run.routing.setdefault(cid, routing[cid])
     pending: set[str] = set()
@@ -504,11 +505,27 @@ async def route_round(db: AsyncIOMotorDatabase, run: UatRun, *, ticket: dict | N
 
 async def _record(db, run: UatRun, *, case_id: str, status: str, actor: dict, source: str,
                   **extra: Any) -> CaseResult:
-    return await case_result_repository.record(
+    result = await case_result_repository.record(
         db, progress_key=run.progress_key, plan_id=run.plan_id, case_id=case_id,
         status=status, actor=actor, source=source, run_id=run.id,
         case_title=(run.routing.get(case_id) or {}).get("title"), **extra,
     )
+    if status == "failed":
+        from .uat_bug_drafts import ensure_draft
+
+        try:
+            found = await plan_repository.get_plan_with_cases(db, plan_id=run.plan_id)
+            cases = progress_key_service.cases_by_id(found[0].body) if found else []
+            case = next((c for c in cases if c["id"] == case_id), {})
+            route = run.routing.get(case_id) or {}
+            await ensure_draft(db, run, {
+                **case, "surface": route.get("surface"),
+                "builds": [b for b in run.builds if b["repo"] in (route.get("repos") or [])],
+            }, result)
+        except Exception:
+            # The result is already durable. Review can retry draft generation.
+            logger.exception("UAT run %s: could not draft bug for result %s", run.id, result.id)
+    return result
 
 
 def _check_evidence(evidence: Any) -> list[dict]:
@@ -566,6 +583,7 @@ async def record_result(db: AsyncIOMotorDatabase, run: UatRun, *, leg: str, payl
             not_run=not_run, evidence=evidence, leg=leg, client_id=client_id,
             flaky=bool(payload.get("flaky")), attempts=int(payload.get("attempts") or 1),
             started_at=payload.get("started_at"), finished_at=payload.get("finished_at"),
+            observed_environment=payload.get("observed_environment"), observed_build=payload.get("observed_build"),
         )
     except Exception as e:
         # The unique index on client_id: a replay raced the original write.
@@ -670,7 +688,15 @@ async def run_view(db: AsyncIOMotorDatabase, run: UatRun, *, leg: str | None = N
     if leg:
         out["leg"] = leg
         out["how_to_see_it"] = (body or {}).get("how_to_see_it") if isinstance(body, dict) else None
-        out["video_walkthrough"] = video_walkthrough.walkthrough_from_plan_body(body)
+        walkthrough = video_walkthrough.walkthrough_from_plan_body(body)
+        out["video_walkthrough"] = {
+            **walkthrough,
+            "chapters": [
+                {**chapter, "order": order}
+                for order, chapter in enumerate(walkthrough["chapters"], 1)
+                if chapter["case_id"] in owed
+            ],
+        }
         # Results this leg still owes. finish_run refuses to call it done while
         # any remain; finalize fills them as run_aborted.
         out["missing"] = owed
