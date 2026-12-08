@@ -15,6 +15,12 @@ from src.app.services import auto_post
 PLAN = {"plan_id": 7, "happy_path": [{"title": "t"}]}
 
 
+def _queue_on(monkeypatch, on=True):
+    monkeypatch.setattr(settings, "auto_post_status", "In Testing")
+    monkeypatch.setattr(settings, "watch_status", "Ready to Test")
+    monkeypatch.setattr(settings, "auto_post_on_queue", on)
+
+
 def _jira(status="In Testing", error=None):
     jira = MagicMock()
     jira.get_issue_status = AsyncMock(return_value=status, side_effect=error)
@@ -39,37 +45,54 @@ async def test_queues_the_post_on_a_ticket_in_testing(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_a_ticket_not_in_testing_is_left_alone_but_logged(monkeypatch):
-    monkeypatch.setattr(settings, "auto_post_status", "In Testing")
+@pytest.mark.parametrize(("queue_on", "status"), [(False, "Ready to Test"), (True, "In Progress")])
+async def test_a_ticket_not_in_testing_is_left_alone_but_logged(monkeypatch, caplog, queue_on, status):
+    _queue_on(monkeypatch, on=queue_on)
+    caplog.set_level("INFO", logger=auto_post.logger.name)
     with patch.object(auto_post.auto_post_repository, "add_event", AsyncMock()) as add, \
          patch.object(auto_post, "get_db"):
-        out, tasks = await _queue(status="Ready to Test")
+        out, tasks = await _queue(status=status)
     assert out is None and tasks == []
+    add.assert_awaited_once()
     event = add.await_args.kwargs["event"]
     assert add.await_args.kwargs["ticket_key"] == "SK-1"
+    assert event["action"] == auto_post.SKIPPED
     assert event["reason"] == auto_post.SKIP_NOT_IN_TESTING
     assert event["trigger"] == auto_post.TRIGGER_GENERATE
     assert event["plan_id"] == 7
-    assert "Ready to Test" in event["detail"]
+    assert f"ticket is in {status}" in event["detail"]
+    assert f"auto-post: SK-1 not queued; it is in {status}" in caplog.messages
 
 
 @pytest.mark.asyncio
-async def test_a_failed_history_write_still_returns(monkeypatch):
-    monkeypatch.setattr(settings, "auto_post_status", "In Testing")
-    with patch.object(auto_post.auto_post_repository, "add_event", AsyncMock(side_effect=RuntimeError("db down"))), \
+@pytest.mark.parametrize(("queue_on", "status"), [(False, "Ready to Test"), (True, "In Progress")])
+async def test_a_failed_history_write_still_returns(monkeypatch, caplog, queue_on, status):
+    _queue_on(monkeypatch, on=queue_on)
+    failed_write = AsyncMock(side_effect=RuntimeError("db down"))
+    with patch.object(auto_post.auto_post_repository, "add_event", failed_write), \
          patch.object(auto_post, "get_db"):
-        out, tasks = await _queue(status="Ready to Test")
+        out, tasks = await _queue(status=status)
     assert out is None and tasks == []
+    failed_write.assert_awaited_once()
+    assert "auto-post: could not log the waiting plan on SK-1" in caplog.messages
 
 
 @pytest.mark.asyncio
-async def test_a_watcher_plan_waiting_for_testing_is_logged(monkeypatch):
-    monkeypatch.setattr(settings, "auto_post_status", "In Testing")
-    with patch.object(auto_post, "JiraClient", return_value=_jira(status="Ready To Test")), \
+@pytest.mark.parametrize(("queue_on", "status"), [(False, "Ready To Test"), (True, "In Progress")])
+async def test_a_watcher_plan_waiting_for_testing_is_logged(monkeypatch, queue_on, status):
+    _queue_on(monkeypatch, on=queue_on)
+    with patch.object(auto_post, "JiraClient", return_value=_jira(status=status)), \
+         patch.object(auto_post, "auto_post_own_plan", AsyncMock()) as post, \
          patch.object(auto_post.auto_post_repository, "add_event", AsyncMock()) as add, \
          patch.object(auto_post, "get_db"):
-        await auto_post.note_watcher_plan("sk-1", PLAN)
-    assert add.await_args.kwargs["event"]["trigger"] == auto_post.TRIGGER_WATCHER
+        assert await auto_post.note_watcher_plan("sk-1", PLAN) is None
+    post.assert_not_awaited()
+    add.assert_awaited_once()
+    event = add.await_args.kwargs["event"]
+    assert event["action"] == auto_post.SKIPPED
+    assert event["reason"] == auto_post.SKIP_NOT_IN_TESTING
+    assert event["trigger"] == auto_post.TRIGGER_WATCHER
+    assert f"ticket is in {status}" in event["detail"]
 
 
 @pytest.mark.asyncio
@@ -125,12 +148,6 @@ def test_a_batch_plan_from_the_key_door_is_never_queued():
 
 
 # --- AUTO_POST_ON_QUEUE: the watcher posts what it generated -----------------
-
-
-def _queue_on(monkeypatch, on=True):
-    monkeypatch.setattr(settings, "auto_post_status", "In Testing")
-    monkeypatch.setattr(settings, "watch_status", "Ready to Test")
-    monkeypatch.setattr(settings, "auto_post_on_queue", on)
 
 
 @pytest.mark.asyncio
