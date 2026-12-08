@@ -81,6 +81,7 @@ function CaseRow({ c, open, onOverride, busy }) {
       </div>
       {r?.not_run?.detail && <div className="uat-detail">{r.not_run.detail}</div>}
       <Evidence result={r} />
+      {r?.draft_note && <div className="uat-detail">{r.draft_note}</div>}
       {open && (
         <div className="uat-case-actions">
           {!failing ? (
@@ -124,12 +125,18 @@ function BugDraft({ draft, busy, onFile }) {
       <div className="uat-detail"><strong>Where</strong> {draft.where}</div>
       <div className="uat-detail"><strong>Goal</strong> {draft.expected}</div>
       <div className="uat-detail"><strong>Steps to reproduce</strong></div>
-      {draft.steps?.length
-        ? <ol className="uat-draft-steps">{draft.steps.map((step, i) => <li key={i}>{step}</li>)}</ol>
-        : <div className="uat-detail">Reproduction steps are missing from the plan.</div>}
+      <ol className="uat-draft-steps">{draft.steps.map((step, i) => <li key={i}>{step}</li>)}</ol>
       <div className="uat-detail"><strong>Expected</strong> {draft.expected}</div>
       <div className="uat-detail"><strong>Actual</strong> {draft.actual}</div>
       <div className="uat-detail"><strong>Related ticket</strong> <JiraLink issueKey={draft.linked_ticket} /></div>
+      {draft.cases?.length > 0 && (
+        <div className="uat-detail">
+          <strong>Failed cases</strong>
+          <ul className="uat-draft-steps">{draft.cases.map((c) => (
+            <li key={c.id}>{c.title} <span className="uat-muted uat-mono">{c.id}</span></li>
+          ))}</ul>
+        </div>
+      )}
       {draft.likely_cause && <div className="uat-detail"><strong>Possible cause from Bug Lens</strong> {draft.likely_cause}</div>}
       {draft.evidence?.some((item) => item.url) && (
         <div className="uat-detail uat-draft-links">
@@ -152,6 +159,7 @@ function BugDraft({ draft, busy, onFile }) {
       {['filing', 'filing_unknown'].includes(draft.state) && (
         <div className="uat-detail">Filing started. Check Jira to confirm whether the bug was created.</div>
       )}
+      {draft.filing_disabled_reason && <div className="uat-detail">{draft.filing_disabled_reason}</div>}
       {draft.can_file && (
         <div className="uat-case-actions">
           {confirming ? (

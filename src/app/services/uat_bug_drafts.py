@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -12,6 +13,7 @@ import httpx
 from pymongo import ReturnDocument
 
 from ..db.base import utcnow
+from ..db.models.case_result import CaseResult
 from ..jira_client import JiraClient
 from ..repositories import bug_analysis_repository, uat_run_repository
 
@@ -25,8 +27,7 @@ _PLATFORMS = {"mobile": "App", "ios": "iOS", "android": "Android", "web": "Web",
               "backend_http": "API", "cli": "CLI"}
 
 
-def evidence_file(evidence_dir: str | None, ref: str) -> Path | None:
-    """Only serve media and logs recorded inside this run's evidence folder."""
+def _evidence_path(evidence_dir: str | None, ref: str) -> Path | None:
     if not evidence_dir or not ref or "\x00" in ref:
         return None
     root = Path(evidence_dir).resolve()
@@ -34,9 +35,15 @@ def evidence_file(evidence_dir: str | None, ref: str) -> Path | None:
         path = (root / ref).resolve()
     except (OSError, RuntimeError):
         return None
-    if path.is_relative_to(root) and path.suffix.lower() in _EVIDENCE_TYPES and path.is_file():
+    if path.is_relative_to(root) and path.suffix.lower() in _EVIDENCE_TYPES:
         return path
     return None
+
+
+def evidence_file(evidence_dir: str | None, ref: str) -> Path | None:
+    """Only serve media and logs recorded inside this run's evidence folder."""
+    path = _evidence_path(evidence_dir, ref)
+    return path if path is not None and path.is_file() else None
 
 
 def evidence_type(path: Path) -> str:
@@ -65,14 +72,14 @@ def _evidence(run, result) -> list[dict]:
     return items
 
 
-def _details(run, case, result, analysis) -> dict:
+def _details(run, case, result) -> dict:
     item = case.get("case")
     plan_case = item if isinstance(item, dict) else {}
     surface = (case.get("surface") or "").lower()
     platform = _PLATFORMS.get(surface, surface or "Platform not recorded")
     case_title = case.get("title") or result.case_id
     actual = "\n".join(dict.fromkeys(str(e["text"]).strip() for e in result.evidence if e.get("text")))
-    symptom = " ".join(actual.split())[:160] or f"{case_title} failed"
+    symptom = " ".join(actual.split())[:160] or case_title
     evidence = _evidence(run, result)
     builds = case.get("builds") or []
     environments = sorted({b["env"] for b in builds if b.get("env")})
@@ -84,31 +91,102 @@ def _details(run, case, result, analysis) -> dict:
     for build in builds:
         deployed = build.get("deployed_commit")
         where += f"\n{build['repo']} · {deployed or 'Deployed build not verified'}"
-    expected = plan_case.get("expected") or "Expected result was not recorded in the plan."
+    expected = plan_case.get("expected")
     steps = plan_case.get("steps")
-    steps = [str(step) for step in steps] if isinstance(steps, list) else []
+    steps = [step.strip() for step in steps if isinstance(step, str) and step.strip()] if isinstance(steps, list) else []
     preconditions = plan_case.get("preconditions")
     return {
         "title": f"[{run.ticket_key.split('-')[0]} · {platform}] {symptom}"[:255],
         "case_title": case_title,
         "where": where,
-        "expected": expected,
-        "actual": actual or "The case failed. See the recorded evidence for the observed result.",
-        "steps": ([preconditions] if preconditions else []) + steps,
+        "expected": expected.strip() if isinstance(expected, str) else "",
+        "actual": actual.strip(),
+        "steps": ([preconditions.strip()] if isinstance(preconditions, str) and preconditions.strip() and steps else []) + steps,
         "linked_ticket": run.ticket_key,
-        "likely_cause": (analysis or {}).get("regression_introduced_by"),
         "evidence": evidence,
     }
 
 
 def _draft_view(draft: dict, run) -> dict:
+    if draft.get("known_duplicate"):
+        reason = "An open Jira bug already has this title."
+    elif run.dry_run:
+        reason = "Filing is disabled for dry runs."
+    elif run.status not in FILEABLE_STATUSES:
+        reason = "Filing is available once the run is ready for review or approved."
+    else:
+        reason = None
+    state = draft["state"]
     return {
-        **{k: v for k, v in draft.items() if k != "_id"},
+        **{k: v for k, v in draft.items() if k not in ("_id", "failure_keys")},
         "result_id": draft["_id"],
-        "can_file": (draft["state"] == "draft" and run.status in FILEABLE_STATUSES
-                     and not run.dry_run and bool(draft["steps"])
-                     and not draft.get("known_duplicate")),
+        "can_file": state == "draft" and not reason,
+        "filing_disabled_reason": reason if state == "draft" else None,
     }
+
+
+@dataclass
+class FailureGroup:
+    keys: set[str] = field(default_factory=set)
+    cases: list[tuple[CaseResult, dict]] = field(default_factory=list)
+
+    @property
+    def primary(self) -> tuple[CaseResult, dict] | None:
+        return next(((result, details) for result, details in self.cases
+                     if details["steps"] and details["expected"] and details["actual"]), None)
+
+
+def _failure_keys(run, result) -> set[str]:
+    keys = {f"result:{result.id}"}
+    if result.failure_group and result.failure_group.strip() and result.source == "runner":
+        # Explicit, run-scoped labels let a runner link different reproductions.
+        keys.add(f"group:{result.failure_group.strip().casefold()}")
+    for item in result.evidence:
+        ref = item.get("ref")
+        path = _evidence_path(run.evidence_dir, ref) if isinstance(ref, str) else None
+        if path and item["kind"] == "screenshot" and "preflight" not in path.name.casefold():
+            keys.add(f"frame:{path.relative_to(Path(run.evidence_dir).resolve())}")
+        elif path and item["kind"] == "video_ts" and item.get("at_s") is not None:
+            keys.add(f"video:{path.relative_to(Path(run.evidence_dir).resolve())}#{item['at_s']}")
+    return keys
+
+
+def _group_failures(run, cases: list[dict], results: list[CaseResult], previous: list[dict]) -> list[FailureGroup]:
+    # A runner may replace early evidence with a clearer screenshot later.
+    # Retain its consecutive failed attempts as links. A pass or a manual
+    # override starts a new history for that case.
+    histories = {}
+    for r in results:
+        if r.status != "failed":
+            histories.pop(r.case_id, None)
+            continue
+        prior = histories.get(r.case_id, [])
+        if (not prior or r.source != "runner" or prior[-1].source != "runner"
+                or r.failure_group != prior[-1].failure_group):
+            prior = []
+        histories[r.case_id] = [*prior, r]
+
+    existing_keys = [set(d.get("failure_keys") or []) for d in previous if d["state"] != "merged"]
+    groups: list[FailureGroup] = []
+    for case in cases:
+        history = histories.get(case["id"])
+        if not history:
+            continue
+        keys = set().union(*(_failure_keys(run, r) for r in history))
+        latest = history[-1]
+        details = _details(run, case, latest)
+        for known in existing_keys:
+            if known & keys:
+                keys.update(known)
+        matching = [group for group in groups if group.keys & keys]
+        merged = FailureGroup(keys=keys, cases=[(latest, details)])
+        for group in matching:
+            merged.keys.update(group.keys)
+            merged.cases.extend(group.cases)
+            groups.remove(group)
+        merged.cases.sort(key=lambda member: member[0].id)
+        groups.append(merged)
+    return groups
 
 
 def _same_title(left: str, right: str) -> bool:
@@ -127,35 +205,84 @@ async def _duplicates(jira, details: dict) -> list[dict]:
     return await jira.search_open_bug_candidates(details["linked_ticket"], phrases)
 
 
-async def ensure_draft(db, run, case: dict, result, *, jira=None) -> dict:
-    """Find candidates before inserting once, keyed to the immutable result."""
+async def _sync_group(db, run, group: FailureGroup, previous: list[dict], jira) -> dict | None:
+    primary = group.primary
+    if primary is None:
+        return None
+    result, details = primary
+    # Reuse earlier drafts, including result-keyed records from before grouping.
+    # A claimed or filed draft wins even if another case now supplies the details.
+    matches = [d for d in previous if d["state"] != "merged"
+               and (f"result:{d['_id']}" in group.keys or group.keys.intersection(d.get("failure_keys") or []))]
+    current = min(matches, key=lambda d: (d["state"] not in ("filed", "filing", "filing_unknown"), d["_id"]),
+                  default=None)
     collection = db[COLLECTION]
-    current = await collection.find_one({"_id": result.id})
-    if current:
-        return _draft_view(current, run)
-    analysis = await bug_analysis_repository.find_latest_for_ticket(db, ticket_key=run.ticket_key)
-    details = _details(run, case, result, analysis)
+    draft_id = current["_id"] if current else result.id
+    linked_cases = [{"id": member.case_id, "title": entry["case_title"]} for member, entry in group.cases]
+    evidence = list(details["evidence"])
+    labels = {item["label"] for item in evidence if item["url"]}
+    for _, entry in group.cases:
+        for item in entry["evidence"]:
+            if item["url"] and item["label"] not in labels:
+                evidence.append(item)
+                labels.add(item["label"])
+    details = {**details, "case_id": result.case_id, "cases": linked_cases,
+               "evidence": evidence, "run_id": run.id}
+    on_insert = {}
+    if current is None or (current["state"] == "draft" and current.get("title") != details["title"]):
+        try:
+            candidates = await asyncio.wait_for(_duplicates(jira, details), timeout=8)
+        except (httpx.HTTPError, ValueError, KeyError, TimeoutError) as exc:
+            logger.warning("UAT run %s: duplicate search unavailable (%s)", run.id, type(exc).__name__)
+            return {"result_id": draft_id, "title": details["title"], "cases": linked_cases,
+                    "state": "duplicate_check_unavailable", "can_file": False}
+        details["candidates"] = candidates
+        details["known_duplicate"] = next(
+            (m["key"] for m in candidates if _same_title(m["summary"], details["title"])), None)
+        if current is None:
+            analysis = await bug_analysis_repository.find_latest_for_ticket(db, ticket_key=run.ticket_key)
+            on_insert = {"state": "draft", "likely_cause": (analysis or {}).get("regression_introduced_by")}
+    # Retain the evidence identities after an override removes one of the
+    # member results. It cannot make a filed failure eligible again.
+    update = {"$set": details, "$addToSet": {"failure_keys": {"$each": sorted(group.keys)}}}
+    if on_insert:
+        update["$setOnInsert"] = on_insert
+    saved = await collection.find_one_and_update(
+        {"_id": draft_id}, update, upsert=current is None, return_document=ReturnDocument.AFTER)
+    merged_ids = [d["_id"] for d in matches if d["_id"] != draft_id and d["state"] == "draft"]
+    if merged_ids:
+        await collection.update_many({"_id": {"$in": merged_ids}, "state": "draft"},
+                                     {"$set": {"state": "merged", "merged_into": draft_id}})
+    return _draft_view(saved, run)
+
+
+async def sync_run_drafts(db, run, cases: list[dict], results: list[CaseResult], *, jira=None) -> tuple[list[dict], dict]:
+    if not any(r.status == "failed" for r in results):
+        return [], {}
+    previous = await db[COLLECTION].find({"run_id": run.id}).to_list(length=None)
+    groups = _group_failures(run, cases, results, previous)
     client = jira if jira is not None else JiraClient()
-    try:
-        matches = await asyncio.wait_for(_duplicates(client, details), timeout=8)
-    except (httpx.HTTPError, ValueError, KeyError, TimeoutError) as exc:
-        logger.warning("UAT run %s: duplicate search unavailable (%s)", run.id, type(exc).__name__)
-        return {"case_id": result.case_id, "result_id": result.id, "title": details["title"],
-                "state": "duplicate_check_unavailable", "can_file": False}
-    draft = {
-        **details, "run_id": run.id, "case_id": result.case_id, "state": "draft",
-        "candidates": matches,
-        "known_duplicate": next((m["key"] for m in matches if _same_title(m["summary"], details["title"])), None),
-    }
-    current = await collection.find_one_and_update(
-        {"_id": result.id}, {"$setOnInsert": draft}, upsert=True, return_document=ReturnDocument.AFTER)
-    return _draft_view(current, run)
+    drafts = await asyncio.gather(*(_sync_group(db, run, group, previous, client) for group in groups))
+    case_notes = {}
+    for group, draft in zip(groups, drafts):
+        for result, details in group.cases:
+            missing = [label for key, label in (("steps", "reproduction steps"), ("expected", "expected result"),
+                                                ("actual", "observed result")) if not details[key]]
+            if missing:
+                note = f"Needs details · Missing {', '.join(missing)}."
+                if draft and draft["state"] != "duplicate_check_unavailable":
+                    note += " This failure is included in the shared draft."
+                case_notes[result.case_id] = note
+    return [d for d in drafts if d], case_notes
 
 
 def _description(draft: dict, jira_url: str) -> str:
     source = draft["linked_ticket"]
     steps = "\n".join(f"{i}. {step}" for i, step in enumerate(draft["steps"], 1))
     notes = [f"* Found while testing [{source}]({jira_url}/browse/{source})."]
+    covered = draft.get("cases") or []
+    if len(covered) > 1:
+        notes.append("* Failed cases: " + "; ".join(case["title"] for case in covered))
     if draft.get("likely_cause"):
         notes.append(f"* Possible cause from Bug Lens: {draft['likely_cause']}")
     for item in draft["evidence"]:
@@ -171,7 +298,7 @@ def _description(draft: dict, jira_url: str) -> str:
 
 async def file_bug(db, run, result_id: int, *, reviewed_candidates: list[str], jira=None) -> None:
     """File exactly once per failure. An ambiguous Jira response needs human verification."""
-    from .uat_runs import RunRefused, latest_by_case
+    from .uat_runs import RunRefused, run_view
 
     collection = db[COLLECTION]
     draft = await collection.find_one({"_id": result_id, "run_id": run.id})
@@ -179,11 +306,14 @@ async def file_bug(db, run, result_id: int, *, reviewed_candidates: list[str], j
         raise RunRefused("draft_not_found", "No such draft in this run.", status=404)
     if draft["state"] == "filed":
         return
-    latest = latest_by_case(await uat_run_repository.results_for_run(db, run.id))
-    result = latest.get(draft["case_id"])
-    if not _draft_view(draft, run)["can_file"] or result is None or result.id != result_id:
-        raise RunRefused("draft_not_fileable", "This draft is no longer available to file. Reload the run.")
     client = jira if jira is not None else JiraClient()
+    view = await run_view(db, run)
+    results = await uat_run_repository.results_for_run(db, run.id)
+    drafts, _ = await sync_run_drafts(db, run, view["cases"], results, jira=client)
+    eligible = next((d for d in drafts if d["result_id"] == result_id and d["can_file"]), None)
+    if eligible is None:
+        raise RunRefused("draft_not_fileable", "This failure needs details or belongs to another draft. Reload the run.")
+    draft = eligible
     try:
         matches = await asyncio.wait_for(_duplicates(client, draft), timeout=8)
     except (httpx.HTTPError, ValueError, KeyError, TimeoutError):

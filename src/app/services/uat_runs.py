@@ -511,17 +511,12 @@ async def _record(db, run: UatRun, *, case_id: str, status: str, actor: dict, so
         case_title=(run.routing.get(case_id) or {}).get("title"), **extra,
     )
     if status == "failed":
-        from .uat_bug_drafts import ensure_draft
+        from .uat_bug_drafts import sync_run_drafts
 
         try:
-            found = await plan_repository.get_plan_with_cases(db, plan_id=run.plan_id)
-            cases = progress_key_service.cases_by_id(found[0].body) if found else []
-            case = next((c for c in cases if c["id"] == case_id), {})
-            route = run.routing.get(case_id) or {}
-            await ensure_draft(db, run, {
-                **case, "surface": route.get("surface"),
-                "builds": [b for b in run.builds if b["repo"] in (route.get("repos") or [])],
-            }, result)
+            view = await run_view(db, run)
+            results = await uat_run_repository.results_for_run(db, run.id)
+            await sync_run_drafts(db, run, view["cases"], results)
         except Exception:
             # The result is already durable. Review can retry draft generation.
             logger.exception("UAT run %s: could not draft bug for result %s", run.id, result.id)
@@ -584,6 +579,7 @@ async def record_result(db: AsyncIOMotorDatabase, run: UatRun, *, leg: str, payl
             flaky=bool(payload.get("flaky")), attempts=int(payload.get("attempts") or 1),
             started_at=payload.get("started_at"), finished_at=payload.get("finished_at"),
             observed_environment=payload.get("observed_environment"), observed_build=payload.get("observed_build"),
+            failure_group=payload.get("failure_group"),
         )
     except Exception as e:
         # The unique index on client_id: a replay raced the original write.

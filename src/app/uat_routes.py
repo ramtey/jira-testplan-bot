@@ -11,7 +11,7 @@ from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .db.mongo import get_db
 from .repositories import uat_run_repository
@@ -39,6 +39,7 @@ class RunnerResultRequest(BaseModel):
     client_id: str | None = None
     observed_environment: str | None = None
     observed_build: str | None = None
+    failure_group: str | None = Field(default=None, max_length=120)
     flaky: bool = False
     attempts: int = 1
     started_at: str | None = None

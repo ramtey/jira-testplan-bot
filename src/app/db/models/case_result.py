@@ -60,6 +60,7 @@ class CaseResult(DocumentBase):
     case_title: str | None = None
     observed_environment: str | None = None
     observed_build: str | None = None
+    failure_group: str | None = None
     flaky: bool = False
     attempts: int = 1
     started_at: str | None = None

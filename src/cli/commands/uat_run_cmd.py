@@ -104,6 +104,7 @@ def build_prompt(run: dict, leg: str, profile: dict) -> str:
         "3. record_case_result as soon as each case is known (evidence for passed/failed,",
         "   a not_run code and detail otherwise). For a failure, describe what actually happened",
         "   in the evidence text and report the observed environment and build when known.",
+        "   Reuse the same failure_group label only for cases that reproduce the same bug.",
         "   A refusal means nothing was recorded: fix and resend.",
         "4. Record the happy-path walkthrough during the run using get_uat_run.video_walkthrough.chapters.",
         "   Film the chapters assigned to this leg only. Use the existing recording wrappers.",

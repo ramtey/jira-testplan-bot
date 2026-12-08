@@ -109,15 +109,16 @@ def _actor_view(actor: dict | None) -> dict:
 async def review_view(db: AsyncIOMotorDatabase, run: UatRun) -> dict:
     """The run as the review panel shows it, and as the formatter posts it."""
     out = await run_view(db, run)
-    results = latest_by_case(await uat_run_repository.results_for_run(db, run.id))
-    drafts = []
+    history = await uat_run_repository.results_for_run(db, run.id)
+    results = latest_by_case(history)
+    drafts, failure_notes = await uat_bug_drafts.sync_run_drafts(db, run, out["cases"], history)
     for case in out["cases"]:
         r = results.get(case["id"])
         if case["result"] is not None and r is not None:
             case["result"]["actor"] = _actor_view(r.actor)
             case["result"]["review_approved"] = r.review_approved
-            if r.status == "failed":
-                drafts.append(uat_bug_drafts.ensure_draft(db, run, case.copy(), r))
+            if case["id"] in failure_notes:
+                case["result"]["draft_note"] = failure_notes[case["id"]]
         case.pop("case", None)
     found = await plan_repository.get_plan_with_cases(db, plan_id=run.plan_id)
     body = None
@@ -137,7 +138,7 @@ async def review_view(db: AsyncIOMotorDatabase, run: UatRun) -> dict:
         "duration_s": duration_s,
         "permission_denials": {n: l.get("permission_denials") or [] for n, l in run.legs.items()},
         "media": _media(run),
-        "bug_drafts": await asyncio.gather(*drafts),
+        "bug_drafts": drafts,
         "derived_next_step": derive_next_step(out["counts"]),
         "needs_person_codes": sorted(NEEDS_PERSON_CODES),
         "review": run.review,

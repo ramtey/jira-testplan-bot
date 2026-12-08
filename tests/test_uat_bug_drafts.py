@@ -145,3 +145,82 @@ async def test_approving_run_does_not_file_draft_and_old_failure_cannot_be_filed
     route = f"/uat-runs/{run.id}/bug-drafts/{result_id}/file"
     assert (await api.post(route, json={"confirmed": True, "reviewed_candidates": []})).status_code == 409
     assert mock_jira.created == []
+
+
+@pytest.mark.asyncio
+async def test_shared_failure_uses_earlier_screenshot_and_folds_legacy_draft(db, monkeypatch, mock_jira, api):
+    body = deepcopy(BODY)
+    body["happy_path"][0]["expected"] = "The confirmation appears."
+    await _live_plan(db, body=body)
+    run = await _start(db, monkeypatch)
+    evidence = Path(run.evidence_dir)
+    evidence.mkdir(parents=True)
+    for name in ("early.png", "retake.png"):
+        (evidence / name).write_bytes(b"frame")
+
+    async def fail(case_id, ref, actual):
+        result = await uat_runs.record_result(db, run, leg="mobile", payload={
+            "case_id": case_id, "status": "failed",
+            "evidence": [{"kind": "screenshot", "ref": ref, "text": actual}],
+        })
+        return result["result_id"]
+
+    original = await fail("happy_path:0", "early.png", "No confirmation appeared.")
+    regression = await fail("regression_checklist:0", "early.png", "The order never finished saving.")
+    await fail("happy_path:0", "retake.png", "No confirmation appeared on a second attempt.")
+    collection = db[uat_bug_drafts.COLLECTION]
+    assert await collection.count_documents({"run_id": run.id}) == 1
+    # Legacy code persisted even a standalone regression title as a draft.
+    await collection.insert_one({"_id": regression, "run_id": run.id, "state": "draft",
+                                 "case_id": "regression_checklist:0", "steps": []})
+    await _finish_rounds(db, run)
+    prefix = f"/uat-runs/{run.id}"
+    view = (await api.get(f"{prefix}/review")).json()
+    draft, = view["bug_drafts"]
+    assert draft["result_id"] == original
+    assert draft["can_file"]
+    assert {case["id"] for case in draft["cases"]} == {"happy_path:0", "regression_checklist:0"}
+    incomplete = next(c for c in view["cases"] if c["id"] == "regression_checklist:0")
+    assert "Needs details" in incomplete["result"]["draft_note"]
+    assert "included in the shared draft" in incomplete["result"]["draft_note"]
+    merged = await collection.find_one({"_id": regression})
+    assert merged["state"] == "merged" and merged["merged_into"] == original
+
+    confirm = {"confirmed": True, "reviewed_candidates": []}
+    assert (await api.post(f"{prefix}/bug-drafts/{regression}/file", json=confirm)).status_code == 409
+    for _ in range(2):
+        response = await api.post(f"{prefix}/bug-drafts/{original}/file", json=confirm)
+        assert response.status_code == 200
+    (_key, _title, description), = mock_jira.created
+    assert "Failed cases:" in description
+    assert "Order history still loads" in description
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case_id,missing", [("happy_path:0", "expected result"),
+                                              ("regression_checklist:0", "reproduction steps")])
+async def test_incomplete_failure_stays_in_results_and_cannot_file_old_draft(
+    db, monkeypatch, mock_jira, api, case_id, missing
+):
+    await _live_plan(db)
+    run = await _start(db, monkeypatch)
+    result = await uat_runs.record_result(db, run, leg="mobile", payload={
+        "case_id": case_id, "status": "failed",
+        "evidence": [{"kind": "assertion", "text": "The order never finished saving."}],
+    })
+    result_id = result["result_id"]
+    collection = db[uat_bug_drafts.COLLECTION]
+    assert await collection.count_documents({"run_id": run.id}) == 0
+    assert mock_jira.searches == []
+    await collection.insert_one({"_id": result_id, "run_id": run.id, "state": "draft"})
+    await _finish_rounds(db, run)
+    prefix = f"/uat-runs/{run.id}"
+    view = (await api.get(f"{prefix}/review")).json()
+    assert view["bug_drafts"] == []
+    case = next(c for c in view["cases"] if c["id"] == case_id)
+    assert "Needs details" in case["result"]["draft_note"]
+    assert missing in case["result"]["draft_note"]
+    response = await api.post(f"{prefix}/bug-drafts/{result_id}/file",
+                              json={"confirmed": True, "reviewed_candidates": []})
+    assert response.status_code == 409
+    assert not mock_jira.created
