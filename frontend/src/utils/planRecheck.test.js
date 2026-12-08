@@ -118,3 +118,13 @@ test('a corrected endpoint path (rule AI) is listed; other fixes are only counte
   assert.match(line, /“Bad token is rejected” — downgraded: reports\.exportCsv: no file mounts 'adminRouter' \(rule AI\)/)
   assert.doesNotMatch(line, /guard carried over/)
 })
+
+// Rule AU (src/app/second_review.py): a second model's rewrites and flags are both listed.
+test('a second-model review (rule AU) lists what it corrected and what it flagged', () => {
+  const line = groundingRereadLine({ source_provenance: { plan_recheck: { findings: [
+    { section: 'happy_path', title: 'Sign in with email', rule: 'AU', action: 'fixed', reason: 'rewritten from the sources: expected result contradicts the code: the label is "Sign In-Person"' },
+    { section: 'acceptance criteria', title: 'AC3', rule: 'AU', action: 'marked', reason: 'acceptance criterion no case tests: export is not covered' },
+  ] } } })
+  assert.match(line, /“Sign in with email” — corrected by a second review: rewritten from the sources: .*\(rule AU\)/)
+  assert.match(line, /“AC3” — flagged by a second review: acceptance criterion no case tests: export is not covered \(rule AU\)/)
+})

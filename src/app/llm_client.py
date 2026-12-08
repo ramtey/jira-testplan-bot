@@ -6827,6 +6827,7 @@ class ClaudeClient(LLMClient):
                 how_to_see_it=test_plan_data.get("how_to_see_it") or None,
                 copy_only=test_plan_data.get("copy_only") or None,
                 evidence_claims=_evidence_claims(test_plan_data),
+                source_content=content,
             )
         except httpx.HTTPStatusError as e:
             raise self._status_error(e) from e
@@ -6933,6 +6934,7 @@ class ClaudeClient(LLMClient):
                 how_to_see_it=test_plan_data.get("how_to_see_it") or None,
                 copy_only=test_plan_data.get("copy_only") or None,
                 evidence_claims=_evidence_claims(test_plan_data),
+                source_content=content,
             )
         except httpx.HTTPStatusError as e:
             raise self._status_error(e) from e
@@ -7304,6 +7306,57 @@ class ClaudeClient(LLMClient):
         if not tool_block:
             return None
         return parse_platform_rewrites(tool_block.get("input"))
+
+    async def review_test_plan(self, source_content: list, plan_text: str) -> dict:
+        """Rule AU: a second, different model reviews the finished plan.
+
+        Sends the generator's own user content (ticket, ACs, diffs, read
+        files, images) plus the plan, on ``settings.second_review_model``.
+        Returns ``{"findings": [...], "model": <model that answered>}``.
+        Raises LLMError when the review could not run: the caller records
+        that as a check that never happened, never as a clean review.
+        """
+        from .second_review import (
+            REPORT_PLAN_REVIEW_TOOL,
+            REVIEW_SYSTEM_PROMPT,
+            build_review_content,
+            parse_review,
+        )
+
+        model = settings.second_review_model
+        effort = settings.second_review_effort
+        try:
+            data = await self._post_messages(
+                {
+                    "model": model,
+                    "max_tokens": output_budget(model, 16384, 16384),
+                    "system": [{"type": "text", "text": REVIEW_SYSTEM_PROMPT,
+                                "cache_control": {"type": "ephemeral"}}],
+                    "messages": [{"role": "user",
+                                  "content": build_review_content(source_content, plan_text)}],
+                    **({"output_config": {"effort": effort}}
+                       if effort and supports_effort(model) else {}),
+                    "tools": [REPORT_PLAN_REVIEW_TOOL],
+                    "tool_choice": {"type": "tool", "name": "report_plan_review"},
+                },
+                timeout=settings.claude_api_timeout_seconds,
+                stream=True,
+            )
+        except httpx.HTTPStatusError as e:
+            raise self._status_error(e) from e
+        except (httpx.TimeoutException, httpx.ConnectError) as e:
+            raise LLMError(f"second-model review request failed: {e}",
+                           error_type="service_unavailable") from e
+        if data.get("stop_reason") == "max_tokens":
+            raise LLMError("second-model review hit its output cap", error_type="service_unavailable")
+        if data.get("stop_reason") == "refusal":
+            raise LLMError("second-model review was declined by the safety classifier",
+                           error_type="service_unavailable")
+        block = next((b for b in (data.get("content") or []) if b.get("type") == "tool_use"
+                      and b.get("name") == "report_plan_review"), None)
+        if block is None:
+            raise LLMError("second-model review returned no report", error_type="service_unavailable")
+        return {"findings": parse_review(block.get("input")), "model": data.get("model") or model}
 
     async def verify_code_grounding(
         self,

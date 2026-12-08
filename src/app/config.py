@@ -198,6 +198,16 @@ class Settings(BaseSettings):
     # Unset until the replay eval shows a lower level keeps plan quality.
     generate_effort: str | None = None
 
+    # Rule AU (src/app/second_review.py): a second, different model reviews the
+    # finished plan against the same sources the generator was given, before
+    # the critic chain. Its fixes go through every later critic; what it cannot
+    # fix is marked on the case. Off until the bounce replay numbers are read.
+    second_review_enabled: bool = False
+    # Must differ from llm_model, or the review is the generator grading itself.
+    second_review_model: str = "claude-fable-5-2"
+    # `output_config.effort` for the review call; unset = the model's default.
+    second_review_effort: str | None = "medium"
+
     # Figma (for design context - Phase 5)
     figma_token: str | None = None  # Figma personal access token (optional - enables design context)
     # A real file key the health check reads, to prove design context actually

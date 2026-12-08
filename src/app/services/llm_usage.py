@@ -44,6 +44,8 @@ logger = logging.getLogger(__name__)
 # (input, output) USD per million tokens. Longest prefix wins, so dated or
 # suffixed ids resolve to their family entry.
 PRICES_PER_MTOK: dict[str, tuple[Decimal, Decimal]] = {
+    "claude-fable-5-2": (Decimal("8"), Decimal("40")),
+    "claude-mythos-5-2": (Decimal("8"), Decimal("40")),
     "claude-fable-5": (Decimal("10"), Decimal("50")),
     "claude-mythos-5": (Decimal("10"), Decimal("50")),
     "claude-opus-5-5": (Decimal("4"), Decimal("20")),

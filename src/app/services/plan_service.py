@@ -71,6 +71,7 @@ from ..repositories import (
     plan_repository,
     test_plan_progress_repository,
 )
+from ..second_review import run_second_review
 from ..scope_checks import run_platform_critic, run_scope_checks
 from ..case_disposition import OUT_OF_UAT_KEYS, PLAN_SHAPE, route_out_of_uat
 from ..error_variants import require_error_body_variants
@@ -1094,6 +1095,12 @@ async def generate_single(
                     "cases that perform several actions of one acceptance criterion "
                     f"could not be split ({split['split_error']})"
                 )
+        # Rule AU, before the critic chain: a second, different model reviews
+        # the plan against the generator's own sources. Its fixes and added
+        # cases then go through every critic below; what it cannot fix is
+        # marked on the case (src/app/second_review.py). Off by default.
+        await llm_usage.timed("second_review", run_second_review(
+            llm, test_plan, provenance, protected_titles=passed_titles, label=request.ticket_key))
         # Regression-grounding critic — the only pass that reads
         # `regression_checklist`. The four case critics below iterate exactly
         # happy_path / edge_cases / integration_tests and append to
@@ -1927,6 +1934,9 @@ async def generate_multi(
                     "cases that perform several actions of one acceptance criterion "
                     f"could not be split ({split['split_error']})"
                 )
+        # Rule AU; see generate_single.
+        await llm_usage.timed("second_review", run_second_review(
+            llm, test_plan, provenance, label="batch plan"))
 
         multi_ticket_dev_info = [
             {

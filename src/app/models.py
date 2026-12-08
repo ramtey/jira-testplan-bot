@@ -6,7 +6,7 @@ This module contains all Pydantic and dataclass models used throughout the appli
 
 import functools
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
@@ -471,6 +471,10 @@ class TestPlan:
     # {"verdict": "copy_only", "variant_count": 3, "variants": [...],
     #  "rationale": "...", "unreachable_variants": ["..."]}
     copy_only: dict | None = None
+    # The exact user content the generator was sent (ticket, ACs, diffs, read
+    # files, images). Never saved or shown: rule AU's second-model review reads
+    # it so the reviewer judges the plan on the generator's own sources.
+    source_content: list | None = field(default=None, repr=False, compare=False)
 
 
 # ============================================================================

@@ -875,10 +875,12 @@ export const rereadDowngrades = (plan) => {
     // Fixes are counted, not listed — except a corrected endpoint path (rule AI):
     // the tester must know the plan now calls a different path than the generator wrote.
     // So is a unit-test gap corrected by rule AP: the case's coverage changed.
-    if (f.action === 'fixed' && f.rule !== 'AP' && !(f.rule === 'AI' && /callable path is/.test(f.reason || ''))) return
+    // A second-model review's rewrites are listed too (rule AU): the case now says something the generator did not write.
+    if (f.action === 'fixed' && f.rule !== 'AP' && f.rule !== 'AU' && !(f.rule === 'AI' && /callable path is/.test(f.reason || ''))) return
     const who = f.title ? `“${f.title}”` : (f.section || 'the plan')
-    const fixedVerb = f.rule === 'AP' ? 'unit-test gap corrected' : 'endpoint path corrected'
-    const verb = f.action === 'moved' ? 'moved out of the graded cases' : f.action === 'fixed' ? fixedVerb : 'downgraded'
+    const fixedVerb = f.rule === 'AP' ? 'unit-test gap corrected' : f.rule === 'AU' ? 'corrected by a second review' : 'endpoint path corrected'
+    const markedVerb = f.rule === 'AU' ? 'flagged by a second review' : 'downgraded'
+    const verb = f.action === 'moved' ? 'moved out of the graded cases' : f.action === 'fixed' ? fixedVerb : markedVerb
     out.push(`${who} — ${verb}: ${f.reason} (rule ${f.rule})`)
   })
   return out

@@ -41,7 +41,8 @@ _FIRST_THINKING_BY_DEFAULT = {"opus": (5, 0), "sonnet": (5, 0), "fable": (5, 0),
 
 # Exact versions that accept `speed: "fast"` (beta `fast-mode-2026-02-01`, Claude
 # API only). Not a floor: Opus 4.7 had it and lost it, and it errors there.
-_FAST_MODE_VERSIONS = {("opus", (4, 8)), ("opus", (5, 0)), ("opus", (5, 5))}
+# Fable 5.2 takes it without the beta flag, and still accepts a request that sends it.
+_FAST_MODE_VERSIONS = {("opus", (4, 8)), ("opus", (5, 0)), ("opus", (5, 5)), ("fable", (5, 2))}
 FAST_MODE_BETA = "fast-mode-2026-02-01"
 
 # Last version in each family that accepts a forced `tool_choice` ("tool" or
