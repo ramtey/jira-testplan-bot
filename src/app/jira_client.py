@@ -1948,9 +1948,14 @@ class JiraClient:
     async def search_open_bug_candidates(self, ticket_key: str, phrases: list[str]) -> list[dict]:
         if not re.fullmatch(r"[A-Z][A-Z0-9_]*-\d+", ticket_key):
             raise ValueError("Invalid source issue key")
+        project_keys = sorted({ticket_key.rsplit("-", 1)[0],
+                               *(key.strip().upper() for key in settings.uat_bug_project_keys)})
+        if any(not re.fullmatch(r"[A-Z][A-Z0-9_]*", key) for key in project_keys):
+            raise ValueError("UAT bug projects must be Jira project keys")
+        projects = ", ".join(f'"{key}"' for key in project_keys)
         clauses = [f'issue in linkedIssues("{ticket_key}")']
         clauses.extend(f'text ~ "{phrase}"' for phrase in phrases)
-        jql = ('issuetype = Bug AND statusCategory != Done AND (' +
+        jql = (f'project in ({projects}) AND issuetype = Bug AND statusCategory != Done AND (' +
                " OR ".join(clauses) + ") ORDER BY created DESC")
         async with retrying_client(timeout=8) as client:
             response = await client.post(
@@ -1958,7 +1963,7 @@ class JiraClient:
                 json={"jql": jql, "fields": ["summary"], "maxResults": 20})
             response.raise_for_status()
         return [{"key": issue["key"], "summary": issue["fields"]["summary"]}
-                for issue in response.json()["issues"]]
+                for issue in response.json()["issues"] if issue["key"].rsplit("-", 1)[0] in project_keys]
 
     async def create_uat_bug(self, source_key: str, summary: str, description: str) -> str:
         """Create a bug and its Relates link in one Jira request."""

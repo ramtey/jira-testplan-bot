@@ -361,6 +361,8 @@ class Settings(BaseSettings):
     # has one, else its "integ-west". Unset works only for repos that deploy to
     # a single environment; others are reported unverifiable.
     uat_test_env: str = ""
+    # Additional Jira project keys to search for UAT bug duplicates.
+    uat_bug_project_keys: list[str] = []
     # Where each run's evidence (screenshots, video, results spool) is written:
     # <root>/<TICKET>/run-<id>/.
     uat_evidence_root: str = "~/uat-walkthroughs"

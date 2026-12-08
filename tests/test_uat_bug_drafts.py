@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import json
 from copy import deepcopy
 from pathlib import Path
 
 import httpx
 import pytest
 
+from src.app import jira_client
 from src.app.repositories import bug_analysis_repository
 from src.app.services import uat_bug_drafts, uat_runs
 from tests.test_uat_review import TrackerJira, _finish_rounds
@@ -43,7 +45,7 @@ def mock_jira(monkeypatch):
     return jira
 
 
-async def _failed_run(db, monkeypatch, mock_jira):
+async def _failed_run(db, monkeypatch, mock_jira, *, actual="No confirmation appeared."):
     body = deepcopy(BODY)
     body["happy_path"][0]["expected"] = "The confirmation appears."
     await _live_plan(db, body=body)
@@ -58,7 +60,7 @@ async def _failed_run(db, monkeypatch, mock_jira):
         "observed_environment": "Integration",
         "observed_build": "2.15.0 (1)",
         "evidence": [
-            {"kind": "screenshot", "ref": "failure.png", "text": "No confirmation appeared."},
+            {"kind": "screenshot", "ref": "failure.png", "text": actual},
             {"kind": "log", "ref": "failure.log"},
             {"kind": "log", "ref": "../../outside.log"},
         ],
@@ -224,3 +226,53 @@ async def test_incomplete_failure_stays_in_results_and_cannot_file_old_draft(
                               json={"confirmed": True, "reviewed_candidates": []})
     assert response.status_code == 409
     assert not mock_jira.created
+
+
+@pytest.mark.asyncio
+async def test_draft_ranks_matches_and_requires_reviewer_to_acknowledge_them(db, monkeypatch, mock_jira, api):
+    mock_jira.candidates = []
+    run, result_id = await _failed_run(db, monkeypatch, mock_jira, actual="Checkout confirmation screen stays blank.")
+    # Recheck old drafts that were stored before ranked candidates were introduced.
+    await db[uat_bug_drafts.COLLECTION].update_one(
+        {"_id": result_id}, {"$unset": {"duplicates_checked_at": ""}})
+    mock_jira.candidates = [
+        {"key": "SK-79", "summary": "Review checkout confirmation"},
+        {"key": "SK-80", "summary": "Deprecated TLS configuration"},
+        {"key": "SK-81", "summary": "[Mobile] Checkout confirmation screen remains blank after saving an order"},
+    ]
+    prefix = f"/uat-runs/{run.id}"
+    draft, = (await api.get(f"{prefix}/review")).json()["bug_drafts"]
+    assert [(m["key"], m["strength"]) for m in draft["candidates"]] == [
+        ("SK-81", "strong"), ("SK-79", "possible"),
+    ]
+    assert draft["can_file"]
+    route = f"{prefix}/bug-drafts/{result_id}/file"
+    refused = await api.post(route, json={"confirmed": True, "reviewed_candidates": ["SK-79"]})
+    assert refused.status_code == 409
+    assert mock_jira.created == []
+    accepted = await api.post(route, json={"confirmed": True, "reviewed_candidates": ["SK-81", "SK-79"]})
+    assert accepted.status_code == 200
+    assert len(mock_jira.created) == 1
+
+
+@pytest.mark.asyncio
+async def test_jira_duplicate_query_scopes_to_source_and_configured_projects(monkeypatch):
+    monkeypatch.setattr(jira_client.settings, "jira_url", "https://jira.example.test")
+    monkeypatch.setattr(jira_client.settings, "uat_bug_project_keys", [" alt ", "DEMO"])
+
+    def search(request):
+        assert request.method == "POST"
+        assert request.url.path == "/rest/api/3/search/jql"
+        jql = json.loads(request.content)["jql"]
+        assert jql.startswith('project in ("ALT", "DEMO") AND issuetype = Bug AND statusCategory != Done')
+        assert 'linkedIssues("DEMO-1")' in jql
+        return httpx.Response(200, json={"issues": [
+            {"key": "ALT-2", "fields": {"summary": "Checkout page blank"}},
+            {"key": "DEMO-2", "fields": {"summary": "Checkout button unusable"}},
+            {"key": "UNRELATED-2", "fields": {"summary": "Unrelated bug"}},
+        ]})
+
+    monkeypatch.setattr(jira_client, "retrying_client",
+                        lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(search)))
+    result = await jira_client.JiraClient().search_open_bug_candidates("DEMO-1", ["Checkout page blank"])
+    assert [item["key"] for item in result] == ["ALT-2", "DEMO-2"]

@@ -116,6 +116,7 @@ function JiraLink({ issueKey }) {
 function BugDraft({ draft, busy, onFile }) {
   const [confirming, setConfirming] = useState(false)
   const candidates = draft.candidates || []
+  const strongestCandidate = candidates.find((candidate) => candidate.strength === 'strong')
   if (draft.state === 'duplicate_check_unavailable') {
     return <Alert tone="warning" title={draft.title}>Jira duplicate check unavailable. Reload to retry.</Alert>
   }
@@ -151,7 +152,10 @@ function BugDraft({ draft, busy, onFile }) {
         <div className="uat-detail">
           <strong>{draft.known_duplicate ? 'Already reported' : 'Possible duplicates'}</strong>
           <ul className="uat-draft-steps">{candidates.map((candidate) => (
-            <li key={candidate.key}><JiraLink issueKey={candidate.key} /> {candidate.summary}</li>
+            <li key={candidate.key}>
+              <JiraLink issueKey={candidate.key} /> {candidate.summary}
+              {candidate.strength === 'strong' && <strong> · Strong match</strong>}
+            </li>
           ))}</ul>
         </div>
       )}
@@ -164,6 +168,11 @@ function BugDraft({ draft, busy, onFile }) {
         <div className="uat-case-actions">
           {confirming ? (
             <>
+              {strongestCandidate && (
+                <strong className="uat-detail">
+                  Possible duplicate of <JiraLink issueKey={strongestCandidate.key} />, file anyway?
+                </strong>
+              )}
               <span className="uat-muted">
                 Confirm you have approval to file{candidates.length ? ' and reviewed the possible duplicates' : ''}.
               </span>

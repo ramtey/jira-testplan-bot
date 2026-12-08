@@ -6,6 +6,7 @@ import asyncio
 import logging
 import re
 from dataclasses import dataclass, field
+from datetime import timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -21,6 +22,13 @@ logger = logging.getLogger(__name__)
 
 COLLECTION = "uat_bug_drafts"
 FILEABLE_STATUSES = ("awaiting_review", "approved")
+_DUPLICATE_CACHE_AGE = timedelta(minutes=5)
+_DUPLICATE_STOP_WORDS = frozenset("""
+about after again appeared before build case could does doing error failed fails failure
+from have into instead just more must none only other result returns same should
+show shows some than that them then there these they this those through what when where
+which while with would your
+""".split())
 _EVIDENCE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
                    ".log": "text/plain", ".txt": "text/plain", ".mp4": "video/mp4"}
 _PLATFORMS = {"mobile": "App", "ios": "iOS", "android": "Android", "web": "Web",
@@ -118,7 +126,7 @@ def _draft_view(draft: dict, run) -> dict:
         reason = None
     state = draft["state"]
     return {
-        **{k: v for k, v in draft.items() if k not in ("_id", "failure_keys")},
+        **{k: v for k, v in draft.items() if k not in ("_id", "failure_keys", "duplicates_checked_at")},
         "result_id": draft["_id"],
         "can_file": state == "draft" and not reason,
         "filing_disabled_reason": reason if state == "draft" else None,
@@ -193,16 +201,33 @@ def _same_title(left: str, right: str) -> bool:
     return " ".join(left.casefold().split()) == " ".join(right.casefold().split())
 
 
+def _duplicate_terms(value: str) -> set[str]:
+    return {term for term in re.findall(r"[^\W_]+", value.casefold())
+            if len(term) >= 4 and not term.isdecimal() and term not in _DUPLICATE_STOP_WORDS}
+
+
 async def _duplicates(jira, details: dict) -> list[dict]:
-    # Use the observed symptom as well as what the case covers. Keep terms
-    # lexical so Jira's text-search operators can't come from runner evidence.
+    # Search the observed symptom and test case with lexical JQL terms.
     symptom = details["title"].partition("] ")[2]
-    phrases = []
-    for value in (symptom, details["case_title"]):
-        words = " ".join(re.findall(r"[^\W_]+", value)[:12])
-        if words and words not in phrases:
-            phrases.append(words)
-    return await jira.search_open_bug_candidates(details["linked_ticket"], phrases)
+    values = (symptom, details["case_title"])
+    phrases = list(dict.fromkeys(" ".join(re.findall(r"[^\W_]+", value)[:12]) for value in values))
+    matches = await jira.search_open_bug_candidates(details["linked_ticket"], [p for p in phrases if p])
+    symptom_terms = _duplicate_terms(symptom)
+    case_terms = _duplicate_terms(details["case_title"])
+    ranked = []
+    for match in matches:
+        summary = match["summary"]
+        # Ignore project/platform tags in summaries when scoring the actual bug.
+        terms = _duplicate_terms(re.sub(r"^\[[^\]]+\]\s*", "", summary))
+        symptom_overlap = terms & symptom_terms
+        relevant_terms = terms & (symptom_terms | case_terms)
+        exact = _same_title(summary, details["title"])
+        if not exact and (not symptom_overlap or len(relevant_terms) < 2):
+            continue
+        strength = "strong" if exact or (len(symptom_overlap) >= 2 and len(relevant_terms) >= 3) else "possible"
+        ranked.append(((exact, strength == "strong", len(symptom_overlap), len(relevant_terms)),
+                       {**match, "strength": strength}))
+    return [match for _, match in sorted(ranked, key=lambda item: item[0], reverse=True)]
 
 
 async def _sync_group(db, run, group: FailureGroup, previous: list[dict], jira) -> dict | None:
@@ -229,13 +254,19 @@ async def _sync_group(db, run, group: FailureGroup, previous: list[dict], jira) 
     details = {**details, "case_id": result.case_id, "cases": linked_cases,
                "evidence": evidence, "run_id": run.id}
     on_insert = {}
-    if current is None or (current["state"] == "draft" and current.get("title") != details["title"]):
+    checked_at = (current or {}).get("duplicates_checked_at")
+    if checked_at and checked_at.tzinfo is None:
+        checked_at = checked_at.replace(tzinfo=timezone.utc)
+    cache_stale = not checked_at or utcnow() - checked_at > _DUPLICATE_CACHE_AGE
+    if current is None or (current["state"] == "draft"
+                           and (cache_stale or current.get("title") != details["title"])):
         try:
             candidates = await asyncio.wait_for(_duplicates(jira, details), timeout=8)
         except (httpx.HTTPError, ValueError, KeyError, TimeoutError) as exc:
             logger.warning("UAT run %s: duplicate search unavailable (%s)", run.id, type(exc).__name__)
             return {"result_id": draft_id, "title": details["title"], "cases": linked_cases,
                     "state": "duplicate_check_unavailable", "can_file": False}
+        details["duplicates_checked_at"] = utcnow()
         details["candidates"] = candidates
         details["known_duplicate"] = next(
             (m["key"] for m in candidates if _same_title(m["summary"], details["title"])), None)
@@ -319,9 +350,12 @@ async def file_bug(db, run, result_id: int, *, reviewed_candidates: list[str], j
     except (httpx.HTTPError, ValueError, KeyError, TimeoutError):
         raise RunRefused("duplicate_check_unavailable", "Could not check for open bugs in Jira.", status=503)
     known_duplicate = next((m["key"] for m in matches if _same_title(m["summary"], draft["title"])), None)
-    if known_duplicate or {m["key"] for m in matches} != set(reviewed_candidates):
+    latest_matches = {m["key"]: m for m in matches}
+    shown_matches = {m["key"]: m for m in draft["candidates"]}
+    if known_duplicate or latest_matches != shown_matches or set(latest_matches) != set(reviewed_candidates):
         await collection.update_one({"_id": result_id, "state": "draft"},
-                                    {"$set": {"candidates": matches, "known_duplicate": known_duplicate}})
+                                    {"$set": {"candidates": matches, "known_duplicate": known_duplicate,
+                                              "duplicates_checked_at": utcnow()}})
         raise RunRefused("duplicate_candidates_changed", "Reload and review the latest Jira matches.")
 
     claim = await collection.update_one(
