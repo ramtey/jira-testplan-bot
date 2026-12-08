@@ -181,6 +181,7 @@ async def test_watcher_claims_the_auto_dispatch_flag():
 
     async def _mark(db, *, ticket_key):
         claimed.append(ticket_key)
+        return None, True
 
     payload = {
         "ticket_key": "SK-2511",
@@ -198,7 +199,7 @@ async def test_watcher_claims_the_auto_dispatch_flag():
             queue_watcher, "get_db", noop_get_db
         ),
         patch(
-            "src.app.repositories.jira_ticket_repository.mark_auto_bug_analysis_dispatched",
+            "src.app.repositories.jira_ticket_repository.claim_auto_bug_analysis_dispatch",
             _mark,
         ),
         patch("src.app.bug_lens_routes.analyze_bug", AsyncMock(return_value={})),
@@ -209,9 +210,7 @@ async def test_watcher_claims_the_auto_dispatch_flag():
 
 
 @pytest.mark.asyncio
-async def test_watcher_still_analyses_when_the_claim_fails():
-    """The claim is bookkeeping. Losing it means a possible duplicate later,
-    which is cheaper than skipping the analysis entirely."""
+async def test_watcher_skips_analysis_when_the_claim_fails():
     from src.app.services import queue_watcher
 
     analyzed = AsyncMock(return_value={})
@@ -234,7 +233,7 @@ async def test_watcher_still_analyses_when_the_claim_fails():
             {},
         )
 
-    assert analyzed.await_count == 1
+    analyzed.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -248,8 +247,8 @@ async def test_a_failed_analysis_does_not_cost_the_plan():
             queue_watcher, "get_db", noop_get_db
         ),
         patch(
-            "src.app.repositories.jira_ticket_repository.mark_auto_bug_analysis_dispatched",
-            AsyncMock(),
+            "src.app.repositories.jira_ticket_repository.claim_auto_bug_analysis_dispatch",
+            AsyncMock(return_value=(None, True)),
         ),
         patch(
             "src.app.bug_lens_routes.analyze_bug",

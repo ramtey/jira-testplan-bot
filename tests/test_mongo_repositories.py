@@ -236,9 +236,10 @@ async def test_a_failed_attempt_still_counts_as_an_attempt(db):
 
 @pytest.mark.asyncio
 async def test_the_auto_dispatch_claim_is_only_granted_once(db):
-    first = await jira_ticket_repository.mark_auto_bug_analysis_dispatched(db, ticket_key="SK-2511")
-    second = await jira_ticket_repository.mark_auto_bug_analysis_dispatched(db, ticket_key="SK-2511")
+    first, won_first = await jira_ticket_repository.claim_auto_bug_analysis_dispatch(db, ticket_key="SK-2511")
+    second, won_second = await jira_ticket_repository.claim_auto_bug_analysis_dispatch(db, ticket_key="SK-2511")
     assert first == second
+    assert won_first and not won_second
     stored = await jira_ticket_repository.get_auto_bug_analysis_dispatched_at(db, ticket_key="SK-2511")
     assert stored == first
 

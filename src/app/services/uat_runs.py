@@ -21,9 +21,11 @@ A case's ``surface`` decides which profile runs it; the repos it exercises
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
+import uuid
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -35,12 +37,19 @@ from ..config import settings
 from ..db.base import utcnow
 from ..db.models.case_result import CaseResult
 from ..db.models.uat_run import NOT_RUN_CODES, RERUNNABLE_CODES, UatRun
+from ..db.mongo import next_id
 from ..jira_client import JiraClient
-from ..repositories import case_result_repository, plan_repository, uat_run_repository
+from ..repositories import (
+    case_result_repository, plan_repository, ticket_lease_repository, uat_run_repository,
+)
 from . import progress_key as progress_key_service
 from . import related_tickets
 
 logger = logging.getLogger(__name__)
+
+QUEUE_CLAIMS = "uat_queue_claims"
+QUEUE_LEASE_SECONDS = 180
+QUEUE_WORK_TIMEOUT_SECONDS = 120
 
 EVIDENCE_KINDS = frozenset({"assertion", "screenshot", "video_ts", "unit_test", "http"})
 
@@ -289,8 +298,37 @@ async def queue_run(db: AsyncIOMotorDatabase, *, ticket_key: str, trigger: str =
     not repeated by the next sweep. Refuses like ``start_run`` when no own plan
     is live or a run is already active. Older runs of the ticket still awaiting
     review are superseded: the ticket has one review, the newest run's.
+    A concurrent queue request for the same ticket returns None while the
+    holder checks and publishes the run.
     """
     key = ticket_key.upper()
+    owner = uuid.uuid4().hex
+    claims = db[QUEUE_CLAIMS]
+    deadline = asyncio.get_running_loop().time() + QUEUE_WORK_TIMEOUT_SECONDS
+    if not await ticket_lease_repository.claim(
+        claims, ticket_key=key, owner=owner, lease_seconds=QUEUE_LEASE_SECONDS
+    ):
+        return None
+    keep_lease = False
+    try:
+        async with asyncio.timeout_at(deadline):
+            return await _queue_run(
+                db, key, trigger=trigger, dry_run=dry_run, budget_usd=budget_usd,
+                ticket_status=ticket_status,
+            )
+    except (TimeoutError, asyncio.CancelledError):
+        # Mongo may still be applying an in-flight insert.
+        keep_lease = True
+        raise
+    finally:
+        if not keep_lease:
+            try:
+                await ticket_lease_repository.release(claims, ticket_key=key, owner=owner)
+            except Exception:
+                logger.exception("uat: could not release queue claim for %s", key)
+
+
+async def _queue_run(db, key, *, trigger, dry_run, budget_usd, ticket_status):
     found = await _live_run_plan(db, key)
     if found is None:
         await _refuse_without_live_plan(db, key)
@@ -299,11 +337,10 @@ async def queue_run(db: AsyncIOMotorDatabase, *, ticket_key: str, trigger: str =
         {"ticket_key": key, "plan_id": plan.id, "status": {"$ne": "cancelled"}})
     if prior is not None:
         return None
-    run = await _create(db, key, run_row, plan, trigger=trigger, dry_run=dry_run,
-                        budget_usd=budget_usd, status="queued")
-    run.ticket_snapshot = {"status": ticket_status}
-    run.not_before = utcnow()
-    return await uat_run_repository.save(db, run)
+    return await _create(
+        db, key, run_row, plan, trigger=trigger, dry_run=dry_run,
+        budget_usd=budget_usd, status="queued", ticket_status=ticket_status,
+    )
 
 
 def evidence_folder_name(ticket_key: str) -> str:
@@ -318,7 +355,8 @@ def evidence_folder_name(ticket_key: str) -> str:
     return ticket_key.strip().lower().replace("-", "")
 
 
-async def _create(db, key, run_row, plan, *, trigger, dry_run, budget_usd, status) -> UatRun:
+async def _create(db, key, run_row, plan, *, trigger, dry_run, budget_usd, status,
+                  ticket_status=None) -> UatRun:
     run = UatRun(
         ticket_key=key, plan_id=plan.id, plan_version=plan.version,
         progress_key=progress_key_service.build_progress_key(list(run_row.ticket_keys or []), plan.body),
@@ -328,20 +366,26 @@ async def _create(db, key, run_row, plan, *, trigger, dry_run, budget_usd, statu
             if related_tickets.is_watcher_group(run_row) else []
         ),
     )
+    # A dispatcher can claim a queued run as soon as it is inserted.
+    # Populate every queue field before insert so no later save can undo its claim.
+    run.id = await next_id(UatRun.__collection__)
+    run.evidence_dir = str(
+        Path(os.path.expanduser(settings.uat_evidence_root)) / evidence_folder_name(key) / f"run-{run.id}"
+    )
+    if status == "queued":
+        run.ticket_snapshot = {"status": ticket_status}
+        run.not_before = utcnow()
     try:
         run = await uat_run_repository.create(db, run)
     except uat_run_repository.ActiveRunExists as e:
         raise RunRefused("run_active", f"run {e.run_id} is already active for {key}", run_id=e.run_id)
-    run.evidence_dir = str(
-        Path(os.path.expanduser(settings.uat_evidence_root)) / evidence_folder_name(key) / f"run-{run.id}"
-    )
     # A ticket has one review: the newest run's. Older runs nobody reviewed
     # would otherwise sit in the review count forever.
     await db[UatRun.__collection__].update_many(
         {"ticket_key": key, "_id": {"$lt": run.id}, "status": "awaiting_review"},
         {"$set": {"status": "superseded", "status_reason": f"run {run.id} on plan v{plan.version} replaced it",
                   "updated_at": utcnow()}})
-    return await uat_run_repository.save(db, run)
+    return run
 
 
 async def start_run(db: AsyncIOMotorDatabase, *, ticket_key: str, trigger: str = "command",

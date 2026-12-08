@@ -474,6 +474,11 @@ async def auto_post_own_plan(
     seen: dict = {"plan_id": None}
     # A dry run posts nothing, so it takes no lease and never blocks a post.
     owner = None if dry_run else f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
+    # The posting work must stop before either the ticket or group host
+    # lease can be reclaimed. Dry runs already bound verification reads.
+    deadline = None
+    if owner:
+        deadline = asyncio.get_running_loop().time() + CLAIM_LEASE_SECONDS - 30
     try:
         if owner and not await auto_post_repository.claim(
             get_db(), ticket_key=key, owner=owner, lease_seconds=CLAIM_LEASE_SECONDS
@@ -487,15 +492,22 @@ async def auto_post_own_plan(
         # database that cannot take a claim could not record the post either.
         logger.exception("auto-post: could not claim %s", key)
         return AutoPostOutcome(key, FAILED, "claim_failed", f"{type(exc).__name__}: {exc}")
+    keep_lease = False
     try:
-        outcome = await _decide_and_post(jira, key, dry_run=dry_run, seen=seen, owner=owner)
+        async with asyncio.timeout_at(deadline):
+            outcome = await _decide_and_post(jira, key, dry_run=dry_run, seen=seen, owner=owner)
+    except asyncio.CancelledError:
+        keep_lease = True
+        raise
     except Exception as exc:
+        # Let the lease run out if Jira may still be handling a cancelled request.
+        keep_lease = isinstance(exc, TimeoutError)
         logger.exception("auto-post failed for %s", key)
         outcome = AutoPostOutcome(
             key, FAILED, "post_failed", f"{type(exc).__name__}: {exc}", seen["plan_id"]
         )
     finally:
-        if owner:
+        if owner and not keep_lease:
             try:
                 await auto_post_repository.release(get_db(), ticket_key=key, owner=owner)
             except Exception:
@@ -746,13 +758,18 @@ async def _decide_and_post_group(
             f"{host}, which carries the group plan, is being posted by another process",
             row["plan_id"],
         )
+    cancelled = False
     try:
         return await _post_group(jira, key, host, row, dry_run=dry_run)
+    except asyncio.CancelledError:
+        cancelled = True
+        raise
     finally:
-        try:
-            await auto_post_repository.release(get_db(), ticket_key=host, owner=owner)
-        except Exception:
-            logger.exception("auto-post: could not release the claim on %s", host)
+        if not cancelled:
+            try:
+                await auto_post_repository.release(get_db(), ticket_key=host, owner=owner)
+            except Exception:
+                logger.exception("auto-post: could not release the claim on %s", host)
 
 
 async def _post_group(

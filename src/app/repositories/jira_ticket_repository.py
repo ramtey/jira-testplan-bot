@@ -3,6 +3,8 @@ from __future__ import annotations
 from datetime import datetime
 
 from motor.motor_asyncio import AsyncIOMotorDatabase
+from pymongo import ReturnDocument
+from pymongo.errors import DuplicateKeyError
 
 from src.app.db import crud
 from src.app.db.base import utcnow
@@ -30,33 +32,37 @@ async def get_auto_bug_analysis_dispatched_at(
     return value
 
 
-async def mark_auto_bug_analysis_dispatched(
+async def claim_auto_bug_analysis_dispatch(
     db: AsyncIOMotorDatabase, *, ticket_key: str
-) -> datetime:
-    """Stamp the auto-dispatch timestamp on the ticket if not already set.
-
-    Upserts the document (so the first-ever fetch for a brand-new ticket can still
-    claim it) and returns the effective dispatched_at — the existing value if
-    one was already stored, or the freshly written `now()`.
-    """
-    ticket = await crud.find_one(db, JiraTicket, {"ticket_key": ticket_key})
+) -> tuple[datetime, bool]:
+    """Stamp the first dispatch atomically and tell the caller whether it won."""
+    collection = db[JiraTicket.__collection__]
     now = utcnow()
+    # Return the same precision Mongo will return to subsequent callers.
+    now = now.replace(microsecond=now.microsecond // 1000 * 1000)
+    available = {"ticket_key": ticket_key, "auto_bug_analysis_dispatched_at": None}
+    stamp = {"$set": {"auto_bug_analysis_dispatched_at": now}}
+    if (await collection.update_one(available, stamp)).matched_count:
+        return now, True
 
-    if ticket is None:
-        ticket = JiraTicket(
+    existing = await get_auto_bug_analysis_dispatched_at(db, ticket_key=ticket_key)
+    if existing is not None:
+        return existing, False
+    try:
+        await crud.insert(db, JiraTicket(
             ticket_key=ticket_key,
             project_key=_project_key_from_ticket(ticket_key),
             auto_bug_analysis_dispatched_at=now,
-        )
-        await crud.insert(db, ticket)
-        return now
-
-    if ticket.auto_bug_analysis_dispatched_at is None:
-        ticket.auto_bug_analysis_dispatched_at = now
-        await crud.save(db, ticket)
-        return now
-
-    return ticket.auto_bug_analysis_dispatched_at
+        ))
+        return now, True
+    except DuplicateKeyError:
+        # A snapshot or another dispatcher inserted the ticket first.
+        if (await collection.update_one(available, stamp)).matched_count:
+            return now, True
+        existing = await get_auto_bug_analysis_dispatched_at(db, ticket_key=ticket_key)
+        if existing is None:
+            raise
+        return existing, False
 
 
 async def upsert_snapshot(
@@ -68,27 +74,26 @@ async def upsert_snapshot(
     title: str | None = None,
     parent_key: str | None = None,
 ) -> JiraTicket:
-    ticket = await crud.find_one(db, JiraTicket, {"ticket_key": ticket_key})
-    project_key = _project_key_from_ticket(ticket_key)
-
-    if ticket is None:
-        ticket = JiraTicket(
-            ticket_key=ticket_key,
-            project_key=project_key,
-            issue_type=issue_type,
-            status=status,
-            title=title,
-            parent_key=parent_key,
-        )
-        return await crud.insert(db, ticket)
-
-    if issue_type:
-        ticket.issue_type = issue_type
-    if status:
-        ticket.status = status
-    if title:
-        ticket.title = title
-    if parent_key:
-        ticket.parent_key = parent_key
-    ticket.last_seen_at = utcnow()
-    return await crud.save(db, ticket)
+    now = utcnow()
+    fields = {"last_seen_at": now, "updated_at": now}
+    fields.update({name: value for name, value in {
+        "issue_type": issue_type, "status": status, "title": title, "parent_key": parent_key,
+    }.items() if value})
+    collection = db[JiraTicket.__collection__]
+    selector = {"ticket_key": ticket_key}
+    # Snapshot refreshes must never write back a stale dispatch timestamp.
+    doc = await collection.find_one_and_update(
+        selector, {"$set": fields}, return_document=ReturnDocument.AFTER,
+    )
+    if doc is None:
+        try:
+            return await crud.insert(db, JiraTicket(
+                ticket_key=ticket_key, project_key=_project_key_from_ticket(ticket_key), **fields,
+            ))
+        except DuplicateKeyError:
+            doc = await collection.find_one_and_update(
+                selector, {"$set": fields}, return_document=ReturnDocument.AFTER,
+            )
+            if doc is None:
+                raise
+    return JiraTicket.from_doc(doc)

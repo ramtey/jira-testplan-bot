@@ -9,6 +9,7 @@ a test rather than a comment.
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from mongomock_motor import AsyncMongoMockClient
 
 from src.app.config import settings
 from src.app.models import EpicChildSummary
@@ -125,7 +126,9 @@ class _Harness:
             return {**self.payload, "ticket_key": key,
                     "development_info": {**dev, "pull_requests": prs}}
 
+        self.db = AsyncMongoMockClient()["watcher_test"]
         self._patches = [
+            patch.object(queue_watcher, "get_db", lambda: self.db),
             patch.object(
                 queue_watcher.JiraClient, "search_project_issues", _search
             ),
@@ -1016,7 +1019,6 @@ class _Siblings:
             return self.recent
 
         self._patches = [
-            patch.object(queue_watcher, "get_db", noop_get_db),
             patch.object(queue_watcher.plan_repository, "has_successful_test_plan",
                          AsyncMock(return_value=self.has_plan)),
             patch.object(queue_watcher.JiraClient, "get_issue_status_detail", _detail),

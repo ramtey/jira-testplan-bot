@@ -588,10 +588,7 @@ async def claim_auto_dispatch(ticket_key: str):
     key = ticket_key.upper()
     try:
         db = get_db()
-        existing = await jira_ticket_repository.get_auto_bug_analysis_dispatched_at(
-            db, ticket_key=key
-        )
-        dispatched_at = await jira_ticket_repository.mark_auto_bug_analysis_dispatched(
+        dispatched_at, first_time = await jira_ticket_repository.claim_auto_bug_analysis_dispatch(
             db, ticket_key=key
         )
     except Exception:
@@ -601,7 +598,7 @@ async def claim_auto_dispatch(ticket_key: str):
     return {
         "ticket_key": key,
         "auto_bug_analysis_dispatched_at": dispatched_at.isoformat(),
-        "first_time": existing is None,
+        "first_time": first_time,
     }
 
 

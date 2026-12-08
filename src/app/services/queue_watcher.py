@@ -39,10 +39,11 @@ conservative and each guard is separately configurable:
 The checks run cheapest-first: the DB dedupe is free, the Jira fetch costs
 a few hundred milliseconds, and only what survives both reaches the LLM.
 
-One watcher process is assumed. Two would race — the dedupe is a read, not
-a claim — which is fine for a single laptop and is the thing to fix (a
-claim column, following ``jira_tickets.auto_bug_analysis_dispatched_at``)
-before this is deployed anywhere shared.
+Before generating, a watcher takes an expiring Mongo lease on each ticket
+in the plan and repeats the DB checks under those leases. An overlapping
+group waits for the next sweep. Failed attempts leave a retry deadline;
+crashed workers are reclaimed after expiry. Posting and UAT queueing
+take their own leases around their respective writes.
 """
 from __future__ import annotations
 
@@ -54,18 +55,21 @@ import shutil
 import subprocess
 import sys
 import time
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .. import watch_schedule
 from ..config import NON_TESTABLE_ISSUE_TYPES, settings
+from ..db.base import utcnow
 from ..db.mongo import get_db
 from ..jira_client import JiraAuthError, JiraClient, JiraConnectionError
 from ..models import GenerateTestPlanRequest, TicketInput
 from ..repositories import (
     plan_repository,
     ticket_hold_repository,
+    ticket_lease_repository,
     watcher_heartbeat_repository,
 )
 from ..source_grounding import PR_STATE_MERGED, classify_pr_state
@@ -79,6 +83,12 @@ logger = logging.getLogger(__name__)
 SKIP_NON_TESTABLE = "non_testable_issue_type"
 SKIP_ALREADY_PLANNED = "already_has_plan"
 SKIP_COOLDOWN = "recent_attempt"
+SKIP_PLAN_IN_PROGRESS = "plan_in_progress"
+PLAN_CLAIMS = "watcher_plan_claims"
+PLAN_LEASE_SECONDS = 65 * 60
+# Bound the work below the lease so a slow worker stops before it can be
+# replaced. The margin leaves time for cancellation and persistence cleanup.
+PLAN_WORK_TIMEOUT_SECONDS = 60 * 60
 SKIP_NO_MERGED_PR = "no_merged_pr"
 # The generator itself refused: no merged or open PR to write cases against.
 # Distinct from SKIP_NO_MERGED_PR, which is this module declining earlier and
@@ -223,14 +233,14 @@ async def _dispatch_bug_lens(payload: dict, serialized: dict) -> None:
     # auto-fire paths disagree about whether a ticket has been analysed.
     try:
         db = get_db()
-        await jira_ticket_repository.mark_auto_bug_analysis_dispatched(
+        _, first_time = await jira_ticket_repository.claim_auto_bug_analysis_dispatch(
             db, ticket_key=payload["ticket_key"]
         )
     except Exception:
-        logger.exception(
-            "watcher: could not claim auto-bug-analysis for %s; analysing anyway",
-            payload["ticket_key"],
-        )
+        logger.exception("watcher: could not claim auto-bug-analysis for %s", payload["ticket_key"])
+        return
+    if not first_time:
+        return
 
     try:
         await analyze_bug(
@@ -318,6 +328,7 @@ async def sweep_once(
             result.queue_error = f"{type(e).__name__}: {e}"
             logger.exception("watcher: unexpected error reading %s queue", project_key)
 
+    queue = list(dict.fromkeys(key.upper() for key in queue))
     result.scanned = len(queue)
 
     # One probe per sweep, before any ticket: a plan written while GitHub
@@ -418,17 +429,94 @@ async def sweep_once(
                     TicketOutcome(c.key, "skipped", SKIP_CAP_REACHED)
                 )
             continue
-        if group.is_group:
-            made = await _generate_group(group, members, result, dry_run=dry_run)
-        else:
-            made = await _generate_one(members[0], result, dry_run=dry_run, group=group)
-        generated += int(made)
+        generated += int(await _plan_group(group, members, result, dry_run=dry_run))
 
     # A dry run shows what a sweep would do and has no side effects, so it
     # neither alerts nor touches the alert state a real sweep dedupes on.
     if not dry_run:
         alert_no_pr_tickets(result)
     return result
+
+
+async def _plan_group(
+    group: related_tickets.TicketGroup, members: list[_Candidate], result: SweepResult,
+    *, dry_run: bool,
+) -> bool:
+    """Claim every member before generating a single or grouped plan."""
+    claims = None
+    owner = uuid.uuid4().hex
+    keys = sorted(c.key for c in members)
+    held: list[str] = []
+    keep_lease = False
+    timed_out = False
+    outcome_start = len(result.outcomes)
+    started = False
+    try:
+        async with asyncio.timeout(PLAN_WORK_TIMEOUT_SECONDS):
+            claims = get_db()[PLAN_CLAIMS]
+            for key in keys:
+                if not dry_run and await ticket_lease_repository.claim(
+                    claims, ticket_key=key, owner=owner, lease_seconds=PLAN_LEASE_SECONDS
+                ):
+                    held.append(key)
+                    continue
+                lease = await claims.find_one({"_id": key, "expires_at": {"$gt": utcnow()}})
+                if lease and not lease.get("owner"):
+                    reason = SKIP_COOLDOWN
+                    break
+                if not dry_run or lease:
+                    reason = SKIP_PLAN_IN_PROGRESS
+                    break
+            else:
+                key = None
+                reason = None
+                # Plans and attempt history are separate documents. A watcher
+                # may have finished between the cheap screen and this claim.
+                if not dry_run:
+                    for key in keys:
+                        reason = await _screen(key)
+                        if reason:
+                            break
+            if reason:
+                for c in members:
+                    result.outcomes.append(TicketOutcome(c.key, "skipped", reason, key))
+                return False
+
+            started = not dry_run
+            if group.is_group:
+                return await _generate_group(group, members, result, dry_run=dry_run)
+            return await _generate_one(members[0], result, dry_run=dry_run, group=group)
+    except asyncio.CancelledError:
+        # A request may still be in flight. Leave recovery to expiry.
+        keep_lease = started
+        raise
+    except Exception as exc:
+        timed_out = isinstance(exc, TimeoutError)
+        # A timeout after saving a plan can interrupt a follow-up; keep the
+        # generation outcome that was already recorded.
+        if len(result.outcomes) > outcome_start:
+            logger.exception("watcher: follow-up failed for %s", keys)
+            return any(o.action == "generated" for o in result.outcomes[outcome_start:])
+        logger.exception("watcher: could not %s plan for %s",
+                         "generate" if started else "claim", keys)
+        reason = "generate_failed" if started else "claim_failed"
+        detail = f"{type(exc).__name__}: {exc}"
+        for c in members:
+            result.outcomes.append(TicketOutcome(c.key, "failed", reason, detail))
+        return False
+    finally:
+        cooldown = 0.0
+        if started and any(o.action == "failed" for o in result.outcomes[outcome_start:]):
+            cooldown = settings.watch_retry_cooldown_hours
+        if timed_out and started:
+            cooldown = max(cooldown, (PLAN_LEASE_SECONDS - PLAN_WORK_TIMEOUT_SECONDS) / 3600)
+        for key in () if keep_lease else held:
+            try:
+                await ticket_lease_repository.release(
+                    claims, ticket_key=key, owner=owner, cooldown_hours=cooldown
+                )
+            except Exception:
+                logger.exception("watcher: could not release plan claim for %s", key)
 
 
 async def _generate_one(
@@ -475,6 +563,12 @@ async def _generate_one(
         result.outcomes.append(
             TicketOutcome(ticket_key, "skipped", SKIP_NO_SOURCE)
         )
+        return False
+
+    if plan.get("not_persisted"):
+        result.outcomes.append(TicketOutcome(
+            ticket_key, "failed", "persist_failed", plan.get("persistence_error"),
+        ))
         return False
 
     case_count = _case_count(plan)
@@ -534,6 +628,13 @@ async def _generate_group(
     if plan.get("no_source"):
         for c in members:
             result.outcomes.append(TicketOutcome(c.key, "skipped", SKIP_NO_SOURCE, together))
+        return False
+
+    if plan.get("not_persisted"):
+        for c in members:
+            result.outcomes.append(TicketOutcome(
+                c.key, "failed", "persist_failed", plan.get("persistence_error"),
+            ))
         return False
 
     case_count = _case_count(plan)

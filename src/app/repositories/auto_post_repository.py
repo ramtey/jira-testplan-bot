@@ -8,13 +8,13 @@ a fetch overlapping a sweep would write the stale value back over this one.
 
 from __future__ import annotations
 
-from datetime import timedelta, timezone
+from datetime import timezone
 
 from motor.motor_asyncio import AsyncIOMotorDatabase
 from pymongo import ReturnDocument
-from pymongo.errors import DuplicateKeyError
 
 from src.app.db.base import utcnow
+from . import ticket_lease_repository
 
 COLLECTION = "auto_post_outcomes"
 # Append-only history for `testplan auto-post`: one row per change of a
@@ -31,32 +31,13 @@ CLAIMS = "auto_post_claims"
 async def claim(
     db: AsyncIOMotorDatabase, *, ticket_key: str, owner: str, lease_seconds: int
 ) -> bool:
-    """Take the ticket's posting lease; False while someone else holds it.
-
-    `_id` is the ticket, so Mongo's own unique `_id` does the work and no
-    index is needed. The filter matches only an expired lease: a live one
-    makes the upsert insert a second `_id`, which Mongo refuses. A holder
-    that died is outlived by its lease, never by a person clearing it.
-    """
-    now = utcnow()
-    try:
-        await db[CLAIMS].find_one_and_update(
-            {"_id": ticket_key.upper(), "expires_at": {"$lte": now}},
-            {"$set": {
-                "owner": owner,
-                "claimed_at": now,
-                "expires_at": now + timedelta(seconds=lease_seconds),
-            }},
-            upsert=True,
-        )
-    except DuplicateKeyError:
-        return False
-    return True
+    return await ticket_lease_repository.claim(
+        db[CLAIMS], ticket_key=ticket_key, owner=owner, lease_seconds=lease_seconds
+    )
 
 
 async def release(db: AsyncIOMotorDatabase, *, ticket_key: str, owner: str) -> None:
-    """Drop the lease, only if `owner` still holds it."""
-    await db[CLAIMS].delete_one({"_id": ticket_key.upper(), "owner": owner})
+    await ticket_lease_repository.release(db[CLAIMS], ticket_key=ticket_key, owner=owner)
 
 
 async def record(
