@@ -8,6 +8,8 @@ import json
 import os
 from contextvars import ContextVar
 from datetime import timedelta
+
+from app.db.base import _as_aware
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -271,7 +273,8 @@ async def test_bug_lens_dispatch_and_snapshot_can_race(watchers):
     assert sorted((first[1], second[1])) == [False, True]
     ticket = await db.jira_tickets.find_one({"ticket_key": KEY})
     assert ticket["status"] == "In Testing"
-    assert ticket["auto_bug_analysis_dispatched_at"] == first[0]
+    # The mongomock fallback returns naive datetimes; the real client is tz_aware.
+    assert _as_aware(ticket["auto_bug_analysis_dispatched_at"]) == first[0]
 
 
 async def test_overlapping_group_releases_the_leases_it_acquired(watchers, tracker, monkeypatch):
