@@ -10,6 +10,8 @@ import { holdReasonLabel } from '../hooks/useTicketHold'
 import { Btn, Cbx, Alert, Modal } from './ui'
 import { describeAutoPost } from '../utils/autoPost'
 import { walkthroughPromptCopy } from '../utils/walkthroughGate'
+import { envsParam, needsConfirmation } from '../utils/deployCheck'
+import { DeployCheckAlert, DeployCheckPill } from './DeployCheck'
 
 // Match the CSS exit duration so the feedback element stays in the DOM long enough.
 const MESSAGE_EXIT_MS = 220
@@ -876,6 +878,14 @@ function WorkflowActions({
   // Why the ticket has no walkthrough. The server requires it with the
   // override and prints it in the pass comment ("No walkthrough video: …").
   const [overrideReason, setOverrideReason] = useState('')
+  // Sign-off deploy check for Pass to UAT: is each repo's fix on the
+  // environments the pass depends on (the "Tested in" chips; Integ default)?
+  // `deployPrompt` is the server's 409 deploy_unconfirmed, awaiting an
+  // explicit "proceed anyway".
+  const [deploy, setDeploy] = useState(null)
+  const [deployLoading, setDeployLoading] = useState(false)
+  const [deployPrompt, setDeployPrompt] = useState(null)
+  const [deployReason, setDeployReason] = useState('')
   // Refs so the "insert [[img:filename]]" chip button can drop the token
   // at the current caret position in whichever textarea the tester is
   // filling out: the Reason on fail-back, the Notes on pass-to-UAT.
@@ -1165,6 +1175,34 @@ function WorkflowActions({
     }
   }, [failMenuOpen])
 
+  const passVisible = isWorkflowEnabledForTicket(ticketKey) &&
+    ACTIONS.some((a) => a.id === 'pass-to-uat' && a.showWhen(currentStatus))
+  const passFormOpen = noteForAction?.id === 'pass-to-uat'
+  const deployEnvs = envsParam(
+    passFormOpen ? environments : detectEnvironments(description, comments),
+  )
+  useEffect(() => {
+    if (!passVisible || !ticketKey) {
+      setDeploy(null)
+      return undefined
+    }
+    let alive = true
+    setDeployLoading(true)
+    const q = deployEnvs ? `&envs=${encodeURIComponent(deployEnvs)}` : ''
+    fetch(`${API_BASE_URL}/tickets/${ticketKey}/deploy-check?step=uat${q}`)
+      .then(async (res) => (res.ok ? res.json() : {
+        status: 'unconfirmed', needs_confirmation: true, step: 'uat', step_label: 'Pass to UAT',
+        notes: [], lines: [`couldn't confirm deploy: the check answered HTTP ${res.status}`],
+      }))
+      .catch((e) => ({
+        status: 'unconfirmed', needs_confirmation: true, step: 'uat', step_label: 'Pass to UAT',
+        notes: [], lines: [`couldn't confirm deploy: ${e.message}`],
+      }))
+      .then((data) => { if (alive) setDeploy(data) })
+      .finally(() => { if (alive) setDeployLoading(false) })
+    return () => { alive = false }
+  }, [passVisible, ticketKey, deployEnvs])
+
   if (!isWorkflowEnabledForTicket(ticketKey)) return null
 
   const visibleActions = ACTIONS.filter((a) => a.showWhen(currentStatus))
@@ -1340,10 +1378,38 @@ function WorkflowActions({
           })
           return
         }
+        // Server-side deploy check: the fix is not on (or could not be
+        // confirmed on) the environments this pass depends on. Ask; the retry
+        // carries the explicit override, which the server records.
+        if (
+          response.status === 409 &&
+          data.detail &&
+          typeof data.detail === 'object' &&
+          data.detail.error_code === 'deploy_unconfirmed' &&
+          !(body && body.override_deploy_check)
+        ) {
+          setPendingAction(null)
+          setDeployReason('')
+          if (data.detail.deploy_check) setDeploy(data.detail.deploy_check)
+          setDeployPrompt({
+            check: data.detail.deploy_check || null,
+            message: data.detail.message,
+            retry: (why) => {
+              setDeployPrompt(null)
+              runAction(
+                action,
+                { ...(body || {}), override_deploy_check: true, override_deploy_reason: why || null },
+                files,
+                overrideWalkthrough,
+              )
+            },
+          })
+          return
+        }
         const detailText =
           typeof data.detail === 'string'
             ? data.detail
-            : `Action failed (${response.status})`
+            : data.detail?.message || `Action failed (${response.status})`
         throw new Error(detailText)
       }
       const assigneeText =
@@ -1523,6 +1589,9 @@ function WorkflowActions({
               Ready to hand off
             </button>
           )}
+          {passVisible && (
+            <DeployCheckPill check={deploy} loading={deployLoading && !deploy} targetId="workflow-deploy-check" />
+          )}
           {(() => {
             // The two bounce-backs share the same verb and differ only in the
             // column they return to. One split-button commits the bounce to the
@@ -1613,6 +1682,10 @@ function WorkflowActions({
         </div>
       )}
 
+      {!noteForAction && passVisible && needsConfirmation(deploy) && (
+        <DeployCheckAlert id="workflow-deploy-check" check={deploy} />
+      )}
+
       {noteForAction && (
         <form
           onSubmit={onNoteSubmit}
@@ -1673,6 +1746,10 @@ function WorkflowActions({
                 Tip: click ⇢ on an attached file to inline it next to a specific bullet, or type <code>![](https://…)</code> for an image URL.
               </div>
             </div>
+          )}
+
+          {noteForAction.id === 'pass-to-uat' && (
+            <DeployCheckAlert id="workflow-deploy-check" check={deploy} />
           )}
 
           <div style={{ display: 'grid', gridTemplateColumns: '160px 1fr', gap: 'var(--s-6) var(--s-7)', alignItems: 'start' }}>
@@ -1839,6 +1916,9 @@ function WorkflowActions({
               />
             )}
             <span style={{ flex: 1 }} />
+            {noteForAction.id === 'pass-to-uat' && (
+              <DeployCheckPill check={deploy} loading={deployLoading} targetId="workflow-deploy-check" />
+            )}
             <Btn variant="ghost" onClick={closeNoteForm} disabled={pendingAction !== null}>Cancel</Btn>
             <Btn
               type="submit"
@@ -1877,6 +1957,47 @@ function WorkflowActions({
           because this ticket is high-complexity with no walkthrough. Confirm
           resubmits with the override flag; cancel leaves the form open so
           the user can add a Loom / screenshot / notes and try again. */}
+      {/* Server-side deploy check: the pass depends on an environment the
+          fix is not confirmed on. Nothing moved; "Proceed anyway" resubmits
+          with the override, recorded with who and when and said in the
+          pass comment. */}
+      {deployPrompt && (
+        <Modal
+          title="The fix isn't confirmed on the test environment"
+          sub="Nothing has moved yet. Passing anyway is recorded and said in the pass comment."
+          onClose={() => setDeployPrompt(null)}
+          width={520}
+          foot={
+            <>
+              <Btn variant="ghost" onClick={() => setDeployPrompt(null)}>
+                Don't pass yet
+              </Btn>
+              <Btn
+                variant="primary"
+                icon="check"
+                onClick={() => deployPrompt.retry(deployReason.trim())}
+              >
+                Proceed anyway
+              </Btn>
+            </>
+          }
+        >
+          {deployPrompt.check
+            ? <DeployCheckAlert check={deployPrompt.check} />
+            : <div style={{ fontSize: 'var(--t-sm)', color: 'var(--fg)' }}>{deployPrompt.message}</div>}
+          <label style={{ display: 'block', marginTop: 12, fontSize: 'var(--t-sm)', color: 'var(--fg)' }}>
+            Why pass anyway? (optional; recorded and shown in the pass comment)
+            <textarea
+              value={deployReason}
+              onChange={(e) => setDeployReason(e.target.value)}
+              rows={2}
+              placeholder="e.g. verified on staging instead; integ is borrowed by a feature branch"
+              style={{ display: 'block', width: '100%', marginTop: 6, boxSizing: 'border-box' }}
+            />
+          </label>
+        </Modal>
+      )}
+
       {walkthroughOverridePrompt && (
         <Modal
           title={walkthroughPromptCopy(walkthroughOverridePrompt.reason).title}

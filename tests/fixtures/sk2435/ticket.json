@@ -1,0 +1,32 @@
+{
+ "ticket_key": "SK-2435",
+ "plan_id": 879,
+ "pull_requests": [
+  {
+   "number": 528,
+   "repository": "example-org/files-ui",
+   "status": "MERGED",
+   "url": "https://github.com/example-org/files-ui/pull/528",
+   "title": "SK-2435 feat(header): single-line scrollable file tabs on mobile",
+   "merge_commit_sha": "e5817ee3b71096f28c81a8d26139ad3853dd8e41",
+   "merged_at": "2026-12-07T23:10:00Z",
+   "files_changed": [
+    {
+     "filename": "src/components/layout/app-header/mobile-menu/mobile-menu.tsx"
+    },
+    {
+     "filename": "src/components/layout/app-header/tabs/mobile-header-tabs.test.tsx"
+    },
+    {
+     "filename": "src/components/layout/app-header/tabs/mobile-header-tabs.tsx"
+    },
+    {
+     "filename": "src/components/layout/app-header/tabs/old-forms-layout-header-tabs.tsx"
+    },
+    {
+     "filename": "src/hooks/use-net-sheet-animation-bar.ts"
+    }
+   ]
+  }
+ ]
+}

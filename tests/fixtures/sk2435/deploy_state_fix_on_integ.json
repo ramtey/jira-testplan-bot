@@ -1,0 +1,83 @@
+{
+ "read_at": "2026-12-09T16:53Z (integ values commit cfc80ff, set 16:16:19Z)",
+ "deploy_state": [
+  {
+   "repo": "example-org/files-ui",
+   "env": "integ",
+   "source": "example-org/app-deployments/forms/files-ui/integ-west/values.yaml",
+   "tag": "dev-8669c55",
+   "deployed_commit": "8669c55",
+   "error": null,
+   "role": "unknown",
+   "hosts": [],
+   "signals": [],
+   "service": null,
+   "kind": null,
+   "context": null,
+   "dockerfile": null,
+   "ships": null,
+   "source_commit": null,
+   "prs": [
+    {
+     "number": 528,
+     "url": "https://github.com/example-org/files-ui/pull/528",
+     "included": true,
+     "detail": "",
+     "ships": null
+    }
+   ]
+  },
+  {
+   "repo": "example-org/files-ui",
+   "env": "staging",
+   "source": "example-org/app-deployments/forms/files-ui/staging-east/values.yaml",
+   "tag": "hotfixv2.56.4-f03c49e",
+   "deployed_commit": "f03c49e",
+   "error": null,
+   "role": "unknown",
+   "hosts": [],
+   "signals": [],
+   "service": null,
+   "kind": null,
+   "context": null,
+   "dockerfile": null,
+   "ships": null,
+   "source_commit": null,
+   "prs": [
+    {
+     "number": 528,
+     "url": "https://github.com/example-org/files-ui/pull/528",
+     "included": false,
+     "detail": "",
+     "ships": null
+    }
+   ]
+  },
+  {
+   "repo": "example-org/files-ui",
+   "env": "prod",
+   "source": "example-org/app-deployments/forms/files-ui/ss-prod-west/values.yaml",
+   "tag": "hotfixv2.56.4-f03c49e",
+   "deployed_commit": "f03c49e",
+   "error": null,
+   "role": "unknown",
+   "hosts": [],
+   "signals": [],
+   "service": null,
+   "kind": null,
+   "context": null,
+   "dockerfile": null,
+   "ships": null,
+   "source_commit": null,
+   "prs": [
+    {
+     "number": 528,
+     "url": "https://github.com/example-org/files-ui/pull/528",
+     "included": false,
+     "detail": "",
+     "ships": null
+    }
+   ]
+  }
+ ]
+}

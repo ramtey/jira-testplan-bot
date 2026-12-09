@@ -13,6 +13,7 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from . import deploy_check
 from .db.mongo import get_db
 from .repositories import uat_run_repository
 from .config import settings
@@ -78,6 +79,10 @@ class ReviewDecision(BaseModel):
     # None to leave the ticket where it is.
     next_step: str | None = None
     notes: str | None = None
+    # The reviewer's explicit "proceed anyway" over a deploy-check warning
+    # (deploy_unconfirmed), and why. Recorded with who and when.
+    proceed_anyway: bool = False
+    proceed_reason: str | None = None
 
 
 class FileBugRequest(BaseModel):
@@ -129,6 +134,20 @@ async def runs_for_ticket(ticket_key: str):
          "finished_at": r.finished_at.isoformat() if r.finished_at else None,
          "tracker_outcome": (r.tracker or {}).get("outcome")}
         for r in runs]}
+
+
+@router.get("/tickets/{ticket_key}/deploy-check")
+async def ticket_deploy_check(ticket_key: str, step: str = "uat", envs: str | None = None):
+    """Whether each repo's fix is on the environment a sign-off depends on.
+
+    ``step`` is ``uat`` (``envs``: the Pass to UAT form's chips, comma
+    separated; default UAT_TEST_ENV) or ``release`` (staging or prod). Always
+    a fresh read; a failed read answers 200 with status ``unconfirmed``.
+    """
+    if step not in deploy_check.STEPS:
+        raise HTTPException(status_code=422, detail=f"step must be one of {', '.join(deploy_check.STEPS)}")
+    env_list = [e.strip() for e in (envs or "").split(",") if e.strip()]
+    return await deploy_check.check(ticket_key, step, env_list)
 
 
 @router.get("/uat-runs/{run_id}/review")
@@ -203,7 +222,9 @@ async def approve(run_id: int, request: ReviewDecision):
     db = get_db()
     run = await _run(db, run_id)
     try:
-        run = await uat_review.approve(db, run, next_step=request.next_step, notes=request.notes)
+        run = await uat_review.approve(db, run, next_step=request.next_step, notes=request.notes,
+                                       proceed_anyway=request.proceed_anyway,
+                                       proceed_reason=request.proceed_reason)
     except RunRefused as e:
         raise _refused(e)
     return await uat_review.review_view(db, run)

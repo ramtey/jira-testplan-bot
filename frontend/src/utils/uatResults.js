@@ -3,6 +3,8 @@
 // under node through scripts/format-uat-results.mjs). Input is the run's
 // review view from GET /uat-runs/{id}/review.
 
+import { deployCheckLine } from './deployCheck.js'
+
 export const UAT_RESULTS_MARKER = '🤖 UAT run results'
 
 export const NEXT_STEP_LABELS = {
@@ -120,6 +122,10 @@ export const formatUatResultsAsJira = (view, opts = {}) => {
   )
   lines.push(`**Next step:** ${nextStepLabel(nextStep)}`)
   if (notes.trim()) lines.push(`**Reviewer notes:** ${notes.trim().replace(/\n+/g, ' ')}`)
+  // Said whenever the deploy check warned at approval, whatever the next step.
+  const deploy = 'deployCheck' in opts ? opts.deployCheck : review.deploy_check
+  const deployLine = deployCheckLine(deploy, 'deployOverride' in opts ? opts.deployOverride : deploy?.override)
+  if (deployLine) lines.push(deployLine)
 
   if ((view.builds || []).length) {
     lines.push('', '### Builds tested')

@@ -36,7 +36,7 @@ from .jira_client import (
 )
 from .models import LOOM_URL_RE, WorkflowActionRequest, video_url_re
 from .repositories import walkthrough_repository
-from . import uat_readiness
+from . import deploy_check, uat_readiness
 from .services import auto_post
 from .services import uat_video
 
@@ -374,6 +374,54 @@ _WALKTHROUGH_GATE_MESSAGES = {
         "override_missing_walkthrough=true."
     ),
 }
+
+
+async def _enforce_pass_to_uat_deploy_check(
+    issue_key: str,
+    parsed_payload: WorkflowActionRequest | None,
+) -> WorkflowActionRequest | None:
+    """Server-side deploy check for Pass to UAT (``deploy_check``, step uat).
+
+    The environments are the form's "Tested in" chips (UAT_TEST_ENV when none
+    are sent). When a repo's fix is not on one of them, or its deploy could
+    not be confirmed, the request is refused with a 409 ``deploy_unconfirmed``
+    before any Jira call, carrying the check so the form can show it. With
+    ``override_deploy_check`` the pass goes ahead: the choice is recorded with
+    who and when, and one line about it is added to the pass comment.
+    """
+    envs = parsed_payload.environments if parsed_payload else None
+    checked = await deploy_check.check(issue_key, "uat", envs, use_cache=True)
+    if not checked.get("needs_confirmation"):
+        return parsed_payload
+    if not (parsed_payload and parsed_payload.override_deploy_check):
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error_code": "deploy_unconfirmed",
+                "message": "The fix is not confirmed on the environment this pass depends on: "
+                           + "; ".join(checked.get("lines") or []) + ".",
+                "deploy_check": checked,
+            },
+        )
+    try:
+        db = get_db()
+    except Exception as exc:  # the override is still said on the ticket
+        logger.warning("deploy-check override on %s not recorded: %s", issue_key, exc)
+        db = None
+    override = (
+        await deploy_check.record_override(
+            db, ticket_key=issue_key, result=checked, route="workflow",
+            reason=parsed_payload.override_deploy_reason,
+        )
+        if db is not None else None
+    )
+    line = deploy_check.comment_line(checked, override or {"actor": None})
+    if parsed_payload.override_deploy_reason and parsed_payload.override_deploy_reason.strip():
+        line = f"{line} Reason: {parsed_payload.override_deploy_reason.strip()}"
+    summary = (parsed_payload.summary or "").strip()
+    return parsed_payload.model_copy(
+        update={"summary": f"{summary}\n\n{line}".strip() if summary else line}
+    )
 
 
 async def _publish_local_walkthrough(
@@ -739,6 +787,7 @@ async def run_workflow_action(
 
     if action == "pass-to-uat":
         await _enforce_pass_to_uat_walkthrough_gate(issue_key, parsed_payload, images)
+        parsed_payload = await _enforce_pass_to_uat_deploy_check(issue_key, parsed_payload)
 
     image_files = await _validate_and_read_images(images)
 

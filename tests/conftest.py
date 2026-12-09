@@ -302,3 +302,27 @@ def isolated_figma_probe_cache(monkeypatch: pytest.MonkeyPatch, tmp_path):
 
     monkeypatch.setattr(token_service, "FIGMA_PROBE_CACHE_PATH",
                         tmp_path / "figma-probe.json")
+
+
+@pytest.fixture(autouse=True)
+def no_live_deploy_reads(monkeypatch: pytest.MonkeyPatch):
+    """Keep the sign-off deploy check (``deploy_check``) off real Jira and GitHub.
+
+    Pass to UAT and the UAT review's Approve & post both read the ticket's
+    deploy state through ``uat_runs.read_ticket_builds``. Unpatched, every
+    workflow test would read a live ticket. The default here is a ticket with
+    no code PR (nothing to check, so no warning); tests about deploys patch
+    ``read_ticket_builds`` themselves, which takes precedence. The check's
+    short cache is cleared so one test's read never answers another's.
+    """
+    from src.app import deploy_check
+    from src.app.services import uat_runs
+
+    async def _no_prs(key, jira=None):
+        return {"issue_type": "Story", "status": "In Testing", "dev_status_unavailable": False,
+                "targets": [], "builds": [], "pr_count": 0, "deploy_errors": []}
+
+    monkeypatch.setattr(uat_runs, "read_ticket_builds", _no_prs)
+    deploy_check.clear_cache()
+    yield
+    deploy_check.clear_cache()

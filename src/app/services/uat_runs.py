@@ -184,7 +184,17 @@ async def read_ticket_builds(ticket_key: str, *, jira: JiraClient | None = None)
     deploy_state = await plan_service._read_deploy_state(dev, deployments)
     targets = build_targets(prs, None, deploy_state,
                             deployments.get("deployments_repos") or settings.deployments_repos)
+    # Why a repo may show no deploy entry although it has a source: discovery
+    # could not read a deployments repo, or the read itself failed (the reader
+    # returns [] then). Said, so "no source" is never read as "nothing to check".
+    deploy_errors = list(deployments.get("errors") or [])
+    sources = {**(deployments.get("deploy_sources") or {}), **settings.deploy_state_sources}
+    read_repos = {d.get("repo") for d in deploy_state}
+    for repo in sorted({p.get("repository") for p in prs if p.get("repository") in sources}):
+        if repo not in read_repos:
+            deploy_errors.append(f"the deploy state of {repo} could not be read")
     return {
+        "deploy_errors": deploy_errors,
         "issue_type": issue.issue_type,
         "status": issue.status,
         "dev_status_unavailable": bool(getattr(issue, "dev_status_unavailable", False)),

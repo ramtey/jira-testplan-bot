@@ -730,6 +730,13 @@ class WorkflowActionRequest(BaseModel):
     # pass comment as "No walkthrough video: <reason>", so a skipped video is
     # always explained on the ticket (audit 2026-11-30: 0 of 15 passes had one).
     override_reason: str | None = None
+    # Pass-to-UAT only: proceed although the deploy check warns that a repo's
+    # fix is not on (or could not be confirmed on) the environments in
+    # `environments`. The server answers 409 `deploy_unconfirmed` without it;
+    # with it, the choice is recorded with who and when and the pass comment
+    # carries one line saying so. `override_deploy_reason` is optional.
+    override_deploy_check: bool = False
+    override_deploy_reason: str | None = None
     # Manual assignee override for pass-to-uat / fail-to-*. When the form
     # sends `assignee_override_set=True`, the route skips its auto-pick
     # (prior assignee → top PR contributor → unassigned) and uses

@@ -776,3 +776,24 @@ textarea.inp { padding: var(--s-4); height: auto; min-height: 80px; resize: vert
 .uat-draft .uat-detail { white-space: pre-line; overflow-wrap: anywhere; color: var(--fg); }
 .uat-draft-steps { margin: 2px 0; padding-inline-start: 20px; font-size: var(--t-xs); }
 .uat-draft-links { display: flex; flex-wrap: wrap; gap: var(--s-3); }
+
+/* Sign-off deploy check (DeployCheck.jsx). The pill sits on the action row
+   beside Approve & post / Pass to UAT: bordered and coloured, not a ghost. */
+.deploy-pill {
+  display: inline-flex; align-items: center; gap: 6px;
+  height: 28px; padding: 0 10px;
+  border: 1px solid var(--warning);
+  border-radius: var(--r-pill);
+  background: var(--warning-soft);
+  color: var(--warning);
+  font-size: var(--t-sm); font-weight: var(--w-med);
+  white-space: nowrap; cursor: pointer;
+}
+.deploy-pill[data-status="loading"] { border-color: var(--line-strong); background: transparent; color: var(--fg-subtle); cursor: default; }
+.deploy-pill .ic { width: 13px; height: 13px; }
+.deploy-check { margin: var(--s-3) 0; }
+.deploy-lines { margin: 4px 0 0; padding-left: 18px; font-family: var(--font-mono); font-size: var(--t-xs); line-height: 18px; }
+.deploy-notes { color: var(--fg-muted); }
+.deploy-meta { margin-top: 6px; font-size: var(--t-xs); color: var(--fg-muted); }
+.deploy-confirm { display: flex; gap: var(--s-3); align-items: center; flex-wrap: wrap; width: 100%; }
+.deploy-confirm input { flex: 1 1 220px; min-width: 0; }

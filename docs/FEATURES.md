@@ -364,6 +364,29 @@ opt in.
   bad clicks fail loudly instead of silently no-op'ing
 - **Endpoint**: `POST /issue/{issue_key}/workflow/{pull-to-testing|pass-to-uat|fail-to-todo|fail-to-in-progress}`
 
+### Sign-off deploy check (2026-12-09)
+
+Before a ticket is signed off, the bot reads whether each repo's fix is on
+the environment that sign-off depends on (`src/app/deploy_check.py`, from the
+same deployment read as UAT runs, never from a comment):
+
+- **Pass to UAT** (header button and form, and the UAT review's Approve &
+  post with *Pass to UAT*): the "Tested in" chips, or `UAT_TEST_ENV` (integ).
+- **Ready for Release** (the local pass-ticket script, `--target release`):
+  staging, or already prod.
+
+A missing fix shows as a bordered warning pill on the action row plus an
+alert naming the repo, environment, commit and what is deployed, e.g.
+`files-ui fix e5817ee is not on integ (integ runs featureforms-reskin-climb-c78477f)`.
+A deploy state that could not be read says "couldn't confirm deploy", never
+deployed. A repo with no deploy source is noted but not a warning; app-store
+builds (ios, android) are not checked. Passing under a warning needs an
+explicit "Proceed anyway": the server refuses with 409 `deploy_unconfirmed`
+until then, records the choice in `deploy_check_overrides` (who, when, why,
+which route), and the Jira comment carries one line saying so. Nothing moves
+on its own. `GET /tickets/{key}/deploy-check?step=uat|release&envs=…` serves
+the check.
+
 ### UAT walkthrough
 
 - **UAT walkthrough**: every plan is tagged with `uat_complexity` and a plain-language "How to test this" summary. The walkthrough is treated as the UAT hand-off *payload* — not a sibling artifact — so authoring lives inside the Pass-to-UAT form itself (a "Steps to cover in the video" collapsible above the Loom input pulls the plan's happy path, capped at 6). Planners can attach a Loom link, drag-and-drop screenshots (uploaded to Jira as attachments and rendered inline in the comment via `mediaSingle` nodes), and setup/repro notes that persist across regenerations; images and videos already uploaded to the linked PR are surfaced in the same form. A single server-side gate (`uat_readiness`) decides whether the ticket needs walkthrough material — high-complexity + no Loom/upload/notes/PR-attached media returns a 409 `walkthrough_required` before any Jira calls fire, and the UI opens a single override prompt instead of the old two-step client-side nudge

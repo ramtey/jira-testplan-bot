@@ -30,6 +30,7 @@ from ..db.models.case_result import CaseResult
 from ..db.models.uat_run import UatRun
 from ..jira_client import JiraClient
 from ..repositories import case_result_repository, plan_repository, uat_run_repository
+from .. import deploy_check
 from . import uat_bug_drafts, uat_video
 from .uat_runs import RunRefused, _live_run_plan, _record, latest_by_case, run_view
 
@@ -224,7 +225,8 @@ async def reject(db: AsyncIOMotorDatabase, run: UatRun, *, notes: str | None) ->
 
 async def approve(db: AsyncIOMotorDatabase, run: UatRun, *, next_step: str | None,
                   notes: str | None, jira: JiraClient | None = None,
-                  transition=None) -> UatRun:
+                  transition=None, proceed_anyway: bool = False,
+                  proceed_reason: str | None = None, deploy_check_fn=None) -> UatRun:
     """Approve the run and post it, or resume a post that stopped partway.
 
     Refused before anything is written when the run is not reviewable or its
@@ -232,6 +234,13 @@ async def approve(db: AsyncIOMotorDatabase, run: UatRun, *, next_step: str | Non
     tracker steps follow in order (attachments, comment, transition) and each
     one's outcome is saved as it happens. A failed step stops the sequence and
     names itself in ``tracker.outcome``; approving again resumes from it.
+
+    The deploy check (``deploy_check``, step uat) is read first. Passing to
+    UAT while it warns, or while it could not confirm the deploy, is refused
+    with ``deploy_unconfirmed`` until the reviewer says ``proceed_anyway``;
+    that choice is recorded with who and when. Every approval keeps the check
+    on ``review.deploy_check``, so the results comment says when a warning was
+    active.
     """
     resuming = run.status == "approved" and run.tracker.get("outcome") != "posted"
     if run.status != "awaiting_review" and not resuming:
@@ -245,9 +254,23 @@ async def approve(db: AsyncIOMotorDatabase, run: UatRun, *, next_step: str | Non
                 f"run {run.id} tested plan v{run.plan_version}; the live plan is "
                 f"{'v' + str(plan['live_plan_version']) if plan['live_plan_id'] else 'not posted'}. "
                 "Rerun on the live plan instead of posting old results.")
+        checked = await (deploy_check_fn or _deploy_check)(run.ticket_key)
+        override = None
+        if checked.get("needs_confirmation") and next_step == "pass-to-uat":
+            if not proceed_anyway:
+                raise RunRefused(
+                    "deploy_unconfirmed",
+                    "Passing to UAT while the fix is not confirmed on the environment it was "
+                    "tested in: " + "; ".join(checked.get("lines") or []) + ". Approve again "
+                    "with proceed_anyway to pass it anyway.",
+                    deploy_check=checked)
+            override = await deploy_check.record_override(
+                db, ticket_key=run.ticket_key, result=checked, route="uat_review",
+                reason=proceed_reason, run_id=run.id)
         run.review = {"decision": "approved", "actor": await case_result_repository.human_actor(db),
                       "at": utcnow().isoformat(), "next_step": next_step,
-                      "notes": (notes or "").strip() or None}
+                      "notes": (notes or "").strip() or None,
+                      "deploy_check": {**_check_summary(checked), "override": override}}
         run.status = "approved"
         run.tracker = {"outcome": "pending"}
         await uat_run_repository.save(db, run)
@@ -256,6 +279,16 @@ async def approve(db: AsyncIOMotorDatabase, run: UatRun, *, next_step: str | Non
         await db[CaseResult.__collection__].update_many(
             {"run_id": run.id, "actor.kind": "agent"}, {"$set": {"review_approved": True}})
     return await _post(db, run, jira=jira or JiraClient(), transition=transition)
+
+
+async def _deploy_check(ticket_key: str) -> dict:
+    """The uat deploy check, reusing the panel's read when it is fresh."""
+    return await deploy_check.check(ticket_key, "uat", use_cache=True)
+
+
+def _check_summary(checked: dict) -> dict:
+    return {k: checked.get(k) for k in
+            ("step", "families", "status", "lines", "notes", "checked_at")}
 
 
 async def repost(db: AsyncIOMotorDatabase, run: UatRun, *, jira: JiraClient | None = None,

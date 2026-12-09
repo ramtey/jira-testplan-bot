@@ -11,6 +11,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { API_BASE_URL, useJiraTicketUrl } from '../config'
 import { Alert, Btn, Chip, Coll, ErrNote, SectLbl } from './ui'
 import Icon from './Icon'
+import { DeployCheckAlert, DeployCheckPill } from './DeployCheck'
+import { needsConfirmation } from '../utils/deployCheck'
 import {
   NEXT_STEP_LABELS,
   NOT_RUN_LABELS,
@@ -219,6 +221,11 @@ export default function UatReviewPanel({ ticketKey }) {
   const [nextStep, setNextStep] = useState(undefined)
   const [notes, setNotes] = useState('')
   const [rejecting, setRejecting] = useState(false)
+  // The sign-off deploy check (step uat): is each repo's fix on integ?
+  const [deploy, setDeploy] = useState(null)
+  const [deployLoading, setDeployLoading] = useState(false)
+  const [confirmingDeploy, setConfirmingDeploy] = useState(false)
+  const [proceedReason, setProceedReason] = useState('')
   // Responses for a ticket the panel has since left are dropped.
   const keyRef = useRef(ticketKey)
   keyRef.current = ticketKey
@@ -246,12 +253,52 @@ export default function UatReviewPanel({ ticketKey }) {
 
   useEffect(() => { load() }, [load])
 
+  const awaitingReview = view?.status === 'awaiting_review'
+  const loadDeploy = useCallback(async () => {
+    const key = ticketKey
+    setDeployLoading(true)
+    try {
+      const res = await fetch(`${API_BASE_URL}/tickets/${key}/deploy-check?step=uat`)
+      const data = res.ok ? await res.json() : {
+        status: 'unconfirmed', needs_confirmation: true, step: 'uat', step_label: 'Pass to UAT',
+        families: [], notes: [], lines: [`couldn't confirm deploy: the check answered HTTP ${res.status}`],
+      }
+      if (keyRef.current === key) setDeploy(data)
+    } catch (e) {
+      if (keyRef.current === key) {
+        setDeploy({
+          status: 'unconfirmed', needs_confirmation: true, step: 'uat', step_label: 'Pass to UAT',
+          families: [], notes: [], lines: [`couldn't confirm deploy: ${e.message}`],
+        })
+      }
+    } finally {
+      if (keyRef.current === key) setDeployLoading(false)
+    }
+  }, [ticketKey])
+
+  useEffect(() => {
+    setDeploy(null)
+    setConfirmingDeploy(false)
+    setProceedReason('')
+    if (awaitingReview) loadDeploy()
+  }, [awaitingReview, loadDeploy])
+
   const jiraUrl = useJiraTicketUrl(view?.ticket_key)
   const groups = useMemo(() => (view ? groupCases(view) : null), [view])
   const step = nextStep === undefined ? view?.derived_next_step ?? null : nextStep
+  const deployWarns = needsConfirmation(deploy)
   const preview = useMemo(
-    () => (view ? formatUatResultsAsJira(view, { nextStep: step, notes }) : ''),
-    [view, step, notes],
+    () => (view ? formatUatResultsAsJira(view, {
+      nextStep: step,
+      notes,
+      ...(view.status === 'awaiting_review' ? {
+        deployCheck: deploy,
+        deployOverride: deployWarns && step === 'pass-to-uat'
+          ? { actor: { name: 'You' }, reason: proceedReason.trim() || null }
+          : null,
+      } : {}),
+    }) : ''),
+    [view, step, notes, deploy, deployWarns, proceedReason],
   )
 
   if (error) return <ErrNote error={error} style={{ padding: 0, marginTop: 'var(--s-5)' }} />
@@ -266,9 +313,21 @@ export default function UatReviewPanel({ ticketKey }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       })
+      if (res.status === 409 && path === 'approve') {
+        // The server's own deploy check warned: show it and ask, never post.
+        const body = await res.clone().json().catch(() => null)
+        if (body?.detail?.error === 'deploy_unconfirmed') {
+          if (body.detail.deploy_check) setDeploy(body.detail.deploy_check)
+          setConfirmingDeploy(true)
+          return
+        }
+      }
       if (!res.ok) throw new Error(await errorText(res))
       const v = await res.json()
-      if (keyRef.current === ticketKey) setView(v)
+      if (keyRef.current === ticketKey) {
+        setView(v)
+        setConfirmingDeploy(false)
+      }
     } catch (e) {
       setActionError(e.message)
     } finally {
@@ -404,15 +463,35 @@ export default function UatReviewPanel({ ticketKey }) {
             </div>
             <textarea className="uat-input" rows={2} placeholder="Notes for the developer (optional)"
               value={notes} onChange={(e) => setNotes(e.target.value)} />
+            <DeployCheckAlert id="uat-deploy-check" check={deploy}
+              action={<Btn variant="ghost" size="sm" icon="refresh" loading={deployLoading}
+                onClick={loadDeploy} title="Read the deploy state again">Recheck</Btn>} />
             <Coll icon="message" title="Comment preview" preview="exactly what will be posted">
               <pre className="uat-preview">{preview}</pre>
             </Coll>
-            {!rejecting ? (
+            {confirmingDeploy && step === 'pass-to-uat' ? (
+              <div className="uat-actions deploy-confirm">
+                <DeployCheckPill check={deploy} targetId="uat-deploy-check" />
+                <input className="uat-input" placeholder="Why pass anyway? (optional, recorded)"
+                  value={proceedReason} onChange={(e) => setProceedReason(e.target.value)} />
+                <Btn variant="primary" icon="send" loading={busy} disabled={stale}
+                  onClick={() => post('approve', {
+                    next_step: step, notes, proceed_anyway: true,
+                    proceed_reason: proceedReason.trim() || null,
+                  })}>
+                  Proceed anyway & post
+                </Btn>
+                <Btn variant="ghost" disabled={busy} onClick={() => setConfirmingDeploy(false)}>Cancel</Btn>
+              </div>
+            ) : !rejecting ? (
               <div className="uat-actions">
                 <Btn variant="primary" icon="send" loading={busy} disabled={stale}
-                  onClick={() => post('approve', { next_step: step, notes })}>
-                  Approve & post{step ? ` · ${nextStepLabel(step)}` : ''}
+                  onClick={() => (deployWarns && step === 'pass-to-uat'
+                    ? setConfirmingDeploy(true)
+                    : post('approve', { next_step: step, notes }))}>
+                  Approve & post{step ? ` · ${nextStepLabel(step)}` : ''}{deployWarns && step === 'pass-to-uat' ? '…' : ''}
                 </Btn>
+                <DeployCheckPill check={deploy} loading={deployLoading} targetId="uat-deploy-check" />
                 <Btn variant="danger-soft" icon="x" disabled={busy} onClick={() => setRejecting(true)}>Reject…</Btn>
               </div>
             ) : (
