@@ -18,6 +18,7 @@ UatRunStatus = Literal[
     "approved",
     "rejected",
     "superseded",       # a newer run for the ticket replaced it before review
+    "nothing_to_run",   # every case already had a counting pass: no runner, no review
 ]
 
 ACTIVE_STATUSES = ("queued", "running", "waiting_for_build")
@@ -71,7 +72,10 @@ class UatRun(DocumentBase):
     # [{repo, merge_commit, pr_numbers, status: included|not_included|unverifiable|
     #   pr_not_merged, source: deploy_state|unverified, env, deployed_commit, detail}]
     builds: list[dict[str, Any]] = Field(default_factory=list)
-    # {case_id: {"leg": profile | None, "repos": [...], "not_run": {code, detail} | None}}
+    # {case_id: {"leg": profile | None, "repos": [...], "not_run": {code, detail} | None,
+    #  "skipped": {code: "already_passed", by, actor_kind, at, result_id, detail} | None}}
+    # A skipped case already had a counting pass when it was routed: no leg,
+    # no Not Run, never counted as Not Run (`uat_runs.already_passed`).
     routing: dict[str, dict[str, Any]] = Field(default_factory=dict)
     ticket_snapshot: dict[str, Any] = Field(default_factory=dict)
     budget_usd: float | None = None

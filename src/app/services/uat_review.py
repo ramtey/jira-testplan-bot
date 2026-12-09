@@ -57,13 +57,13 @@ def derive_next_step(counts: dict[str, int]) -> str | None:
 
     Any failure sends the ticket back. Any case without a result that counts
     keeps it in testing, since someone still has to test it. Only an all-pass
-    run moves it on.
+    run moves it on; a case skipped as already passed is a pass here.
     """
     if counts.get("failed"):
         return "fail-to-in-progress"
     if counts.get("not_run"):
         return None
-    return "pass-to-uat" if counts.get("passed") else None
+    return "pass-to-uat" if counts.get("passed") or counts.get("skipped") else None
 
 
 def _media(run: UatRun) -> dict:

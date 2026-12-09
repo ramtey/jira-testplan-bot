@@ -79,6 +79,12 @@ function CaseRow({ c, open, onOverride, busy }) {
         {r?.flaky && <Chip size="sm" dot dotColor="var(--warning)">flaky</Chip>}
         {actor && <span className="uat-muted">by {actor}{r?.source === 'review' ? ' (override)' : ''}</span>}
       </div>
+      {c.skipped && !r && (
+        <div className="uat-detail">Not rerun: passed by {c.skipped.by}{c.skipped.at ? ` at ${c.skipped.at}` : ''}.</div>
+      )}
+      {c.skip_withdrawn && (
+        <div className="uat-detail">Skipped as already passed, but that pass was withdrawn afterwards; nothing ran it.</div>
+      )}
       {r?.not_run?.detail && <div className="uat-detail">{r.not_run.detail}</div>}
       <Evidence result={r} />
       {r?.draft_note && <div className="uat-detail">{r.draft_note}</div>}
@@ -86,7 +92,7 @@ function CaseRow({ c, open, onOverride, busy }) {
         <div className="uat-case-actions">
           {!failing ? (
             <>
-              {r?.status !== 'passed' && (
+              {r?.status !== 'passed' && !(c.skipped && !r) && (
                 <Btn size="sm" variant="success-soft" icon="check" disabled={busy}
                   onClick={() => onOverride(c.id, 'passed', null)}>Mark passed</Btn>
               )}
@@ -293,6 +299,7 @@ export default function UatReviewPanel({ ticketKey }) {
   else if (view.status === 'approved') statusChip = <Chip size="sm" dot dotColor="var(--danger)">Approved · post incomplete</Chip>
   else if (view.status === 'queued') statusChip = <Chip size="sm" dot dotColor="var(--accent)">Queued</Chip>
   else if (view.status === 'waiting_for_build') statusChip = <Chip size="sm" dot dotColor="var(--warning)">Waiting for a deploy</Chip>
+  else if (view.status === 'nothing_to_run') statusChip = <Chip size="sm" dot dotColor="var(--success)">Nothing to run</Chip>
   else statusChip = <Chip size="sm" dot dotColor="var(--fg-faint)">{view.status}</Chip>
 
   return (
@@ -303,6 +310,7 @@ export default function UatReviewPanel({ ticketKey }) {
         {statusChip}
         <span className="uat-muted">
           plan v{view.plan_version} · {view.counts.passed} passed · {view.counts.failed} failed · {view.counts.not_run} not run
+          {view.counts.skipped ? ` · ${view.counts.skipped} already passed` : ''}
         </span>
         <span style={{ flex: 1 }} />
         <span className="uat-muted">
@@ -329,6 +337,11 @@ export default function UatReviewPanel({ ticketKey }) {
             {' '}The review opens when nothing is left to run.
           </Alert>
         )}
+        {view.status === 'nothing_to_run' && (
+          <Alert tone="muted" title="Nothing to run">
+            {view.status_reason || 'Every case already had a pass.'} No review and no Jira comment.
+          </Alert>
+        )}
         {(view.status === 'superseded' || view.status === 'cancelled') && view.status_reason && (
           <Alert tone="muted" title={view.status === 'superseded' ? 'Superseded' : 'Cancelled'}>{view.status_reason}</Alert>
         )}
@@ -353,6 +366,7 @@ export default function UatReviewPanel({ ticketKey }) {
           <Group key={code} title={`Not run: ${NOT_RUN_LABELS[code] || code}`} cases={cases} open={awaiting} onOverride={onOverride} busy={busy} />
         ))}
         <Group title="No result recorded" cases={groups.noResult} open={awaiting} onOverride={onOverride} busy={busy} />
+        <Group title="Already passed, not rerun" tone="success" cases={groups.skipped} open={awaiting} onOverride={onOverride} busy={busy} />
 
         <div className="uat-media uat-muted">
           <Icon name="paperclip" size={12} />{' '}

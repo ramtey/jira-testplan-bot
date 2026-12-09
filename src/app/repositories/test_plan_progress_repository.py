@@ -140,6 +140,13 @@ async def get_progress(
     return _view(key, row, results)
 
 
+async def states_for_key(db: AsyncIOMotorDatabase, *, progress_key: str) -> dict[str, CaseState]:
+    """Every case's `CaseState` under `progress_key`: the baseline plus results."""
+    key = progress_key.upper()
+    row = await crud.find_one(db, TestPlanProgress, {"progress_key": key})
+    return case_states(_baseline(row), await case_result_repository.list_for_key(db, progress_key=key))
+
+
 def _is_checked(states: dict[str, CaseState], case_id: str) -> bool:
     state = states.get(case_id)
     return state is not None and state.checked

@@ -149,7 +149,7 @@ Partial unique index: one active run per ticket.
 
 Statuses: `queued`, `waiting_for_plan_post`, `waiting_for_build`, `claimed`,
 `running`, `awaiting_review`, `approved`, `rejected`, `cancelled`,
-`interrupted`, `failed`, `stale_plan`. None means "done" without a reason.
+`interrupted`, `failed`, `stale_plan`, `nothing_to_run`. None means "done" without a reason.
 
 **`case_results`** (append-only): `run_id?`, `ticket_key`, `plan_id`,
 `plan_version`, `case_id`, `case_title` (snapshot),
@@ -195,6 +195,33 @@ repeated human pass writes a fresh result whenever the effective result is not
 a pass. Before this, the results view took the newest row (so a router
 `not_run` hid human passes) and approval turned an agent `not_run` into an
 untick (SK-2719 run 6 unticked 12 legacy passes on approval).
+
+**Skipping passed cases (2026-12-08, SK-3320 plan 884; Ram: "Skip passed
+cases").** Run 202 routed all 22 cases of plan 884 and reported 0 passed and
+22 Not Run, though a tester had passed 15. Now, every round, `route_round`
+reads each case's effective result from `case_states` on the run's progress
+key (`uat_runs.already_passed`) and skips the cases whose effective result is
+a counting pass. A skipped case gets no leg and no Not Run; its routing entry
+carries `skipped{code: already_passed, by, actor_kind, at, result_id,
+detail: "already passed by <who> at <when>"}`; `owed_cases` leaves it out, so
+the runner is never handed it and a runner write to it is refused
+(`case_skipped`). Run counts gain `skipped`, and a skipped case is never
+counted as Not Run. The review panel lists them as "Already passed, not
+rerun" and the Approve & post comment has a section of that name plus
+"N already passed (not rerun)" in its result line. A skipped case counts as a
+pass for the suggested next step.
+
+| Edge case | Decision |
+|---|---|
+| A person's pass | Skipped, named with the person and time. |
+| An approved agent pass | Skipped (it counts on the checklist), named "the runner (run N, approved)". An unapproved one is a proposal: routed. |
+| A legacy mark (`legacy_unknown`) | Routed. It cannot tell a person from a script (`mark-passed.sh` writes through the same PUT), so it is never taken as a person's pass. Reversible if wanted. |
+| A person's fail, clear or Not Run | Routed. |
+| A pass recorded on another plan under the same key | Skipped only when the run plan's `progress_remap` comes from that plan, the key did not change, and the id maps to itself with `confident: true`. Otherwise routed: a same-key regeneration can make an id name another case (see `plan_revision`). A carried-over pass is recorded on the new plan, so it counts. A changed key never reaches the run (it reads only its own key). |
+| A person passes a case while the run is in flight | Not routed in any later round. A waiting case a person passes no longer holds the run in `waiting_for_build`. Finalize marks an owed case a person passed as skipped instead of `run_aborted`, so it earns no retry round. A case the runner already resulted in this run keeps that result for review. |
+| A skip whose pass is withdrawn before review | Read fresh at review time: shown under "No result recorded" with `skip_withdrawn`, counted as Not Run, so the suggested step stays "stay in testing". A later round routes it again. |
+| A reviewer overrides a skipped case | Their result is shown and counted, not the skip. |
+| Every case already passed | The run ends `nothing_to_run`: no leg, no runner, no review, no comment, no transition, no alert. It is not `cancelled`, so the next sweep does not queue that plan version again. |
 
 ## Decisions
 
@@ -288,6 +315,7 @@ ffmpeg must be installed either way (`brew install ffmpeg`).
 | Pass without evidence | 422 |
 | Backend predates the routes | Preflight fails with "restart the backend" |
 | Human ticks during a run | Both kept with actors; disagreements highlighted |
+| Case already passed by a person (or an approved agent) | Skipped, never Not Run: "already passed by <who> at <when>"; all passed → `nothing_to_run` (see "Skipping passed cases") |
 | Window closing | Not started if it cannot finish before working hours end |
 | Web session expired | Allowlisted refresh; if it needs MFA, web cases `blocked_environment: auth` |
 
@@ -365,7 +393,8 @@ ffmpeg must be installed either way (`brew install ffmpeg`).
   awaiting review: one review per ticket.
 * Rounds instead of one pass. A run is routed in rounds (`route_round`): the
   first routes every case; later rounds route only open cases, those waiting
-  for a deploy or (once) left unfinished by a runner that died. A leg owes the
+  for a deploy or (once) left unfinished by a runner that died. Every round
+  first skips cases with a counting pass (see "Skipping passed cases"). A leg owes the
   cases routed to it whose result is missing or rerunnable from before the
   round (`owed_cases`); the runner sees only those, with no earlier result.
   When a round ends: unfinished cases → `queued` for the one retry; waiting

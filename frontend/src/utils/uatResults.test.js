@@ -71,3 +71,27 @@ test('a hosted video is a link; a fallback, a failure and a pending post each sa
   assert.match(formatUatResultsAsJira(view(media({ host: 'jira', error: 'ffmpeg is not installed' }))), /could not be made: ffmpeg is not installed/)
   assert.match(formatUatResultsAsJira(view(media(null))), /walkthrough \(2 recordings\) is linked here when the results are posted/)
 })
+
+test('cases already passed are listed as not rerun, with who and when, never as Not Run', () => {
+  const v = view({
+    counts: { passed: 1, failed: 0, not_run: 0, skipped: 2 },
+    cases: [
+      { id: 'happy_path:0', title: 'Saves an order',
+        result: { status: 'passed', actor: { kind: 'agent' }, evidence: [{ kind: 'assertion', text: '201' }] } },
+      { id: 'happy_path:1', title: 'Shows a toast', result: null,
+        skipped: { by: 'Sam Tester', at: '2026-12-08 21:04 UTC', actor_kind: 'human' } },
+      { id: 'edge_cases:0', title: 'Empty basket', result: null,
+        skipped: { by: 'the runner (run 3, approved)', at: '2026-12-07 18:00 UTC', actor_kind: 'agent' } },
+      { id: 'edge_cases:1', title: 'Old phone', result: null, skip_withdrawn: { by: 'Sam Tester' } },
+    ],
+  })
+  const g = groupCases(v)
+  assert.equal(g.skipped.length, 2)
+  assert.equal(g.noResult.length, 1)
+  const text = formatUatResultsAsJira(v)
+  assert.match(text, /\*\*Result: 1 passed · 0 failed · 0 not run · 2 already passed \(not rerun\)\*\*/)
+  assert.match(text, /### Already passed, not rerun \(2\)\n- Shows a toast — passed by Sam Tester at 2026-12-08 21:04 UTC/)
+  assert.match(text, /- Empty basket — passed by the runner \(run 3, approved\)/)
+  assert.match(text, /pass was withdrawn afterwards: Old phone/)
+  assert.doesNotMatch(text, /### Not run/)
+})

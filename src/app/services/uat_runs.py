@@ -241,6 +241,120 @@ def route_cases(cases: list[dict], targets: list[dict], builds: list[dict],
 
 
 # ---------------------------------------------------------------------------
+# Cases already passed
+# ---------------------------------------------------------------------------
+
+
+def _same_case_after_remap(remap: Any, from_plan: int, case_id: str) -> bool:
+    """Whether `case_id` on plan `from_plan` is the same case on the run's plan.
+
+    Only the run plan's own ``progress_remap`` can say so, and only for the
+    plan it was regenerated from, under an unchanged key, with the id mapped
+    to itself confidently. Anything else (a longer chain, a moved id, a weak
+    match) is not known to be the same case.
+    """
+    if not isinstance(remap, dict) or remap.get("key_changed"):
+        return False
+    if remap.get("previous_plan_id") != from_plan:
+        return False
+    for m in remap.get("mapping") or []:
+        if m.get("from") == case_id:
+            return m.get("to") == case_id and bool(m.get("confident"))
+    return False
+
+
+def _fmt_at(dt) -> str | None:
+    if dt is None:
+        return None
+    return _aware(dt).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def skip_for(state, *, run_plan_id: int, remap: Any = None) -> dict | None:
+    """The `skipped` entry for a case whose effective result is a pass that
+    makes running it again pointless, or None when it should be routed.
+
+    Skipped: a person's pass, or an agent's pass a person approved (both are
+    counting passes under ``case_states``), recorded against the run's plan
+    or carried to it. Routed: a legacy mark (``legacy_unknown`` cannot tell a
+    person from a script), any fail, clear or Not Run, and a pass recorded on
+    another plan that the run plan's remap does not confirm is the same case
+    (a same-key regeneration can make an id name another case).
+    """
+    from ..repositories.test_plan_progress_repository import CaseState
+
+    if not isinstance(state, CaseState):
+        return None
+    r = state.effective
+    if not isinstance(r, CaseResult) or r.status != "passed":
+        return None
+    actor = r.actor or {}
+    kind = actor.get("kind")
+    if kind not in ("human", "agent"):
+        return None
+    if r.plan_id != run_plan_id and not (
+        r.plan_id is not None and _same_case_after_remap(remap, r.plan_id, r.case_id)
+    ):
+        return None
+    if kind == "human":
+        by = actor.get("name") or actor.get("email") or "a person"
+    else:
+        by = f"the runner (run {r.run_id}, approved)" if r.run_id else "the runner (approved)"
+    at = _fmt_at(r.created_at)
+    return {"code": "already_passed", "by": by, "actor_kind": kind, "at": at,
+            "result_id": r.id, "plan_id": r.plan_id,
+            "detail": f"already passed by {by}" + (f" at {at}" if at else "")}
+
+
+def _plan_remap(body: Any) -> Any:
+    if isinstance(body, str):
+        try:
+            body = json.loads(body)
+        except (ValueError, TypeError):
+            return None
+    return body.get("progress_remap") if isinstance(body, dict) else None
+
+
+async def already_passed(db: AsyncIOMotorDatabase, run: UatRun, *, body: Any = None) -> dict[str, dict]:
+    """``{case_id: skipped entry}`` for every case the run need not run.
+
+    Read from the run's progress key through ``case_states``, the one
+    precedence rule, so it agrees with the checklist and the results view.
+    """
+    from ..repositories import test_plan_progress_repository
+
+    if body is None:
+        found = await plan_repository.get_plan_with_cases(db, plan_id=run.plan_id)
+        body = found[0].body if found is not None else None
+    remap = _plan_remap(body)
+    states = await test_plan_progress_repository.states_for_key(db, progress_key=run.progress_key)
+    out = {}
+    for cid, state in states.items():
+        entry = skip_for(state, run_plan_id=run.plan_id, remap=remap)
+        if entry is not None:
+            out[cid] = entry
+    return out
+
+
+def shown_skipped(case_ids, latest: dict[str, CaseResult], passed: dict[str, dict]) -> dict[str, dict]:
+    """The cases of `case_ids` a reader sees as "already passed": a counting pass,
+    and nothing from this run that is a verdict of its own.
+
+    A case the router skipped, or one a person passed after it was routed
+    while this run has only an agent Not Run (or nothing) for it: Not Run is
+    "no evidence" and never stands over a pass. An agent pass or fail from
+    this run is still shown as the run's result; the reviewer decides.
+    """
+    out = {}
+    for cid in case_ids:
+        if cid not in passed:
+            continue
+        r = latest.get(cid)
+        if r is None or ((r.actor or {}).get("kind") == "agent" and r.status == "not_run"):
+            out[cid] = passed[cid]
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Start
 # ---------------------------------------------------------------------------
 
@@ -446,6 +560,11 @@ async def route_round(db: AsyncIOMotorDatabase, run: UatRun, *, ticket: dict | N
     the review shows them from the start; a reason already recorded is not
     written again. With nothing to run the run closes (awaiting review, or
     waiting for a build).
+
+    A case that already has a counting pass (``already_passed``: a person's,
+    or an approved agent's, on this plan) is skipped, every round: it gets no
+    leg and no Not Run, and its routing says who passed it and when. So a case
+    a person passes while the run waits is not routed again.
     """
     profiles = load_profiles() if profiles is None else profiles
     ticket = ticket or await _read_ticket(run.ticket_key, jira)
@@ -454,10 +573,13 @@ async def route_round(db: AsyncIOMotorDatabase, run: UatRun, *, ticket: dict | N
         raise RunRefused("plan_missing", f"plan {run.plan_id} of run {run.id} is gone", status=500)
     cases = progress_key_service.cases_by_id(found[0].body)
     routing = route_cases(cases, ticket["targets"], ticket["builds"], profiles)
+    passed = await already_passed(db, run, body=found[0].body)
     results = await uat_run_repository.results_for_run(db, run.id)
     latest = latest_by_case(results)
     through = max((r.id for r in results), default=0)
-    open_ids = [cid for cid in routing if _open(latest.get(cid), run.rounds)]
+    skipped = shown_skipped(routing, latest, passed)
+    open_ids = [cid for cid in routing
+                if cid not in skipped and _open(latest.get(cid), run.rounds)]
     run.rounds += 1
     run.issue_type = run.issue_type or ticket["issue_type"]
     run.builds = ticket["builds"]
@@ -465,7 +587,10 @@ async def route_round(db: AsyncIOMotorDatabase, run: UatRun, *, ticket: dict | N
                            "status": (run.ticket_snapshot or {}).get("status") or ticket["status"],
                            "environment": settings.uat_test_env}
     for cid in routing:
-        run.routing.setdefault(cid, routing[cid])
+        if cid in skipped:
+            run.routing[cid] = {**routing[cid], "leg": None, "not_run": None, "skipped": skipped[cid]}
+        else:
+            run.routing.setdefault(cid, routing[cid])
     pending: set[str] = set()
     for cid in open_ids:
         r = routing[cid]
@@ -551,6 +676,9 @@ async def record_result(db: AsyncIOMotorDatabase, run: UatRun, *, leg: str, payl
     if route is None:
         raise RunRefused("unknown_case_id", f"{case_id!r} names no case in this run", status=422,
                          known=sorted(run.legs[leg].get("case_ids") or []))
+    if route.get("skipped"):
+        raise RunRefused("case_skipped",
+                         f"{case_id} was not routed: {route['skipped'].get('detail')}", status=422)
     if route.get("leg") != leg:
         where = route.get("leg") or f"no leg ({(route.get('not_run') or {}).get('code')})"
         raise RunRefused("wrong_leg", f"{case_id} is routed to {where}, not {leg}", status=422)
@@ -603,12 +731,15 @@ def owed_cases(run: UatRun, leg: str, latest: dict[str, CaseResult]) -> list[str
     A case with no result, or one still routed to this leg whose latest result
     is rerunnable and predates the round (it waited for a build that has
     landed, or its runner died). A rerunnable result written during the round
-    closes it like any other.
+    closes it like any other. A case skipped as already passed is owed by no
+    leg, even if an earlier round gave it one.
     """
     info = run.legs.get(leg) or {}
     through = int(info.get("owed_through") or 0)
     out = []
     for cid in info.get("case_ids") or []:
+        if (run.routing.get(cid) or {}).get("skipped"):
+            continue
         r = latest.get(cid)
         if r is None:
             out.append(cid)
@@ -618,11 +749,14 @@ def owed_cases(run: UatRun, leg: str, latest: dict[str, CaseResult]) -> list[str
     return out
 
 
-def counts(results: list[CaseResult]) -> dict[str, int]:
-    latest = latest_by_case(results)
-    out = {"passed": 0, "failed": 0, "not_run": 0}
-    for r in latest.values():
-        if r.status in out:
+def counts(results: list[CaseResult], skipped=(), unresolved=()) -> dict[str, int]:
+    """The run's tally. A skipped case counts once, as ``skipped``, whatever
+    the run recorded for it before it was skipped; an `unresolved` case (its
+    skip was withdrawn and nothing ran it) counts as Not Run."""
+    skipped, unresolved = set(skipped), set(unresolved)
+    out = {"passed": 0, "failed": 0, "not_run": len(unresolved), "skipped": len(skipped)}
+    for cid, r in latest_by_case(results).items():
+        if cid not in skipped and cid not in unresolved and r.status in out:
             out[r.status] += 1
     return out
 
@@ -638,11 +772,29 @@ def _result_view(r: CaseResult) -> dict:
             "recorded_at": r.created_at.isoformat() if r.created_at else None}
 
 
+async def _skips(db, run: UatRun, latest: dict[str, CaseResult], *,
+                 body: Any = None) -> tuple[dict[str, dict], set[str]]:
+    """`(skipped, unresolved)` as of now.
+
+    ``skipped``: the cases shown as already passed (`shown_skipped`), with
+    who passed them and when, read fresh so the review never repeats a pass
+    that was since withdrawn. ``unresolved``: cases the router skipped whose
+    pass was withdrawn afterwards, with nothing recorded by this run: no one
+    tested them, so they read as Not Run, never as passed.
+    """
+    skipped = shown_skipped(run.routing, latest, await already_passed(db, run, body=body))
+    unresolved = {cid for cid, route in run.routing.items()
+                  if route.get("skipped") and cid not in skipped and cid not in latest}
+    return skipped, unresolved
+
+
 async def run_view(db: AsyncIOMotorDatabase, run: UatRun, *, leg: str | None = None) -> dict:
     """The run as its runner (one leg) or a reviewer (no leg) needs it.
 
     For a leg: its cases in full, each with the builds of the repos it
     exercises and any result already recorded — a rerun skips those.
+    For a reviewer: every case, a skipped one with ``skipped`` (who passed it
+    and when) and no result, so a router Not Run never shows over a pass.
     """
     from .. import video_walkthrough
 
@@ -655,6 +807,7 @@ async def run_view(db: AsyncIOMotorDatabase, run: UatRun, *, leg: str | None = N
             body = None
     cases = {c["id"]: c for c in progress_key_service.cases_by_id(body)}
     results = latest_by_case(await uat_run_repository.results_for_run(db, run.id))
+    skipped, unresolved = await _skips(db, run, results, body=body)
     builds = {b["repo"]: b for b in run.builds}
     # A runner sees only what its leg owes this round, with no earlier result:
     # a case rerun after a build landed is not "already done".
@@ -671,7 +824,11 @@ async def run_view(db: AsyncIOMotorDatabase, run: UatRun, *, leg: str | None = N
             "builds": [builds[r] for r in route.get("repos") or [] if r in builds],
             "case": c.get("case"),
             "routed_not_run": route.get("not_run"),
-            "result": _result_view(results[cid]) if cid in results and cid not in owed else None,
+            "skipped": skipped.get(cid),
+            # The router skipped it, and the pass it skipped for was withdrawn.
+            "skip_withdrawn": route.get("skipped") if cid in unresolved else None,
+            "result": (_result_view(results[cid])
+                       if cid in results and cid not in owed and cid not in skipped else None),
         })
     out = {
         "run_id": run.id, "ticket_key": run.ticket_key, "plan_id": run.plan_id,
@@ -679,7 +836,7 @@ async def run_view(db: AsyncIOMotorDatabase, run: UatRun, *, leg: str | None = N
         "status": run.status, "status_reason": run.status_reason, "dry_run": run.dry_run,
         "evidence_dir": run.evidence_dir, "issue_type": run.issue_type,
         "builds": run.builds, "legs": run.legs, "cases": view_cases,
-        "counts": counts(list(results.values())),
+        "counts": counts(list(results.values()), skipped, unresolved),
     }
     if leg:
         out["leg"] = leg
@@ -783,7 +940,17 @@ async def finalize_leg(db: AsyncIOMotorDatabase, run: UatRun, leg: str, info: di
         code, why = "run_aborted", f"runner exited {exit_code}" + (f": {detail}" if detail else "")
     else:
         code, why = "run_aborted", detail or "runner finished without recording a result"
-    for cid in owed_cases(run, leg, results):
+    owed = owed_cases(run, leg, results)
+    # A case a person passed while the runner worked is skipped, not filled as
+    # unfinished: an unfinished case would earn a retry round for nothing.
+    passed = shown_skipped(owed, results, await already_passed(db, run)) if owed else {}
+    if passed:
+        await db[UatRun.__collection__].update_one({"_id": run.id}, {"$set": {
+            f"routing.{cid}": {**run.routing[cid], "leg": None, "not_run": None, "skipped": entry}
+            for cid, entry in passed.items()}})
+    for cid in owed:
+        if cid in passed:
+            continue
         await _record(db, run, case_id=cid, status="not_run",
                       not_run={"code": code if code in NOT_RUN_CODES else "run_aborted", "detail": why},
                       actor={"kind": "agent", "name": "finalize", "leg": leg}, source="finalize",
@@ -818,9 +985,13 @@ async def _close(db, run: UatRun) -> None:
 
     run.cost_usd = round(sum(float(l.get("cost_usd") or 0) for l in run.legs.values()), 4)
     results = await uat_run_repository.results_for_run(db, run.id)
-    run.counts = counts(results)
     latest = latest_by_case(results)
-    code_of = {cid: (r.not_run or {}).get("code") for cid, r in latest.items() if r.status == "not_run"}
+    skipped, unresolved = await _skips(db, run, latest)
+    run.counts = counts(results, skipped, unresolved)
+    # A skipped case waits for nothing and is never retried, whatever an
+    # earlier round recorded for it.
+    code_of = {cid: (r.not_run or {}).get("code") for cid, r in latest.items()
+               if r.status == "not_run" and cid not in skipped}
     waiting = sorted(c for c, code in code_of.items() if code == "waiting_for_build")
     aborted = sorted(c for c, code in code_of.items() if code == "run_aborted")
     failed = [n for n, l in run.legs.items() if l.get("status") == "failed"]
@@ -829,7 +1000,13 @@ async def _close(db, run: UatRun) -> None:
         run.lease = None
         waited_out = run.waiting_since is not None and (
             now - _aware(run.waiting_since) >= timedelta(hours=settings.uat_build_wait_hours))
-        if aborted and run.rounds < 2:
+        if run.routing and len(skipped) == len(run.routing):
+            # Nothing for the runner or a reviewer: no review, no comment, no
+            # transition. Not cancelled, so the next sweep does not queue
+            # this plan version again.
+            run.status = "nothing_to_run"
+            run.status_reason = (f"all {len(skipped)} case(s) already passed; nothing for the runner")
+        elif aborted and run.rounds < 2:
             run.status = "queued"
             run.not_before = now
             run.status_reason = f"retrying {len(aborted)} case(s) the runner did not finish"

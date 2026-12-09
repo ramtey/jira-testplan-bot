@@ -113,10 +113,19 @@ async def test_router_not_run_after_human_passes_keeps_them_passed_through_appro
         r = await api.post(f"/plans/{plan.id}/results", json={"case_id": cid, "status": "passed"})
         assert r.json()["changed"] is True
 
-    # The router's next round finds nothing runnable and writes Not Run for every case.
-    run = await uat_runs.route_round(db, await uat_run_repository.get(db, run.id), profiles={})
+    # Plan 884's stored rows: the router's next round wrote Not Run for every
+    # case, the passed ones included. The router now skips passed cases
+    # (test_uat_skip_passed.py), but rows like these exist, so the fold must
+    # still put the pass first.
+    run = await uat_run_repository.get(db, run.id)
+    for cid in ("happy_path:0", "happy_path:1", "edge_cases:0", "regression_checklist:0"):
+        await uat_runs._record(db, run, case_id=cid, status="not_run",
+                               not_run={"code": "no_runner_profile", "detail": "no runner profile covers it"},
+                               actor={"kind": "agent", "name": "router"}, source="router")
+    run = await uat_runs.route_round(db, run, profiles={})
     assert run.status == "awaiting_review"
-    assert run.counts["passed"] == 0 and run.counts["not_run"] == 5
+    assert run.counts["passed"] == 0 and run.counts["skipped"] == len(HUMAN_PASSED)
+    assert run.counts["not_run"] == 2
     router_rows = await db["case_results"].count_documents(
         {"run_id": run.id, "source": "router", "case_id": {"$in": HUMAN_PASSED}})
     assert router_rows == len(HUMAN_PASSED), "the repro needs the router's Not Run on the passed cases"
@@ -143,7 +152,8 @@ async def test_router_not_run_after_human_passes_keeps_them_passed_through_appro
                                    notes=None, jira=TrackerJira(), transition=_transition([]))
     assert run.status == "approved"
     assert await db["case_results"].count_documents(
-        {"run_id": run.id, "status": "not_run", "review_approved": True}) == 5
+        {"run_id": run.id, "status": "not_run", "review_approved": True,
+         "case_id": {"$in": HUMAN_PASSED}}) == len(HUMAN_PASSED)
     assert set(HUMAN_PASSED) <= await _checked(db, run.progress_key)
     shown = await _results(api, plan.id)
     assert all(shown[c]["status"] == "passed" for c in HUMAN_PASSED)
@@ -152,17 +162,23 @@ async def test_router_not_run_after_human_passes_keeps_them_passed_through_appro
 
 @pytest.mark.asyncio
 async def test_a_runner_that_died_does_not_turn_human_passes_into_not_run(db, monkeypatch, api):
-    """The same defect through finalize: run_aborted rows for owed cases."""
+    """The same defect through finalize: run_aborted rows for owed cases.
+
+    Finalize now skips a case a person passed while the runner worked, so no
+    run_aborted row is written for it at all; the other owed cases still get one.
+    """
     plan = await _live_plan(db)
     run = await _start(db, monkeypatch)
     await api.post(f"/plans/{plan.id}/results", json={"case_id": "happy_path:0", "status": "passed"})
     run = await uat_runs.finalize_leg(db, run, "mobile", {"exit_code": 1, "detail": "sim crashed"})
-    row = await db["case_results"].find_one({"case_id": "happy_path:0", "source": "finalize"})
+    assert await db["case_results"].find_one({"case_id": "happy_path:0", "source": "finalize"}) is None
+    row = await db["case_results"].find_one({"case_id": "edge_cases:0", "source": "finalize"})
     assert row["status"] == "not_run" and row["not_run"]["code"] == "run_aborted"
+    assert run.routing["happy_path:0"]["skipped"]["code"] == "already_passed"
 
     shown = await _results(api, plan.id)
     assert shown["happy_path:0"]["status"] == "passed"
-    assert shown["happy_path:0"]["pending"]["not_run"]["code"] == "run_aborted"
+    assert "pending" not in shown["happy_path:0"]
     await _assert_agree(db, api, plan.id, run.progress_key)
 
 

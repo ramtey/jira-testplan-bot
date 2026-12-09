@@ -302,7 +302,7 @@ async def test_a_run_with_nothing_runnable_goes_straight_to_review(db, monkeypat
     await _live_plan(db)
     run = await _start(db, monkeypatch, profiles={})
     assert run.status == "awaiting_review"
-    assert run.counts == {"passed": 0, "failed": 0, "not_run": 5}
+    assert run.counts == {"passed": 0, "failed": 0, "not_run": 5, "skipped": 0}
     assert await uat_run_repository.active_for_ticket(db, ticket_key="SK-1") is None
 
 
@@ -436,7 +436,7 @@ async def test_every_case_ends_with_a_result_or_a_reason(db, monkeypatch, api):
                            json={"exit_code": 1, "detail": "simulator crashed", "cost_usd": 0.5})).json()
     assert view["status"] == "awaiting_review", "the retry happens once"
     assert "api (exit 1)" in view["status_reason"]
-    assert view["counts"] == {"passed": 1, "failed": 0, "not_run": 4}
+    assert view["counts"] == {"passed": 1, "failed": 0, "not_run": 4, "skipped": 0}
     assert all(c["result"] for c in view["cases"])
     run = await uat_run_repository.get(db, run.id)
     assert run.cost_usd == 2.5 and run.active_ticket is None and run.finished_at

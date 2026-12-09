@@ -80,10 +80,12 @@ const actorText = (result) => {
 // Cases grouped the way the panel and the comment both read them.
 export const groupCases = (view) => {
   const needsPerson = new Set(view.needs_person_codes || [])
-  const groups = { failed: [], passed: [], needsPerson: {}, blocked: {}, noResult: [] }
+  const groups = { failed: [], passed: [], skipped: [], needsPerson: {}, blocked: {}, noResult: [] }
   for (const c of view.cases || []) {
     const r = c.result
-    if (!r) groups.noResult.push(c)
+    // Already passed before the runner got to it: not run again, not Not Run.
+    if (c.skipped && !r) groups.skipped.push(c)
+    else if (!r) groups.noResult.push(c)
     else if (r.status === 'failed') groups.failed.push(c)
     else if (r.status === 'passed') groups.passed.push(c)
     else if (r.status === 'not_run') {
@@ -111,7 +113,9 @@ export const formatUatResultsAsJira = (view, opts = {}) => {
   lines.push(`${UAT_RESULTS_MARKER} — plan v${view.plan_version} · run ${view.run_id}`)
   lines.push('')
   lines.push(
-    `**Result: ${counts.passed || 0} passed · ${counts.failed || 0} failed · ${counts.not_run || 0} not run**` +
+    `**Result: ${counts.passed || 0} passed · ${counts.failed || 0} failed · ${counts.not_run || 0} not run` +
+      (counts.skipped ? ` · ${counts.skipped} already passed (not rerun)` : '') +
+      '**' +
       (reviewer ? ` — reviewed by ${reviewer}` : ''),
   )
   lines.push(`**Next step:** ${nextStepLabel(nextStep)}`)
@@ -145,6 +149,14 @@ export const formatUatResultsAsJira = (view, opts = {}) => {
     }
   }
 
+  if (groups.skipped.length) {
+    lines.push('', `### Already passed, not rerun (${groups.skipped.length})`)
+    for (const c of groups.skipped) {
+      const s = c.skipped || {}
+      lines.push(`- ${caseLabel(c)} — passed by ${s.by || 'someone'}${s.at ? ` at ${s.at}` : ''}`)
+    }
+  }
+
   const personCount = countOf(groups.needsPerson)
   if (personCount) {
     lines.push('', `### Still needs a person (${personCount})`)
@@ -163,6 +175,10 @@ export const formatUatResultsAsJira = (view, opts = {}) => {
 
   if (groups.noResult.length) {
     lines.push('', `### No result recorded (${groups.noResult.length})`, `- ${titleList(groups.noResult)}`)
+    const withdrawn = groups.noResult.filter((c) => c.skip_withdrawn)
+    if (withdrawn.length) {
+      lines.push(`- Skipped as already passed, but that pass was withdrawn afterwards: ${titleList(withdrawn)}`)
+    }
   }
 
   const media = view.media || {}
