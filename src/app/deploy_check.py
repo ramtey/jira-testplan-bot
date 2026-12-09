@@ -136,14 +136,50 @@ def _unknown_reason(copies: list[dict]) -> str:
     return "; ".join(reasons)
 
 
+def _pr_why(p: dict) -> str:
+    if p.get("reason"):
+        return p["reason"]
+    return "linked to the ticket" if not p.get("match") else f"matched on its {p['match']}"
+
+
+def match_lines(target: dict) -> tuple[list[dict], list[str]]:
+    """``(matched, lines)``: which PRs the check treats as this ticket's fix in
+    one repo, and why (``build_targets.match_ticket_reason``), e.g.
+    "matched files-ui #528 (branch starts with SK-2435)". A PR set aside
+    (another ticket's) is said too, so a reader sees it was not missed."""
+    g = target.get("gate") or {}
+    name, commit = _short(target.get("repo")), target.get("commit")
+    gate = [p for p in (g.get("prs") if g.get("prs") is not None else [g.get("pr")]) if p]
+    matched = [{"repo": target.get("repo"), "number": p.get("number"), "url": p.get("url"),
+                "match": p.get("match"), "reason": _pr_why(p), "status": p.get("status"),
+                "sha": p.get("sha"), "checked": bool(commit) and p.get("sha") == commit}
+               for p in gate]
+    lines = []
+    if matched:
+        parts = [f"#{m['number']} ({m['reason']})" for m in matched]
+        line = f"matched {name} " + ", ".join(parts)
+        if g.get("verified") is False:
+            line += "; none is tagged with the ticket key, so this is an open question"
+        checked = [m for m in matched if m["checked"]]
+        if len(matched) > 1 and checked:
+            line += f"; checked #{checked[0]['number']}'s commit {_sha(commit)}, the newest"
+        lines.append(line)
+    for p in g.get("set_aside") or []:
+        if p:
+            lines.append(f"set aside {name} #{p.get('number')} ({_pr_why(p)})")
+    return matched, lines
+
+
 def _repo_entry(target: dict, build: dict | None, families: list[str], step: str,
                 read_errors: list[str]) -> dict:
     """One repo: its overall ``state``, the ``lines`` a person must confirm and
     the ``notes`` that are only said."""
     repo, commit = target.get("repo"), target.get("commit")
     name, sha = _short(repo), _sha(commit)
+    matched, match = match_lines(target)
     out = {"repo": repo, "commit": commit, "platform": target.get("platform"),
-           "families": families, "envs": {}, "lines": [], "notes": []}
+           "families": families, "envs": {}, "lines": [], "notes": [],
+           "matched": matched, "match": match}
 
     def done(state: str, line: str | None = None) -> dict:
         if line:
@@ -155,6 +191,9 @@ def _repo_entry(target: dict, build: dict | None, families: list[str], step: str
                                     "so the fix is on no environment")
     if target.get("platform") in APP_STORE_PLATFORMS:
         return done("not_applicable")
+    if not matched and (target.get("gate") or {}).get("set_aside"):
+        return done("not_checked", f"{name}: no linked PR is this ticket's change, so its deploy "
+                                   "was not checked")
     if not commit:
         return done("unconfirmed", f"couldn't confirm deploy of {name}: no merge commit to look for")
 
@@ -221,7 +260,7 @@ def evaluate(builds: dict, step: str, envs: Iterable[str] | None = None) -> dict
     families = families_for(step, envs)
     out: dict[str, Any] = {"step": step, "step_label": STEP_LABELS[step], "families": families,
                            "checked_at": utcnow().isoformat(), "repos": [], "lines": [],
-                           "notes": [], "status": "ok", "needs_confirmation": False}
+                           "notes": [], "match": [], "status": "ok", "needs_confirmation": False}
     if builds.get("dev_status_unavailable"):
         out.update(status="unconfirmed", needs_confirmation=True,
                    lines=["couldn't confirm deploy: the ticket's PRs could not be read from Jira"])
@@ -237,6 +276,7 @@ def evaluate(builds: dict, step: str, envs: Iterable[str] | None = None) -> dict
         out["repos"].append(entry)
         out["lines"] += entry["lines"]
         out["notes"] += entry["notes"]
+        out["match"] += entry["match"]
     states = {r["state"] for r in out["repos"]}
     if "not_deployed" in states:
         out["status"] = "warning"
@@ -250,7 +290,7 @@ def failed(step: str, envs: Iterable[str] | None, reason: str) -> dict:
     """The check when the read itself failed: unconfirmed, never ok."""
     return {"step": step, "step_label": STEP_LABELS.get(step, step),
             "families": families_for(step, envs), "checked_at": utcnow().isoformat(),
-            "repos": [], "notes": [], "status": "unconfirmed", "needs_confirmation": True,
+            "repos": [], "notes": [], "match": [], "status": "unconfirmed", "needs_confirmation": True,
             "lines": [f"couldn't confirm deploy: {reason}"]}
 
 
@@ -309,7 +349,8 @@ async def record_override(db, *, ticket_key: str, result: dict, route: str,
         actor = await case_result_repository.human_actor(db)
     row = {"ticket_key": ticket_key.upper(), "step": result.get("step"),
            "families": result.get("families"), "status": result.get("status"),
-           "lines": result.get("lines") or [], "checked_at": result.get("checked_at"),
+           "lines": result.get("lines") or [], "match": result.get("match") or [],
+           "checked_at": result.get("checked_at"),
            "route": route, "run_id": run_id, "reason": (reason or "").strip() or None,
            "actor": actor, "at": utcnow().isoformat()}
     try:

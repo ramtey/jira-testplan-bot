@@ -185,7 +185,9 @@ def _pr(n, sha, merged_at, **kw):
 def test_key_match_is_exact_and_reads_branch_title_then_commits():
     assert bt.names_key("feature/sk-12-login", "SK-12")
     assert not bt.names_key("SK-123 other", "SK-12")
-    assert bt.match_ticket({"source_branch": "x", "title": "Fix SK-12"}, ["SK-12"]) == "title"
+    assert bt.match_ticket({"source_branch": "x", "title": "SK-12: Fix it"}, ["SK-12"]) == "title"
+    # Only mentioned mid-title: not a tag, so the commits decide.
+    assert bt.match_ticket({"source_branch": "x", "title": "Fix SK-12"}, ["SK-12"]) == "unread"
     assert bt.match_ticket({"title": "chore"}, ["SK-12"], ["SK-12: wire it"]) == "commit"
     assert bt.match_ticket({"title": "chore"}, ["SK-12"], ["unrelated"]) == "none"
     assert bt.match_ticket({"title": "chore"}, ["SK-12"], None) == "unread"

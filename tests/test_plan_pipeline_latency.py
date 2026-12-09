@@ -26,6 +26,7 @@ import pytest
 project_root = Path(__file__).parent.parent
 sys.path.insert(0, str(project_root))
 
+from src.app.config import settings  # noqa: E402
 from src.app.models import GenerateTestPlanRequest, TestPlan  # noqa: E402
 from src.app.services import plan_service  # noqa: E402
 
@@ -181,6 +182,9 @@ async def test_a_regression_critic_gap_still_reaches_provenance():
                      AsyncMock(return_value=None)),
         patch.object(plan_service, "run_regression_grounding_critic", _regression),
         patch.object(plan_service, "get_llm_client", return_value=_stub_llm(_plan())),
+        # Rule AU is on in .env since 2026-12-08; with the stub provider it
+        # adds its own "could not run" line, which is not what this tests.
+        patch.object(settings, "second_review_enabled", False),
     ):
         response = await plan_service.generate_single(_request())
 

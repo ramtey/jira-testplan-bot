@@ -2242,11 +2242,18 @@ async def gather_repo_evidence(github, pull_requests: list[dict] | None, mention
     for repo, prs in by_repo.items():
         # The build gate's PRs (build_targets.gate_prs): files are read at the
         # commit the plan checks, never at an unrelated PR's merge.
-        ref = _ref_for(gate_prs(prs)[0])
+        gate = gate_prs(prs)[0]
+        ref = _ref_for(gate)
         entry = {"repo": repo, "ref": ref, "error": None, "test_sources": {},
                  "truncated": [], "build": None, "platform": None, "app_version": None,
                  "capabilities": None, "commands": None, "ticket_base": None}
         out.append(entry)
+        if not gate:
+            # Every PR in the repo is tagged with another ticket: reading it
+            # at their commits would describe someone else's change.
+            entry["error"] = (f"no PR linked in {repo} is this ticket's change (each is tagged "
+                              "with another ticket), so its tests, CI and build were not checked")
+            continue
         tree = await github.list_tree(repo, ref) if (github and ref) else None
         if tree is None:
             entry["error"] = (f"could not list {repo} at {(ref or 'its merge commit')[:7]}, so its "

@@ -473,15 +473,37 @@ async def discover_deployments(github, pull_requests: list[dict] | None, *,
 #
 # A PR reaches a ticket from Jira's dev-status panel or from a URL pasted in
 # the description or a comment ("this regressed in #4021"). Neither proves the
-# PR implements the ticket. Before this, the newest merged PR in a repo was
-# the build gate whatever it was, so an unrelated PR's commit could be
-# presented as the ticket's change. A PR implements the ticket when its
-# branch, title or one of its commit messages names the ticket key.
+# PR implements the ticket: GitHub links a PR to every key in its branch,
+# title or commits, so a PR for another ticket that merged this one's branch
+# in shows up in this ticket's panel too. SK-3235's panel lists
+# agent-calculator #1444 "SK-3237 SK-3238 fix(expo): …" (branch
+# fix/sk-3237-value-wrap) because two SK-3235 branches were merged into it,
+# and the sign-off deploy check flagged SK-3235 for that open PR while the
+# real fix, #1517, was merged.
+#
+# So a PR is this ticket's change only when it is TAGGED with the key: its
+# branch starts with it (after prefixes like ``feat/`` or a user name), or its
+# title starts with it (``SK-1:``, ``[SK-1]``, ``fix(SK-1):``,
+# ``feat: SK-1 …``, ``SK-1/SK-2 …``) or ends with it as a tag
+# (``fix(expo): … (SK-1)``). A PR tagged with other keys belongs to those
+# tickets (``other``), whatever its body, later title words or commits say.
+# Only a PR tagged with no key at all is matched on its commits.
 
 #: Values of ``pr["ticket_match"]`` (set by ``annotate_ticket_match``).
-#: ``unread``: the branch and title did not name the key and the PR's commits
-#: could not be read, which is not the same as "it does not".
+#: ``other``: the branch or title is tagged with other tickets' keys only.
+#: ``unread``: nothing is tagged and the PR's commits could not be read,
+#: which is not the same as "they do not name it".
 IMPLEMENTS = ("branch", "title", "commit")
+
+_KEY = r"[A-Za-z][A-Za-z0-9]{0,9}-\d+"
+_KEY_RE = re.compile(rf"(?<![A-Za-z0-9]){_KEY}(?!\d)")
+# One key at the start of a title, with the brackets and joiners around it:
+# "SK-1 ", "[SK-1]", "(SK-1)", "SK-1/", "SK-1, ", "SK-1 & ", "SK-1:".
+_LEAD_KEY = re.compile(rf"\s*[\[(]?\s*({_KEY})(?!\d)\s*[\])]?\s*(?:[:/,&+|;–—-]+|\band\b)?\s*", re.I)
+# A conventional-commit head: "fix: ", "feat(scope)!: ".
+_CC_HEAD = re.compile(r"^\s*([a-z]+)(?:\(([^)]*)\))?!?:\s*", re.I)
+# A trailing tag: "… (SK-1)", "… [SK-1, SK-2]".
+_TAIL_TAG = re.compile(rf"[\[(]\s*({_KEY}(?:\s*[,/&+]\s*{_KEY})*)\s*[\])]\s*\.?\s*$", re.I)
 
 
 def names_key(text: str | None, key: str) -> bool:
@@ -491,26 +513,127 @@ def names_key(text: str | None, key: str) -> bool:
     return bool(re.search(rf"(?<![A-Za-z0-9]){re.escape(key)}(?!\d)", text, re.I))
 
 
-def match_ticket(pr: dict, keys: Iterable[str], commit_messages: list[str] | None = None) -> str:
-    """``branch``, ``title``, ``commit``, ``none`` or ``unread`` for one PR."""
-    keys = [k for k in keys if k]
-    if any(names_key(pr.get("source_branch"), k) for k in keys):
-        return "branch"
-    if any(names_key(pr.get("title"), k) for k in keys):
-        return "title"
+def _is_key(key: str, projects: set[str] | None) -> bool:
+    """A ticket key of a known project. Without the project list,
+    ``release-2026`` or ``hotfix-12`` in a branch would read as keys."""
+    return projects is None or key.rsplit("-", 1)[0].upper() in projects
+
+
+def _keys_in(text: str, projects: set[str] | None = None) -> list[str]:
+    return [k.upper() for k in _KEY_RE.findall(text or "") if _is_key(k, projects)]
+
+
+def _lead_keys(text: str, projects: set[str] | None = None) -> list[str]:
+    keys, pos = [], 0
+    while True:
+        m = _LEAD_KEY.match(text, pos)
+        if not m or m.end() == pos or not _is_key(m.group(1), projects):
+            return keys
+        keys.append(m.group(1).upper())
+        pos = m.end()
+
+
+def ticket_projects(keys: Iterable[str]) -> set[str]:
+    """The projects whose keys count as tags: the wanted keys' own, and the
+    team's (``WORKFLOW_PROJECT_PREFIXES``, ``WATCH_PROJECTS``)."""
+    out = {k.rsplit("-", 1)[0].upper() for k in keys if k and "-" in k}
+    try:
+        from .config import settings
+        for p in list(settings.workflow_project_prefixes or []) + list(settings.watch_projects or []):
+            if p and str(p).strip():
+                out.add(str(p).strip().rstrip("-").upper())
+    except Exception:  # settings are optional here
+        pass
+    return out
+
+
+def title_keys(title: str | None, projects: set[str] | None = None) -> tuple[list[str], str | None]:
+    """``(keys, where)``: the ticket keys a PR title is tagged with.
+
+    ``where`` is ``start`` (leading keys, after an optional conventional-commit
+    head, or the head's scope), ``tag`` (a bracketed tag ending the title) or
+    None. A key only mentioned mid-title is not a tag.
+    """
+    text = (title or "").strip()
+    head = _CC_HEAD.match(text)
+    if head:
+        scope = (head.group(2) or "").strip()
+        if scope and _lead_keys(scope, projects) and not _KEY_RE.sub("", scope).strip(" ,/&+|;"):
+            return _keys_in(scope, projects), "start"
+        lead = _lead_keys(text[head.end():], projects)
+    else:
+        lead = _lead_keys(text, projects)
+    if lead:
+        return lead, "start"
+    tail = _TAIL_TAG.search(text)
+    if tail and _keys_in(tail.group(1), projects):
+        return _keys_in(tail.group(1), projects), "tag"
+    return [], None
+
+
+def branch_keys(branch: str | None, projects: set[str] | None = None) -> list[str]:
+    """The keys a branch starts with: the first path segment that holds a key
+    must start with it (``feat/SK-1-x``, ``ss/SK-1_x``, ``SK-1-SK-2-x``)."""
+    for seg in (branch or "").split("/"):
+        if not _keys_in(seg, projects):
+            continue
+        keys, rest = [], seg
+        while True:
+            m = re.match(rf"[-_.\s]*({_KEY})(?!\d)", rest)
+            if not m or not _is_key(m.group(1), projects):
+                return keys
+            keys.append(m.group(1).upper())
+            rest = rest[m.end():]
+    return []
+
+
+def _slash(keys: Iterable[str]) -> str:
+    return "/".join(keys)
+
+
+def match_ticket_reason(pr: dict, keys: Iterable[str],
+                        commit_messages: list[str] | None = None) -> tuple[str, str]:
+    """``(match, reason)`` for one PR: ``match`` is ``branch``, ``title``,
+    ``commit``, ``other``, ``none`` or ``unread``; ``reason`` says why in a
+    few words ("branch starts with SK-2435")."""
+    wanted = [k.upper() for k in keys if k]
+    want = _slash(wanted) or "the ticket key"
+    projects = ticket_projects(wanted)
+    bkeys = branch_keys(pr.get("source_branch"), projects)
+    tkeys, where = title_keys(pr.get("title"), projects)
+    hit = next((k for k in wanted if k in bkeys), None)
+    if hit:
+        return "branch", f"branch starts with {hit}"
+    hit = next((k for k in wanted if k in tkeys), None)
+    if hit:
+        return "title", (f"title starts with {hit}" if where == "start"
+                         else f"title is tagged ({hit})")
+    if bkeys or tkeys:
+        parts = []
+        if bkeys:
+            parts.append(f"branch starts with {_slash(bkeys)}")
+        if tkeys:
+            parts.append(f"title {'starts with' if where == 'start' else 'is tagged'} {_slash(tkeys)}")
+        return "other", f"{' and '.join(parts)}, not {want}"
     if commit_messages is None:
-        return "unread"
-    if any(names_key(m, k) for m in commit_messages for k in keys):
-        return "commit"
-    return "none"
+        return "unread", "branch and title carry no ticket tag and its commits could not be read"
+    hit = next((k for k in wanted if any(names_key(m, k) for m in commit_messages)), None)
+    if hit:
+        return "commit", f"branch and title carry no ticket tag; its commits name {hit}"
+    return "none", f"neither its branch, title nor commits name {want}"
+
+
+def match_ticket(pr: dict, keys: Iterable[str], commit_messages: list[str] | None = None) -> str:
+    """``branch``, ``title``, ``commit``, ``other``, ``none`` or ``unread`` for one PR."""
+    return match_ticket_reason(pr, keys, commit_messages)[0]
 
 
 async def annotate_ticket_match(github, prs: list[dict] | None, keys: Iterable[str]) -> None:
-    """Set ``ticket_match`` on each PR dict in place.
+    """Set ``ticket_match`` and ``ticket_match_reason`` on each PR dict in place.
 
     A PR borrowed from a sibling (``borrowed_from``) is matched against the
     sibling's key, since that is the ticket it was written for. Commits are
-    read only for a PR whose branch and title do not name the key.
+    read only for a PR whose branch and title are tagged with no key at all.
     """
     keys = [k for k in keys if k]
     for pr in prs or []:
@@ -520,9 +643,9 @@ async def annotate_ticket_match(github, prs: list[dict] | None, keys: Iterable[s
         if not mine:
             continue
         pr["ticket_keys"] = mine
-        found = match_ticket(pr, mine, [])
-        if found in ("branch", "title"):
-            pr["ticket_match"] = found
+        found, why = match_ticket_reason(pr, mine, [])
+        if found in ("branch", "title", "other"):
+            pr["ticket_match"], pr["ticket_match_reason"] = found, why
             continue
         messages = None
         if github is not None and pr.get("url"):
@@ -530,24 +653,27 @@ async def annotate_ticket_match(github, prs: list[dict] | None, keys: Iterable[s
                 messages = await github.fetch_pr_commit_messages(pr["url"])
             except Exception as e:  # never block a plan on this read
                 logger.warning("could not read commits of %s: %s", pr.get("url"), e)
-        pr["ticket_match"] = match_ticket(pr, mine, messages)
+        pr["ticket_match"], pr["ticket_match_reason"] = match_ticket_reason(pr, mine, messages)
 
 
 def gate_prs(prs: list[dict]) -> tuple[list[dict], list[dict], bool]:
     """``(gate, set_aside, verified)`` for one repo's PRs.
 
     PRs never annotated (older callers, stored plans) all count, as before.
-    When some PR names the ticket, only those gate the build; the rest are
-    set aside and reported. When none does, they still gate it, because
-    the repo is on the ticket, but the plan asks whether they are the
-    change instead of stating it.
+    When some PR is tagged with the ticket, only those gate the build; the
+    rest are set aside and reported. A PR tagged with other tickets
+    (``other``) never gates it. When none is tagged with the ticket, the
+    untagged ones still gate it, because the repo is on the ticket, but the
+    plan asks whether they are the change instead of stating it; when every
+    PR belongs to another ticket the gate is empty.
     """
     if not any("ticket_match" in p for p in prs):
         return list(prs), [], True
     named = [p for p in prs if p.get("ticket_match") in IMPLEMENTS]
     if named:
         return named, [p for p in prs if p not in named], True
-    return list(prs), [], False
+    untagged = [p for p in prs if p.get("ticket_match") != "other"]
+    return untagged, [p for p in prs if p not in untagged], False
 
 
 def _pr_ref(pr: dict) -> str:
@@ -586,6 +712,7 @@ def build_targets(pull_requests: list[dict] | None, repo_evidence: list[dict] | 
             continue
         e = evidence.get(repo) or {}
         gate, set_aside, verified = gate_prs(prs)
+        gate_ids = {_pr_id(p) for p in gate}
         commit = merge_commit_for(gate) or e.get("ref")
         merged = sorted((p for p in gate if (p.get("status") or "").upper() == "MERGED"
                          and p.get("merge_commit_sha")), key=lambda p: p.get("merged_at") or "")
@@ -595,7 +722,11 @@ def build_targets(pull_requests: list[dict] | None, repo_evidence: list[dict] | 
         for d in deploy_state or []:
             if d.get("repo") != repo:
                 continue
-            inc = [p.get("included") for p in d.get("prs") or []]
+            # Only this ticket's PRs decide whether its change is deployed:
+            # a set-aside PR (another ticket's, still open) is never in a
+            # build and once made SK-3235's merged fix read as missing.
+            inc = [p.get("included") for p in d.get("prs") or []
+                   if not set_aside or _pr_id(p) in gate_ids]
             deploy.append({"env": d.get("env"), "source": d.get("source"), "tag": d.get("tag"),
                            "deployed_commit": d.get("deployed_commit"), "error": d.get("error"),
                            "included": (None if not inc or None in inc else all(inc)),
@@ -612,10 +743,19 @@ def build_targets(pull_requests: list[dict] | None, repo_evidence: list[dict] | 
                             "pr": _gate_entry(first),
                             "later": [_gate_entry(p) for p in merged[1:]],
                             "set_aside": [_gate_entry(p) for p in set_aside],
+                            # Every PR that gates the build, merged or not:
+                            # an open one among them means the fix is not
+                            # merged (uat_runs._build_for), a set-aside one
+                            # says nothing about this ticket.
+                            "prs": [_gate_entry(p) for p in gate],
                             "verified": verified,
                             "keys": sorted({k for p in prs for k in (p.get("ticket_keys") or [])}),
                         }})
     return targets
+
+
+def _pr_id(pr: dict):
+    return pr.get("number") or pr.get("url")
 
 
 def _gate_entry(pr: dict | None) -> dict | None:
@@ -624,7 +764,9 @@ def _gate_entry(pr: dict | None) -> dict | None:
     return {"number": pr.get("number"), "url": pr.get("url"), "title": pr.get("title"),
             "sha": pr.get("merge_commit_sha") or pr.get("head_sha"),
             "merged": (pr.get("status") or "").upper() == "MERGED",
-            "match": pr.get("ticket_match")}
+            "status": (pr.get("status") or "").upper() or None,
+            "repo": pr.get("repository"),
+            "match": pr.get("ticket_match"), "reason": pr.get("ticket_match_reason")}
 
 
 def gate_sentence(t: dict) -> str:
@@ -636,9 +778,15 @@ def gate_sentence(t: dict) -> str:
     """
     g = t.get("gate") or {}
     pr = g.get("pr")
-    if not pr:
-        return ""
     keys = "/".join(g.get("keys") or []) or "the ticket key"
+    if not pr:
+        foreign = [p for p in g.get("set_aside") or [] if p]
+        if not foreign:
+            return ""
+        named = "; ".join(f"{_pr_ref(p)}: {p.get('reason') or 'tagged with another ticket'}"
+                          for p in foreign)
+        return (f"No PR linked in {t.get('repo')} is this ticket's change ({named}), so no "
+                f"commit of it is this ticket's build gate.")
     what = "merge commit" if pr["merged"] else "head commit (not merged yet)"
     if g.get("verified", True):
         out = f"This ticket's change is {_pr_ref(pr)} ({what} {_sha(pr['sha'])})."
@@ -646,7 +794,7 @@ def gate_sentence(t: dict) -> str:
         why = ("its commits could not be read" if pr.get("match") == "unread"
                else "its commits do not name it either")
         out = (f"Open question: {_pr_ref(pr)} ({what} {_sha(pr['sha'])}) is linked to this ticket, "
-               f"but its branch and title do not name {keys} and {why}; confirm it is this "
+               f"but its branch and title are not tagged with {keys} and {why}; confirm it is this "
                f"ticket's change before trusting this check.")
     # Every merged PR the plan grounds on is named, not only the first and
     # the newest: SK-3084's check named PR #30's merge alone while the build
@@ -660,8 +808,12 @@ def gate_sentence(t: dict) -> str:
     for p in g.get("set_aside") or []:
         if not p:
             continue
-        why = ("its branch and title do not name it and its commits could not be read"
-               if p.get("match") == "unread" else "neither its branch, title nor commits name it")
+        if p.get("match") == "other":
+            why = f"it belongs to another ticket ({p.get('reason') or 'its branch or title is tagged with another key'})"
+        elif p.get("match") == "unread":
+            why = "its branch and title are not tagged with it and its commits could not be read"
+        else:
+            why = "neither its branch, title nor commits name it"
         out += (f" {_pr_ref(p)} is also linked to {keys}, but {why}, so its commit is not "
                 f"this ticket's build gate; if this build needs it too, that is an open question.")
     return out

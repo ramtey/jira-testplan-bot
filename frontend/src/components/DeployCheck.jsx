@@ -67,6 +67,12 @@ export function DeployCheckAlert({ check, id, action }) {
             {notes.map((l) => <li key={l}>{l}</li>)}
           </ul>
         )}
+        {/* Which PR the check treated as the fix, and why. */}
+        {(check.match || []).length > 0 && (
+          <ul className="deploy-lines deploy-notes deploy-match">
+            {check.match.map((l) => <li key={l}>{l}</li>)}
+          </ul>
+        )}
         <div className="deploy-meta">
           {warn ? 'You can still proceed, after confirming. ' : ''}
           {when ? `Read from the deployment config at ${when}.` : ''}

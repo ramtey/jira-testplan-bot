@@ -127,7 +127,11 @@ def _build_for(target: dict, prs: list[dict]) -> dict:
     check), pr_not_merged.
     """
     repo = target["repo"]
-    repo_prs = [p for p in prs if p.get("repository") == repo]
+    gate = (target.get("gate") or {}).get("prs")
+    # Only the PRs that are this ticket's change (build_targets.gate_prs): an
+    # open PR for another ticket that merged this one's branch is linked here
+    # too, and once said "not merged" about SK-3235's merged fix.
+    repo_prs = gate if gate is not None else [p for p in prs if p.get("repository") == repo]
     open_prs = [p for p in repo_prs if (p.get("status") or "").upper() == "OPEN"]
     out = {"repo": repo, "merge_commit": target.get("commit"), "platform": target.get("platform"),
            "pr_numbers": [p.get("number") for p in repo_prs if p.get("number")],
@@ -180,6 +184,10 @@ async def read_ticket_builds(ticket_key: str, *, jira: JiraClient | None = None)
     dev = plan_service.development_info_to_dict(issue.development_info) or {}
     prs = [p for p in dev.get("pull_requests") or [] if isinstance(p, dict)]
     prs = [p for p in prs if (p.get("status") or "").upper() != "DECLINED"]
+    # Which PRs are this ticket's change (tagged with its key), before
+    # anything is read at their commits: the dev panel also lists PRs of
+    # other tickets that merged this one's branch.
+    await plan_service._annotate_ticket_match({"pull_requests": prs}, [ticket_key.upper()])
     deployments = await plan_service._discover_deployments(dev)
     deploy_state = await plan_service._read_deploy_state(dev, deployments)
     targets = build_targets(prs, None, deploy_state,
