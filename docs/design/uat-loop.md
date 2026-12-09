@@ -183,6 +183,19 @@ records its difference as `legacy_unknown` results. Carry-over records the
 tester's own passes. The human actor is the `users` row named by
 `QA_ACTOR_EMAIL` (there is no login).
 
+**Precedence (2026-12-08, SK-3320 plan 884).** Per case, results apply oldest
+first and the latest *counting* one is the effective result: a person's result
+and a legacy mark always count; an agent's pass or fail counts once its run is
+approved; an agent's `not_run` (router, runner, finalize) never counts,
+approved or not, because Not Run is "no evidence", not a verdict. The checked
+set and `GET /plans/{id}/results` both read this one fold
+(`test_plan_progress_repository.case_states`), so they cannot disagree; a newer
+non-counting result is returned as `pending` beside the effective one. A
+repeated human pass writes a fresh result whenever the effective result is not
+a pass. Before this, the results view took the newest row (so a router
+`not_run` hid human passes) and approval turned an agent `not_run` into an
+untick (SK-2719 run 6 unticked 12 legacy passes on approval).
+
 ## Decisions
 
 1. An agent pass counts as checked only after approval; before that it shows as

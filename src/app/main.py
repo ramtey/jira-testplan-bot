@@ -1221,12 +1221,15 @@ async def post_case_result(plan_id: int, request: CaseResultRequest):
 
 @app.get("/plans/{plan_id}/results")
 async def get_case_results(plan_id: int):
-    """Who last set each case on this plan's progress key, and how.
+    """Each case's effective result on this plan's progress key, and who set it.
 
     Marks recorded before results existed come back as ``legacy_unknown``:
     nothing recorded who made them, and they are not guessed to be human.
-    ``counts`` is false for a result that does not tick the box yet (an agent's
-    pass awaiting review).
+    The entry is always the result that decides the checkbox, so it agrees
+    with ``checked_ids``. A newer result that does not count (an agent's
+    pass awaiting review, or an agent's Not Run, which is never a verdict)
+    comes back as ``pending`` beside it; ``counts`` is false on an entry only
+    when nothing counting was ever recorded for the case.
     """
     db = get_db()
     key, index = await _plan_key_and_cases(db, plan_id)
