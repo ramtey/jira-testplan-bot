@@ -381,3 +381,11 @@ def no_results_message_unless_asked(monkeypatch: pytest.MonkeyPatch):
         return await real_webhook_post(self, *a, **kw)
 
     monkeypatch.setattr(results_slack.SlackWebhookPoster, "post", _webhook_post)
+
+    # The signer's display name is looked up in Jira by QA_ACTOR_EMAIL; no
+    # test reaches Jira for it, and no name leaks between tests.
+    async def _no_jira_name(email):
+        return None
+
+    monkeypatch.setattr(results_slack, "_jira_display_name", _no_jira_name)
+    monkeypatch.setattr(results_slack, "_display_names", {})

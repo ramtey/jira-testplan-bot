@@ -87,7 +87,7 @@ def test_the_full_block_links_the_key_and_says_everything_once(jira_url):
     assert lines[3] == ("<https://example.atlassian.net/browse/SK-7?focusedCommentId=9|Jira results> · "
                         "<https://drive.example/v|Walkthrough video> · "
                         "Bugs: <https://example.atlassian.net/browse/SK-8|SK-8>")
-    assert lines[4].startswith(":warning: Deploy check: <https://example.atlassian.net/browse/SK-7|SK-7> fix")
+    assert lines[4] == ":warning: Signed off before the fix was on integ (proceed anyway)"
     assert len(lines) == 5
 
 
@@ -103,7 +103,9 @@ def test_an_update_is_one_line(jira_url):
 def test_no_already_passed_when_none_and_needs_info_wording(jira_url):
     text = results_slack.render(_facts(outcome="needs_info", counts={"passed": 1, "failed": 0, "not_run": 3},
                                        video={"attached": True}, bugs=[], testers=[]))
-    assert "already passed" not in text and "Tested by" not in text
+    assert "already passed" not in text
+    # Nobody recorded: said, never left out.
+    assert "Tested by: not recorded in the bot" in text
     assert "*needs info, stays in testing*" in text
     assert "|Walkthrough video (on the ticket)>" in text
 
@@ -115,7 +117,8 @@ def test_testers_come_from_verdicts_and_the_hand_tested_flag():
     results = [r("agent", "runner", "not_run", "qa-runner"), r("agent", "swarm-pilot", name="swarm"),
                r("agent", "runner", "failed"), r("human", "ui"), r("agent", "router", "not_run")]
     assert results_slack.testers_for(results, None) == ["Swarm", "local runner", "by hand"]
-    assert results_slack.testers_for(results, {"by": "Ram"}) == ["Swarm", "local runner", "hand-tested by Ram"]
+    assert results_slack.testers_for(results, None, "Ram Teymouri") == ["Swarm", "local runner", "Ram Teymouri"]
+    assert results_slack.testers_for(results, {"by": "Ram"}) == ["Swarm", "local runner", "Hand-tested by Ram"]
     # A runner that only reported Not Run tested nothing.
     assert results_slack.testers_for(results[:1], None) == []
 
@@ -124,7 +127,7 @@ def test_who_passed_a_skipped_case_still_tested_it():
     skipped = [results_slack._SkipResult({"by": "Swarm (approved)", "actor_kind": "agent"}),
                results_slack._SkipResult({"by": "the runner (run 9, approved)", "actor_kind": "agent"}),
                results_slack._SkipResult({"by": "Sam", "actor_kind": "human"})]
-    assert results_slack.testers_for(skipped, None) == ["Swarm", "local runner", "by hand"]
+    assert results_slack.testers_for(skipped, None) == ["Swarm", "local runner", "Sam"]
 
 
 def test_a_typo_in_the_mode_never_turns_posting_on():
@@ -366,6 +369,10 @@ async def test_pass_to_uat_proceed_anyway_carries_the_deploy_line(monkeypatch, _
     note = row["facts"]["deploy_note"]
     assert RESKIN_LINE in note and "chose to proceed anyway" in note
     assert note.endswith("Reason: verified on a local build")
+    # The channel gets the short form; the Jira comment keeps the full line.
+    text = results_slack.render(row["facts"])
+    assert ":warning: Signed off before the fix was on integ (proceed anyway): verified on a local build" in text
+    assert "chose to proceed anyway" not in text
     assert row["facts"]["outcome"] == "passed_uat"
 
 
@@ -409,7 +416,7 @@ async def test_pass_ticket_counts_the_checklist_and_names_the_hand_tester(db, mo
     f = entry["facts"]
     assert entry["_id"] == "SK-1:pass_ticket:release:77" and f["outcome"] == "passed_release"
     # The Swarm row is an unapproved agent proposal: it does not count on the checklist.
-    assert f["counts"]["passed"] == 1 and f["testers"] == ["hand-tested by Ram"]
+    assert f["counts"]["passed"] == 1 and f["testers"] == ["Hand-tested by Ram"]
     assert f["video"] == {"attached": True}
     assert "*passed to Ready for Release*" in results_slack.render(f)
 
@@ -639,3 +646,157 @@ async def test_classic_and_workflow_builder_webhook_answers_count_as_posted(db, 
 def test_workflow_builder_trigger_url_is_masked():
     url = "https://hooks.slack.com/triggers/T0000/123/abcSECRETdef"
     assert "abcSECRETdef" not in results_slack.scrub(f"failed posting to {url}")
+
+
+# ---------------------------------------------------------------------------
+# Dec 10 drafts (SK-3325, SK-3381): counts, who tested, no email
+# ---------------------------------------------------------------------------
+
+SK3325_DEPLOY = (
+    "Deploy check: files-ui fix 14c0299 is not on staging or prod (staging runs hotfixv2.56.4-f03c49e; "
+    "prod runs hotfixv2.56.4-f03c49e). qa.person@example.com chose to proceed anyway at 2026-12-10 17:39 UTC. "
+    "Reason: Security ticket: Ready for Release per QA rule; fix (files-ui #572, 14c0299) verified on integ "
+    "dev-33faeb0, not yet on staging/prod — ships with the next files-ui release")
+
+
+def _dec10(**over):
+    """A pass-ticket draft as stored on Dec 10: no case marks, no testers."""
+    base = {"source": "pass_ticket", "outcome": "passed_release", "testers": [], "bugs": [],
+            "counts": {"passed": 0, "failed": 0, "not_run": 19, "skipped": 0}, "video": {"attached": True}}
+    return _facts(**{**base, **over})
+
+
+def test_a_pass_with_no_case_results_never_prints_zero_passed(jira_url):
+    text = results_slack.render(_dec10())
+    assert "*passed to Ready for Release*" in text
+    assert "0 passed" not in text and "not run" not in text
+    assert text.splitlines()[1] == "Case results not recorded in the bot"
+    # The update forms say the same.
+    for kw in ({"update": True}, {"update": True, "standalone": True}):
+        line = results_slack.render(_dec10(), **kw)
+        assert "Case results not recorded in the bot" in line and "0 passed" not in line
+
+
+def test_counts_the_sign_off_reported_are_labelled(jira_url):
+    text = results_slack.render(_dec10(counts={"passed": 8, "failed": 0, "not_run": 0}, counts_source="signoff"))
+    assert text.splitlines()[1] == "8 passed · 0 failed · 0 not run (reported at sign-off)"
+
+
+def test_the_deploy_override_is_one_short_line_with_no_email_or_time(jira_url):
+    text = results_slack.render(_dec10(deploy_note=SK3325_DEPLOY))
+    warn = text.splitlines()[-1]
+    assert warn.startswith(":warning: Signed off before the fix was on staging / prod (proceed anyway): "
+                           "Security ticket: Ready for Release per QA rule;")
+    reason = warn.split("(proceed anyway): ", 1)[1]
+    assert len(reason) <= results_slack.REASON_MAX and reason.endswith("…")
+    assert reason.endswith("14c0299)…")  # cut at a word, not mid-word
+    assert "@" not in text and "17:39" not in text and "UTC" not in text and "chose" not in text
+
+
+def test_an_unconfirmed_deploy_and_no_reason_read_short_too():
+    assert results_slack.short_deploy_note(
+        "Deploy check (couldn't confirm): couldn't confirm deploy: the ticket's PRs could not be read from Jira. "
+        "the tester chose to proceed anyway.") == "Signed off before the deploy was confirmed (proceed anyway)"
+    assert results_slack.short_deploy_note(None) is None
+
+
+def test_no_email_survives_anywhere_in_the_message(jira_url):
+    text = results_slack.render(_facts(title="Ping someone@example.com", testers=["a.b@example.org"],
+                                       deploy_note="Deploy check: x fix 1 is not on integ. Reason: ask c@d.io"))
+    assert "@" not in text
+    assert results_slack.person_name("a.b@example.org") is None
+
+
+def test_done_target_says_done():
+    assert "*passed to Done*" in results_slack.render(_dec10(outcome="passed_done"))
+
+
+@pytest.mark.asyncio
+async def test_pass_ticket_with_no_marks_names_the_signer_from_jira_never_the_email(db, monkeypatch, jira_url):
+    from tests.test_uat_runs import _live_plan
+
+    _mode(monkeypatch, "draft")
+    monkeypatch.setattr(settings, "qa_actor_email", "qa.person@example.com")
+    looked_up = []
+
+    async def jira_name(email):
+        looked_up.append(email)
+        return "Ram Teymouri"
+
+    monkeypatch.setattr(results_slack, "_jira_display_name", jira_name)
+    await _live_plan(db)
+    entry = await results_slack.on_pass_ticket(db, "SK-1", "release", comment_id="88", video_attached=True,
+                                               deploy_note=SK3325_DEPLOY, attestation=None)
+    f = entry["facts"]
+    assert f["signed_by"] == "Ram Teymouri" and f["testers"] == ["Ram Teymouri"]
+    text = (await results_slack.view(db, "SK-1"))["current"]["text"]
+    lines = text.splitlines()
+    assert lines[1] == "Case results not recorded in the bot"
+    assert lines[2] == "Tested by: Ram Teymouri"
+    assert "@" not in text
+    # Looked up once per process, not per message.
+    await results_slack.signer_name(db)
+    assert looked_up == ["qa.person@example.com"]
+
+
+@pytest.mark.asyncio
+async def test_hand_tested_and_reported_counts_through_pass_ticket(db, monkeypatch, jira_url):
+    from tests.test_uat_runs import _live_plan
+
+    _mode(monkeypatch, "draft")
+    await _live_plan(db)
+    entry = await results_slack.on_pass_ticket(
+        db, "SK-1", "done", comment_id="89", video_attached=False, deploy_note=None,
+        attestation={"by": "Sam Tester"}, reported_counts={"passed": 3, "not_run": 0})
+    text = results_slack.render(entry["facts"])
+    lines = text.splitlines()
+    assert "*passed to Done*" in lines[0]
+    assert lines[1] == "3 passed · 0 failed · 0 not run (reported at sign-off)"
+    assert lines[2] == "Hand-tested by Sam Tester"
+
+
+@pytest.mark.asyncio
+async def test_a_failed_name_lookup_is_said_not_guessed_and_retried_later(db, monkeypatch):
+    monkeypatch.setattr(settings, "qa_actor_email", "qa.person@example.com")
+
+    async def down(email):
+        raise RuntimeError("Jira 503")
+
+    monkeypatch.setattr(results_slack, "_jira_display_name", down)
+    assert await results_slack.signer_name(db) is None
+    assert results_slack._display_names == {}
+    assert results_slack.testers_for([], None, None) == []
+    assert "Tested by: not recorded in the bot" in results_slack.render(_dec10())
+
+
+@pytest.mark.asyncio
+async def test_drafts_stored_before_the_fix_render_the_signer_on_the_card(db, monkeypatch, jira_url):
+    """The Dec 10 drafts have no ``signed_by``: the card re-renders them with
+    the signer, the honest counts line and the short deploy line."""
+    _mode(monkeypatch, "draft")
+    monkeypatch.setattr(settings, "qa_actor_email", "qa.person@example.com")
+
+    async def jira_name(email):
+        return "Ram Teymouri"
+
+    monkeypatch.setattr(results_slack, "_jira_display_name", jira_name)
+    old = _dec10(deploy_note=SK3325_DEPLOY)
+    old.pop("signed_by", None)
+    await db[results_slack.COLLECTION].insert_one(
+        {"_id": "SK-7:pass_ticket:release:1", "ticket_key": "SK-7", "signoff_id": "pass_ticket:release:1",
+         "source": "pass_ticket", "facts": old, "state": "draft", "seq": 1})
+    text = (await results_slack.view(db, "SK-7"))["current"]["text"]
+    lines = text.splitlines()
+    assert lines[1:3] == ["Case results not recorded in the bot", "Tested by: Ram Teymouri"]
+    assert lines[-1].startswith(":warning: Signed off before the fix was on staging / prod (proceed anyway)")
+    assert "@" not in text
+
+
+@pytest.mark.asyncio
+async def test_a_stored_done_pass_reads_passed_to_done(db, monkeypatch, jira_url):
+    _mode(monkeypatch, "draft")
+    await db[results_slack.COLLECTION].insert_one(
+        {"_id": "SK-7:pass_ticket:done:2", "ticket_key": "SK-7", "signoff_id": "pass_ticket:done:2",
+         "source": "pass_ticket", "facts": _dec10(outcome="passed"), "state": "draft", "seq": 1})
+    text = (await results_slack.view(db, "SK-7"))["current"]["text"]
+    assert "*passed to Done*" in text
