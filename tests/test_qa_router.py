@@ -131,8 +131,16 @@ async def test_sk2435_hands_off_pilot_1s_cases_verbatim(db, monkeypatch, swarm):
     assert h["state"] == "pending_approval" and h["pii_hits"] == [] and h["blocked_reasons"] == []
     built = h["json"]
     for k in ("ticket", "plan_version", "progress_key", "base_url", "viewport",
-              "shared_preconditions", "cases"):
+              "shared_preconditions"):
         assert built[k] == PILOT[k], k
+    pilot_cases = [dict(case) for case in PILOT["cases"]]
+    # The historical hand-built pilot attached the regression risk rationale.
+    pilot_cases[-1]["title"] = (
+        "Feature-flagged tabs on mobile Steps: 1. At 390px and at 1280px width, open the same buyer file. "
+        "Expected: both widths show the same set of tabs (for example, Home Estimate appears at both or at "
+        "neither). Check: compare the tab lists."
+    )
+    assert built["cases"] == pilot_cases
     assert [b | {} for b in built["builds"]] == PILOT["builds"]
     assert [r["id"] for r in built["out_of_scope"]] == [r["id"] for r in PILOT["out_of_scope"]]
     assert [r["why"] for r in built["out_of_scope"]][1:] == [r["why"] for r in PILOT["out_of_scope"]][1:]
@@ -201,6 +209,37 @@ async def test_pii_hit_blocks_the_handoff_and_send(db, monkeypatch, swarm):
     with pytest.raises(HTTPException) as e:
         await swarm_handoff.send(db, "SK-2435", confirm=True, sender=FakeSlack())
     assert e.value.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_unknown_note_blocks_handoff_and_old_pending_drafts_cannot_be_shared(db, monkeypatch, swarm, api):
+    body = json.loads(json.dumps(BODY_879))
+    body["happy_path"][0]["steps"][0] = "Open file (a). [A new annotation (rule ZZ)]"
+    plan = await _live_plan(db, body=body, ticket_key="SK-2435")
+    _reads(monkeypatch, _ticket())
+    await qa_router.route_ticket(db, "SK-2435", llm=NoModel())
+    doc = await qa_router.latest_for_ticket(db, "SK-2435")
+    assert doc["handoff"]["state"] == "blocked"
+    assert "rule annotation in cases[0].steps[0]" in doc["handoff"]["blocked_reasons"][0]
+
+    # Simulate a draft persisted before the annotation check existed.
+    await db[qa_router.COLLECTION].update_one(
+        {"_id": doc["_id"]},
+        {"$set": {"handoff.state": "pending_approval", "handoff.blocked_reasons": []}},
+    )
+    assert (await api.get("/tickets/SK-2435/test-route")).json()["handoff"]["json"] is None
+    assert (await api.get("/tickets/SK-2435/test-route/handoff.json")).json()["detail"]["error"] == \
+        "internal_notes_found"
+    result = await api.post("/tickets/SK-2435/test-route/handoff/mark-sent", json={"confirm": True})
+    assert result.status_code == 409
+    assert result.json()["detail"]["error"] == "internal_notes_found"
+    monkeypatch.setattr(settings, "swarm_slack_channel", "D123")
+    slack = FakeSlack()
+    with pytest.raises(HTTPException) as error:
+        await swarm_handoff.send(db, "SK-2435", confirm=True, sender=slack)
+    assert error.value.status_code == 409
+    assert error.value.detail["error"] == "internal_notes_found"
+    assert slack.sent == []
 
 
 @pytest.mark.asyncio

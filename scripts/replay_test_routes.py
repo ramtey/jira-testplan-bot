@@ -68,7 +68,9 @@ async def replay(key: str, *, out: Path | None, load: float | None, slack: Recor
         built = swarm_handoff.build(route, plan=plan, cases=cases, ticket=ticket, check=check)
         stored = swarm_handoff._stored(built, check, check.get("checked_at"))
         row.update(handoff=stored["state"], blocked=stored["blocked_reasons"], gate=stored["gate"]["status"],
-                   pii=len(stored["pii_hits"]), cases_handed=[c["id"] for c in built["json"]["cases"]])
+                   pii=len(stored["pii_hits"]),
+                   annotations=len(swarm_handoff.annotation_scan(built["json"], built["dm_text"])),
+                   cases_handed=[c["id"] for c in built["json"]["cases"]])
         if stored["state"] == "pending_approval":
             await slack.send("D-MOCK", built["dm_text"], built["file_name"],
                              json.dumps(built["json"]).encode())

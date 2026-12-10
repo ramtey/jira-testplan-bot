@@ -175,6 +175,7 @@ async def ticket_handoff_json(ticket_key: str):
     h = (doc or {}).get("handoff") or {}
     if not h.get("json"):
         raise HTTPException(status_code=404, detail={"error": "no_handoff", "message": "no handoff JSON"})
+    swarm_handoff.guard_annotations(h)
     return JSONResponse(h["json"], headers={
         "Content-Disposition": f'attachment; filename="{h.get("file_name") or "handoff.json"}"'})
 

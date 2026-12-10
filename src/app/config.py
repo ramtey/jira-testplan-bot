@@ -1,4 +1,5 @@
 from typing import Literal
+from unicodedata import category
 
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -402,14 +403,27 @@ class Settings(BaseSettings):
     # an outside human test team ("Swarm"), or both. Unset SWARM_LOGINS means
     # every ticket goes to the local runner, exactly as before.
     # SWARM_LOGINS maps an account label (never a username) to the repos its
-    # web cases run on, the base URL, and optional words that name it, e.g.
-    # '{"Forms integ": {"repos": ["acme/web"], "base_url": "https://integ.example.com",
-    #   "mentions": ["\\bForms\\b"]}}'
+    # web cases run on, the base URL, and optional mention regexes. See .env.example.
     swarm_logins: dict[str, dict] = {}
     # Products Swarm has no login for, as name -> regex. A case whose text or
-    # credentials name one stays with the local runner (or a person), e.g.
-    # '{"Admin console": "\\badmin console\\b"}'.
+    # credentials name one stays with the local runner (or a person).
     swarm_missing_logins: dict[str, str] = {}
+
+    @field_validator("swarm_logins", "swarm_missing_logins")
+    @classmethod
+    def _swarm_mention_patterns(cls, value: dict) -> dict:
+        for label, config in value.items():
+            patterns = config.get("mentions") if isinstance(config, dict) else config
+            if isinstance(patterns, str):
+                patterns = [patterns]
+            if not isinstance(patterns, (list, tuple)):
+                continue
+            for pattern in patterns:
+                if isinstance(pattern, str) and any(category(char) == "Cc" for char in pattern):
+                    raise ValueError(f"mention pattern for {label!r} contains a control character. "
+                                     "Check the regex escaping in .env against .env.example.")
+        return value
+
     # Swarm's pilot rules: one ticket at a time, at most this many cases.
     swarm_max_cases: int = 10
     # A sent handoff counts as "Swarm busy" until results are marked received

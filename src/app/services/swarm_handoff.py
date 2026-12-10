@@ -10,13 +10,12 @@ for a Swarm or both route this module builds, next to it:
   scope and why, and what to send back;
 * the DM text to post with it (one top-level DM per ticket, JSON attached).
 
-Case text is the plan's, verbatim, minus the bot's internal notes: the
-"BLOCKED BY SETUP (rule AF): ... run once it exists." deploy note, the
-"Build check passed ... plan." precondition and the "Unverified — ...:"
-prefix. Parenthesised account mentions (anything with a username before an
+Case text comes from the plan with the bot's internal annotations removed.
+Parenthesised account mentions (anything with a username before an
 @) become "(use the '<label>' login)": Swarm gets account labels, never
 usernames or passwords. A PII scan (emails, bare usernames, passwords,
-tokens, phone numbers) then blocks the handoff on any hit.
+tokens, phone numbers) and an internal annotation scan block the handoff
+on any hit.
 
 The build gate comes from a live ``deploy_check`` (step uat): confirmed when
 every repo the cases exercise has its fix on the test environment, "check it
@@ -42,6 +41,7 @@ from ..build_targets import short_name
 from ..config import settings
 from ..db.base import utcnow
 from . import qa_router
+from .swarm_notes import ANNOTATION_MARKERS, strip_notes, strip_regression_notes
 
 logger = logging.getLogger(__name__)
 
@@ -49,20 +49,7 @@ logger = logging.getLogger(__name__)
 # Text cleaning
 # ---------------------------------------------------------------------------
 
-_AF_NOTE = re.compile(r"BLOCKED BY SETUP \(rule [A-Z]+\):.*?— run once it exists\.\s*", re.S)
-_BUILD_PASSED = re.compile(r"(?:Precondition:\s*)?Build check passed\b[^.()]*(?:\([^()]*\))?\.\s*")
-_UNVERIFIED = re.compile(r"^Unverified\s+—\s+(?:[^:()]|\([^()]*\))*?:\s*")
 _ACCOUNT_PAREN = re.compile(r"\([^()]*?[\w.+-]+@[^()]*\)")
-
-
-def strip_notes(text: Any) -> Any:
-    """The case text without the bot's internal notes. Non-strings pass through."""
-    if not isinstance(text, str):
-        return text
-    out = _AF_NOTE.sub("", text)
-    out = _BUILD_PASSED.sub("", out)
-    out = _UNVERIFIED.sub("", out.lstrip())
-    return out.strip()
 
 
 def scrub_accounts(text: Any, label: str) -> Any:
@@ -116,6 +103,27 @@ def pii_scan(handoff_json: dict, dm_text: str) -> list[dict]:
     return hits
 
 
+def annotation_scan(handoff_json: dict, dm_text: str) -> list[tuple[str, str]]:
+    """The annotation kind and location of each hit, without the note text."""
+    return [(kind, where)
+            for where, value in (*_strings(handoff_json), ("dm_text", dm_text or ""))
+            for kind, pattern in ANNOTATION_MARKERS
+            for _ in pattern.finditer(value)]
+
+
+def annotation_block_reason(handoff: dict) -> str | None:
+    hits = annotation_scan(handoff.get("json") or {}, handoff.get("dm_text") or "")
+    if hits:
+        locations = ", ".join(f"{kind} in {where}" for kind, where in hits[:5])
+        return f"Internal plan notes remain ({len(hits)}): {locations}. Recheck before sharing."
+    return None
+
+
+def guard_annotations(handoff: dict) -> None:
+    if reason := annotation_block_reason(handoff):
+        raise _err(409, "internal_notes_found", reason)
+
+
 # ---------------------------------------------------------------------------
 # The cases
 # ---------------------------------------------------------------------------
@@ -141,7 +149,9 @@ def case_entry(c: dict, label: str) -> dict | None:
             out["test_data"] = _clean(item["test_data"], label)
         out["account_label"] = label
         return out if out["steps"] and out["expected"] else None
-    text = _clean(item, label)
+    if not isinstance(item, str):
+        return None
+    text = scrub_accounts(strip_regression_notes(item), label)
     m = _REGRESSION.search(text or "")
     if not m:
         return None
@@ -397,6 +407,8 @@ def _stored(built: dict, check: dict, now) -> dict:
     if hits:
         blocked.append(f"PII scan: {len(hits)} hit(s) — " + ", ".join(
             f"{h['kind']} in {h['where']} ({h['sample']})" for h in hits[:5]))
+    if reason := annotation_block_reason(built):
+        blocked.append(reason)
     if built["gate"]["status"] == "not_deployed":
         blocked.append("build not deployed: " + "; ".join(built["gate"]["lines"]))
     if not built["json"]["cases"]:
@@ -504,6 +516,7 @@ async def send(db, key: str, *, confirm: bool, sender: SlackSender | None = None
     hits = pii_scan(h["json"], h["dm_text"])
     if hits:
         raise _err(409, "pii_found", f"the PII scan found {len(hits)} hit(s); nothing was sent")
+    guard_annotations(h)
     busy = await qa_router.swarm_busy(db, except_key=doc["ticket_key"])
     if busy and busy["state"] == "sent":
         raise _err(409, "swarm_busy", f"Swarm is busy with {busy['ticket_key']} ({busy['state_words']})")
@@ -529,6 +542,7 @@ async def mark_sent(db, key: str, *, confirm: bool, note: str | None = None) -> 
     if not confirm:
         raise _err(422, "confirm_required", "marking the handoff sent needs an explicit confirmation")
     doc = await _route_or_404(db, key)
+    guard_annotations(doc.get("handoff") or {})
     actor = await _actor(db)
     return await _set_state(db, doc, "sent", expect=("pending_approval", "sending"), by=actor.get("email"), extra={
         "handoff.sent": {"at": utcnow(), "by": actor, "by_hand": True, "note": (note or "").strip() or None}})
@@ -605,6 +619,11 @@ def view(doc: dict | None, *, live_plan_id: int | None) -> dict:
     if h:
         hv = {k: h.get(k) for k in ("state", "blocked_reasons", "pii_hits", "json", "dm_text", "file_name",
                                      "gate", "error", "last_send_error")}
+        if reason := annotation_block_reason(h):
+            hv["blocked_reasons"] = list(dict.fromkeys([*(hv["blocked_reasons"] or []), reason]))
+            if hv["state"] == "pending_approval":
+                hv["state"] = "blocked"
+            hv["json"] = hv["dm_text"] = None
         for k in ("state_at", "built_at"):
             hv[k] = h[k].isoformat() if hasattr(h.get(k), "isoformat") else h.get(k)
         sent = dict(h.get("sent") or {})
