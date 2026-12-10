@@ -328,8 +328,8 @@ def comment_line(result: dict | None, override: dict | None = None) -> str | Non
     head = "Deploy check" if result.get("status") == "warning" else "Deploy check (couldn't confirm)"
     line = f"{head}: {what}."
     if override:
-        who = (override.get("actor") or {}).get("name") or (override.get("actor") or {}).get("email") \
-            or "the tester"
+        # A name, never an email: this line is copied into team-facing summaries.
+        who = (override.get("actor") or {}).get("name") or "The tester"
         at = str(override.get("at") or "")[:16].replace("T", " ")
         line += f" {who} chose to proceed anyway" + (f" at {at} UTC" if at else "") + "."
     return line

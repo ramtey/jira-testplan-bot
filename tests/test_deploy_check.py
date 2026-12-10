@@ -354,3 +354,12 @@ def test_pass_to_uat_with_the_fix_deployed_needs_nothing(monkeypatch, _workflow)
     assert r.status_code == 200
     summary = jira.post_qa_pass_comment.await_args.args[2] or ""
     assert "Deploy check" not in summary
+
+
+def test_comment_line_never_names_the_signer_by_email():
+    result = {"status": "warning", "lines": ["files-ui fix abc is not on staging"]}
+    line = deploy_check.comment_line(result, {"actor": {"name": None, "email": "qa.person@example.com"},
+                                              "at": "2026-12-10T17:39:00"})
+    assert "@" not in line and "The tester chose to proceed anyway" in line
+    named = deploy_check.comment_line(result, {"actor": {"name": "Pat Q", "email": "pat@example.com"}})
+    assert "Pat Q chose to proceed anyway" in named and "@" not in named
