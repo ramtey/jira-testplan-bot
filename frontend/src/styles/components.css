@@ -807,3 +807,11 @@ textarea.inp { padding: var(--s-4); height: auto; min-height: 80px; resize: vert
 .test-route .test-route-gate[data-status="not_deployed"] { color: var(--danger); }
 .test-route .test-route-list { margin: 0; padding-left: 1.2em; }
 .test-route .test-route-confirm { padding: var(--s-3); border: 1px solid var(--warning); border-radius: var(--r-md); }
+
+/* Results for the team channel (goal N3): the message a sign-off produced. */
+.results-slack .results-slack-head { display: flex; align-items: center; gap: var(--s-3); padding: 10px var(--s-5); flex-wrap: wrap; }
+.results-slack .results-slack-body { border-top: 1px solid var(--line); padding: var(--s-4) var(--s-5); display: flex; flex-direction: column; gap: var(--s-4); }
+.results-slack .results-slack-text { white-space: pre-wrap; font-family: var(--font-mono); font-size: var(--t-xs); color: var(--fg); margin: 0; padding: var(--s-3) var(--s-4); background: var(--bg-tint); border-radius: var(--r-md); overflow-wrap: anywhere; }
+.results-slack .results-slack-confirm { padding: var(--s-3); border: 1px solid var(--warning); border-radius: var(--r-md); }
+.results-slack .results-slack-confirm .uat-input { width: auto; flex: 1 1 260px; min-width: 0; }
+.results-slack .results-slack-history { margin: 0; padding-left: 1.2em; font-size: var(--t-xs); color: var(--fg-muted); }

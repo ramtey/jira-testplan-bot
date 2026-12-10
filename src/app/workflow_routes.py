@@ -38,7 +38,7 @@ from .jira_client import (
 from .models import LOOM_URL_RE, WorkflowActionRequest, video_url_re
 from .repositories import walkthrough_repository
 from . import deploy_check, uat_readiness
-from .services import auto_post
+from .services import auto_post, results_slack
 from .services import uat_video
 
 logger = logging.getLogger(__name__)
@@ -712,6 +712,7 @@ async def _post_workflow_comment(
     parsed_payload: WorkflowActionRequest | None,
     image_attachments: list[ImageAttachment],
     attestation: dict[str, str] | None = None,
+    sink: dict | None = None,
 ) -> bool:
     """Post the pass or fail comment after the transition has already run.
 
@@ -720,7 +721,11 @@ async def _post_workflow_comment(
     the state of the ticket. Catches broad `Exception` on purpose to cover
     httpx errors (e.g., Jira ADF validation 400s) and keep CORS headers on
     the response.
+
+    ``sink``, when given, receives the posted comment's id and the
+    walkthrough link the comment carried, for the team-channel message.
     """
+    sink = sink if sink is not None else {}
     if action == "pass-to-uat":
         looms, pr_looms, summary, environments, mentions, image_attachments = (
             await _fold_walkthrough_into_pass_data(
@@ -739,6 +744,9 @@ async def _post_workflow_comment(
                 image_attachments or None,
                 pr_looms or None,
             )
+            if result is not None:
+                sink["comment_id"] = result.get("id") if isinstance(result, dict) else None
+                sink["video_url"] = next(iter([*(looms or []), *(pr_looms or [])]), None)
             return result is not None
         except Exception as exc:
             logger.warning("pass-to-uat comment failed on %s: %s", issue_key, exc)
@@ -754,6 +762,9 @@ async def _post_workflow_comment(
                 parsed_payload.mention_account_ids,
                 target_status=WORKFLOW_ACTIONS[action],
             )
+            if result is not None:
+                sink["comment_id"] = result.get("id") if isinstance(result, dict) else None
+                sink["video_url"] = next(iter(parsed_payload.loom_urls or []), None)
             return result is not None
         except Exception as exc:
             logger.warning("%s comment failed on %s: %s", action, issue_key, exc)
@@ -790,6 +801,8 @@ async def run_workflow_action(
 
     parsed_payload = _parse_workflow_payload(payload)
     attestation = None
+    deploy_note = None
+    comment_sink: dict = {}
 
     if action == "pass-to-uat":
         attestation = browser_attestation(
@@ -799,7 +812,12 @@ async def run_workflow_action(
             by_account_id=parsed_payload.human_tested_by_account_id if parsed_payload else None,
         )
         await _enforce_pass_to_uat_walkthrough_gate(issue_key, parsed_payload, images)
+        summary_before = (parsed_payload.summary or "") if parsed_payload else ""
         parsed_payload = await _enforce_pass_to_uat_deploy_check(issue_key, parsed_payload)
+        summary_after = (parsed_payload.summary or "") if parsed_payload else ""
+        # What the override added to the comment, for the team-channel message.
+        if summary_after != summary_before and summary_after.startswith(summary_before):
+            deploy_note = summary_after[len(summary_before):].strip() or None
 
     image_files = await _validate_and_read_images(images)
 
@@ -908,7 +926,8 @@ async def run_workflow_action(
         # so gather here can't fail after the transition already succeeded.
         async def _do_comment() -> bool:
             return await _post_workflow_comment(
-                jira, action, issue_key, parsed_payload, image_attachments, attestation
+                jira, action, issue_key, parsed_payload, image_attachments, attestation,
+                sink=comment_sink,
             )
 
         async def _do_parent_transition() -> tuple[bool, str | None]:
@@ -944,6 +963,15 @@ async def run_workflow_action(
                     human_tested_label_added = True
                 except (httpx.HTTPError, JiraConnectionError) as exc:
                     logger.warning("Hand-tested label failed on %s: %s", issue_key, exc)
+
+        # The team-channel message (N3): only once the pass or fail comment is
+        # in Jira, and after the response, like the auto-post below.
+        if comment_posted and action in results_slack.ACTION_OUTCOMES:
+            background_tasks.add_task(
+                _record_results_message, issue_key, action,
+                comment_sink.get("comment_id"), comment_sink.get("video_url"),
+                deploy_note, attestation,
+            )
 
         # After the response, not inside it: the freshness check reads the
         # development panel, 5-14s on a real ticket, and the tester would be
@@ -990,6 +1018,20 @@ async def run_workflow_action(
         raise HTTPException(status_code=e.status_code, detail=str(e))
     except JiraConnectionError as e:
         raise HTTPException(status_code=502, detail=str(e))
+
+
+async def _record_results_message(issue_key: str, action: str, comment_id, video_url,
+                                  deploy_note: str | None, attestation: dict | None) -> None:
+    if results_slack.mode() == "off":
+        return
+    try:
+        db = get_db()
+    except Exception as exc:  # the sign-off itself already happened
+        logger.warning("results message for %s not stored: %s", issue_key, exc)
+        return
+    await results_slack.safely(
+        results_slack.on_workflow_signoff, db, issue_key, action, comment_id=comment_id,
+        video_url=video_url, deploy_note=deploy_note, attestation=attestation)
 
 
 async def transition_and_assign(jira: JiraClient, issue_key: str, action: str) -> dict:

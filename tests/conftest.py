@@ -348,3 +348,25 @@ def no_swarm_unless_asked(monkeypatch: pytest.MonkeyPatch):
         raise AssertionError("a test reached the real Slack sender")
 
     monkeypatch.setattr(swarm_handoff.SlackApiSender, "send", _refuse)
+
+
+@pytest.fixture(autouse=True)
+def no_results_message_unless_asked(monkeypatch: pytest.MonkeyPatch):
+    """Keep the team-channel results message (N3) off, and Slack unreachable.
+
+    A developer's .env may set RESULTS_SLACK_MODE=post; tests that exercise
+    the message set the mode themselves and post through a fake. The real
+    chat.postMessage poster raises here, so no test can reach Slack.
+    """
+    from src.app.config import settings
+    from src.app.services import results_slack
+
+    monkeypatch.setattr(settings, "results_slack_mode", "off")
+    monkeypatch.setattr(settings, "results_slack_channel", "")
+    monkeypatch.setattr(settings, "results_slack_channel_name", "")
+    monkeypatch.setattr(settings, "results_slack_token", None)
+
+    async def _refuse(self, *a, **kw):
+        raise AssertionError("a test reached the real Slack poster")
+
+    monkeypatch.setattr(results_slack.SlackChatPoster, "post", _refuse)

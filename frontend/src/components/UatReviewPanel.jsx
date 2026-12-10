@@ -15,6 +15,7 @@ import { Alert, Btn, Chip, Coll, ErrNote, SectLbl } from './ui'
 import Icon from './Icon'
 import { DeployCheckAlert, DeployCheckPill } from './DeployCheck'
 import { needsConfirmation } from '../utils/deployCheck'
+import { announceSignoff } from '../utils/resultsSlack'
 import {
   NEXT_STEP_LABELS,
   NOT_RUN_LABELS,
@@ -334,6 +335,7 @@ export default function UatReviewPanel({ ticketKey }) {
       }
       if (!res.ok) throw new Error(await errorText(res))
       const v = await res.json()
+      if (path === 'approve' && v?.tracker?.outcome === 'posted') announceSignoff(ticketKey)
       if (keyRef.current === ticketKey) {
         setView(v)
         setConfirmingDeploy(false)

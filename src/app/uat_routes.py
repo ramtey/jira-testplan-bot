@@ -20,7 +20,7 @@ from .models import TestedBy
 from .repositories import uat_run_repository
 from .config import settings
 from .services import (
-    swarm_handoff, qa_router, uat_bug_drafts, uat_dispatch, uat_review, uat_runs, uat_video,
+    results_slack, swarm_handoff, qa_router, uat_bug_drafts, uat_dispatch, uat_review, uat_runs, uat_video,
     walkthrough_audit,
 )
 from .services.uat_runs import RunRefused
@@ -207,6 +207,40 @@ async def ticket_handoff_action(ticket_key: str, action: str, request: HandoffAc
         raise HTTPException(status_code=404, detail={"error": "unknown_action", "message": action})
     found = await uat_runs._live_run_plan(db, ticket_key.upper())
     return swarm_handoff.view(doc, live_plan_id=found[1].id if found else None)
+
+
+class ResultsMessageAction(BaseModel):
+    # Marking posted (or posting) needs this set by the person who clicked.
+    confirm: bool = False
+    # Where it was posted by hand: a Slack message link, so a later update
+    # can thread under it. Optional.
+    permalink: str | None = None
+
+
+@router.get("/tickets/{ticket_key}/results-slack")
+async def ticket_results_message(ticket_key: str):
+    """The team-channel results message for this ticket's latest sign-off (N3)."""
+    return await results_slack.view(get_db(), ticket_key)
+
+
+@router.post("/tickets/{ticket_key}/results-slack/{entry_id}/{action}")
+async def ticket_results_message_action(ticket_key: str, entry_id: str, action: str,
+                                        request: ResultsMessageAction):
+    """mark-posted (needs confirm) or post (post mode only; needs confirm).
+    Nothing here touches Jira, and nothing is ever sent as a DM."""
+    db = get_db()
+    if not entry_id.upper().startswith(f"{ticket_key.upper()}:"):
+        raise HTTPException(status_code=404, detail={"error": "no_entry", "message": entry_id})
+    if action == "mark-posted":
+        await results_slack.mark_posted(db, entry_id, confirm=request.confirm, permalink=request.permalink)
+    elif action == "post":
+        if not request.confirm:
+            raise HTTPException(status_code=422, detail={"error": "confirm_required",
+                                                         "message": "posting needs an explicit confirmation"})
+        await results_slack.post_entry(db, entry_id)
+    else:
+        raise HTTPException(status_code=404, detail={"error": "unknown_action", "message": action})
+    return await results_slack.view(db, ticket_key)
 
 
 @router.get("/uat-runs/{run_id}/review")

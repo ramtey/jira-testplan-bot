@@ -237,6 +237,27 @@ class Settings(BaseSettings):
     # Slack (for resolving Slack message links in Jira descriptions/comments)
     slack_user_token: str | None = None  # Slack user token (xoxp-) - required scopes: channels:history, groups:history, im:history, mpim:history, users:read
 
+    # Test results to the team channel (goal N3, services/results_slack.py).
+    # After a sign-off's Jira post succeeds (UAT Approve & post, Pass to UAT,
+    # Fail back, the pass-ticket script) one short message is built per
+    # sign-off. off: nothing is built. draft (default): it is stored and shown
+    # on the ticket page to copy and mark posted by hand; nothing goes to
+    # Slack. post: it is also posted once to RESULTS_SLACK_CHANNEL (a channel
+    # id; DMs are refused) with RESULTS_SLACK_TOKEN, or SLACK_USER_TOKEN when
+    # unset; the token needs chat:write. A failed post stays a draft.
+    results_slack_mode: str = "draft"
+    results_slack_channel: str = ""
+    # Shown on the ticket page card ("Results for #<name>"); display only.
+    results_slack_channel_name: str = ""
+    results_slack_token: str | None = None
+
+    @field_validator("results_slack_mode")
+    @classmethod
+    def _results_slack_mode(cls, value: str) -> str:
+        mode = (value or "").strip().lower()
+        # A typo must never turn posting on: anything unknown is a draft.
+        return mode if mode in ("off", "draft", "post") else "draft"
+
     # App
     app_env: str = "local"
 

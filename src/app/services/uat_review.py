@@ -31,7 +31,7 @@ from ..db.models.uat_run import UatRun
 from ..jira_client import JiraClient
 from ..repositories import case_result_repository, plan_repository, uat_run_repository
 from .. import deploy_check
-from . import uat_bug_drafts, uat_video
+from . import results_slack, uat_bug_drafts, uat_video
 from .uat_runs import RunRefused, _live_run_plan, _record, latest_by_case, run_view
 
 logger = logging.getLogger(__name__)
@@ -393,4 +393,7 @@ async def _post(db, run: UatRun, *, jira: JiraClient, transition,
         tracker["human_tested_label_added"] = True
     tracker.update(outcome="posted", error=None)
     run.tracker = tracker
-    return await uat_run_repository.save(db, run)
+    run = await uat_run_repository.save(db, run)
+    # The Jira post is done; only now is a team-channel message built (N3).
+    await results_slack.safely(results_slack.on_uat_posted, db, run)
+    return run

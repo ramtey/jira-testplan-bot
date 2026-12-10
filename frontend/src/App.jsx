@@ -22,6 +22,7 @@ import HistoricalPlanPreview from './components/HistoricalPlanPreview'
 import StalePlanNotice from './components/StalePlanNotice'
 import UatReviewPanel from './components/UatReviewPanel'
 import TestRoute from './components/TestRoute'
+import ResultsSlackCard from './components/ResultsSlackCard'
 import WatcherStatus from './components/WatcherStatus'
 import UatStatus from './components/UatStatus'
 import EpicChildrenList from './components/EpicChildrenList'
@@ -814,6 +815,10 @@ function App() {
 
                   {!isMultiTicket && ticketData?.key && (
                     <UatReviewPanel key={ticketData.key} ticketKey={ticketData.key} />
+                  )}
+
+                  {!isMultiTicket && ticketData?.key && (
+                    <ResultsSlackCard key={`results-${ticketData.key}`} ticketKey={ticketData.key} />
                   )}
 
                   {testPlan.plan && (

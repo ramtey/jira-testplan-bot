@@ -15,6 +15,7 @@ import { describeAutoPost } from '../utils/autoPost'
 import { walkthroughPromptCopy } from '../utils/walkthroughGate'
 import { envsParam, needsConfirmation } from '../utils/deployCheck'
 import { DeployCheckAlert, DeployCheckPill } from './DeployCheck'
+import { announceSignoff } from '../utils/resultsSlack'
 
 // Match the CSS exit duration so the feedback element stays in the DOM long enough.
 const MESSAGE_EXIT_MS = 220
@@ -1280,6 +1281,7 @@ function WorkflowActions({
           ? 'unassigned'
           : `assigned to ${data.assigned_to}`
       const noteText = data.comment_posted ? ' · note posted' : ''
+      if (data.comment_posted) announceSignoff(ticketKey)
       const labelText = data.human_tested_label_added === true
         ? ` · ${humanTestedLabel} label added`
         : data.human_tested_label_added === false
