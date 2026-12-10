@@ -95,3 +95,19 @@ test('cases already passed are listed as not rerun, with who and when, never as 
   assert.match(text, /pass was withdrawn afterwards: Old phone/)
   assert.doesNotMatch(text, /### Not run/)
 })
+
+test('a pass Swarm recorded is named as Swarm, not the runner', () => {
+  const v = view({
+    counts: { passed: 1, failed: 0, not_run: 0, skipped: 1 },
+    cases: [
+      { id: 'happy_path:0', title: 'Saves an order',
+        result: { status: 'passed', source: 'swarm-pilot', actor: { kind: 'agent', name: 'swarm' }, evidence: [] } },
+      { id: 'happy_path:1', title: 'Shows a toast', result: null,
+        skipped: { by: 'Swarm (approved)', at: '2026-12-09 18:00 UTC', actor_kind: 'agent' } },
+    ],
+  })
+  const text = formatUatResultsAsJira(v)
+  assert.match(text, /- Saves an order — Swarm/)
+  assert.match(text, /- Shows a toast — passed by Swarm \(approved\)/)
+  assert.doesNotMatch(text, /passed by the runner|— runner/)
+})

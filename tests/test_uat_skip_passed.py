@@ -155,6 +155,19 @@ def test_only_a_counting_pass_skips():
     assert skip_for(CaseState(), run_plan_id=1) is None
 
 
+def test_a_swarm_pass_is_named_as_swarms_not_the_runners():
+    """SK-2435 run 197: Swarm's seven pilot passes are agent rows (name
+    "swarm", source "swarm-pilot"); the comment said "the runner"."""
+    swarm = CaseResult(progress_key="SK-1:X", plan_id=1, case_id="happy_path:0", status="passed",
+                       source="swarm-pilot", actor={"kind": "agent", "name": "swarm"},
+                       review_approved=True, run_id=None)
+    assert skip_for(CaseState(effective=swarm), run_plan_id=1)["by"] == "Swarm (approved)"
+    by_source = swarm.model_copy(update={"actor": {"kind": "agent", "name": None}, "run_id": 197})
+    assert skip_for(CaseState(effective=by_source), run_plan_id=1)["by"] == "Swarm (run 197, approved)"
+    runner = swarm.model_copy(update={"actor": {"kind": "agent", "name": "qa-runner"}, "source": "runner"})
+    assert skip_for(CaseState(effective=runner), run_plan_id=1)["by"] == "the runner (approved)"
+
+
 @pytest.mark.asyncio
 async def test_a_legacy_mark_is_routed_not_skipped(db, monkeypatch, api):
     plan = await _live_plan(db)

@@ -288,6 +288,20 @@ def _fmt_at(dt) -> str | None:
     return _aware(dt).strftime("%Y-%m-%d %H:%M UTC")
 
 
+def is_swarm(result) -> bool:
+    """A result Swarm (the outside test team) produced: actor name ``swarm``
+    or a ``swarm…`` source (pilot #1 recorded ``swarm-pilot``)."""
+    name = str(((getattr(result, "actor", None) or {}).get("name")) or "").strip().lower()
+    source = str(getattr(result, "source", None) or "").lower()
+    return name == "swarm" or source.startswith("swarm")
+
+
+def agent_label(result) -> str:
+    """Which agent a reader is told produced `result`: Swarm when known,
+    otherwise the local runner."""
+    return "Swarm" if is_swarm(result) else "the runner"
+
+
 def skip_for(state, *, run_plan_id: int, remap: Any = None) -> dict | None:
     """The `skipped` entry for a case whose effective result is a pass that
     makes running it again pointless, or None when it should be routed.
@@ -317,7 +331,8 @@ def skip_for(state, *, run_plan_id: int, remap: Any = None) -> dict | None:
     if kind == "human":
         by = actor.get("name") or actor.get("email") or "a person"
     else:
-        by = f"the runner (run {r.run_id}, approved)" if r.run_id else "the runner (approved)"
+        who = agent_label(r)
+        by = f"{who} (run {r.run_id}, approved)" if r.run_id else f"{who} (approved)"
     at = _fmt_at(r.created_at)
     return {"code": "already_passed", "by": by, "actor_kind": kind, "at": at,
             "result_id": r.id, "plan_id": r.plan_id,

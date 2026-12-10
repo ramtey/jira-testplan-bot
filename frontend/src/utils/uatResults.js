@@ -75,7 +75,11 @@ const fmtTs = (s) => {
 const actorText = (result) => {
   const a = result?.actor || {}
   if (a.kind === 'human') return a.name || a.email || 'a person'
-  if (a.kind === 'agent') return 'runner'
+  if (a.kind === 'agent') {
+    // Name the agent when it is known: Swarm's results are agent rows too.
+    const swarm = String(a.name || '').toLowerCase() === 'swarm' || String(result?.source || '').toLowerCase().startsWith('swarm')
+    return swarm ? 'Swarm' : 'runner'
+  }
   return 'unknown'
 }
 
