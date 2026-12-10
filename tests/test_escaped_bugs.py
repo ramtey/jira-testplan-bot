@@ -575,7 +575,7 @@ def test_handoff_rule_catches_the_real_handoff_but_not_feature_tickets():
     why = eb.handoff_reason("SK-3071", "Agent Calculator web reskin: integration QA and design review handoff",
                             [], **_HANDOFF)
     assert why == 'summary says "design review handoff"'
-    assert "integration QA" in eb.handoff_reason(
+    assert "integration qa" in eb.handoff_reason(
         "SK-1", "Integration QA pass for the reskin", [], **_HANDOFF)
     assert eb.handoff_reason("SK-1", "Review: Design-Review Handoff notes", [], **_HANDOFF)  # case-insensitive
     assert "label" in eb.handoff_reason("SK-1", "Anything", ["QA-Handoff"], **_HANDOFF)

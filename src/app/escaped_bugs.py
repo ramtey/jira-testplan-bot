@@ -506,7 +506,8 @@ def handoff_reason(key: str, summary: str | None, labels: Iterable[str] | None, 
 
     Bugs found in a handoff are QA catches, not escapes, so the run sets the
     ticket aside. Deterministic, in this order: the explicit key list, a
-    label, a phrase in the summary. Matching is case-insensitive; a phrase
+    label, a phrase in the summary. Matching is case-insensitive and treats hyphens
+    as spaces; a phrase
     matches on word boundaries so "QA handoff" does not match inside another
     word. A bare "handoff" is deliberately not a phrase: product tickets use
     it too ("Hand-off signing sessions").
@@ -518,9 +519,12 @@ def handoff_reason(key: str, summary: str | None, labels: Iterable[str] | None, 
         w = (want or "").strip().lower()
         if w and w in have:
             return f'label "{have[w]}"'
-    text = re.sub(r"\s+", " ", (summary or "").lower())
+    def squash(v: str) -> str:  # case, runs of space and hyphens do not matter
+        return re.sub(r"[\s_-]+", " ", (v or "").strip().lower())
+
+    text = squash(summary)
     for phrase in handoff_keywords:
-        p = re.sub(r"\s+", " ", (phrase or "").strip().lower())
+        p = squash(phrase)
         if p and re.search(rf"(?<![a-z0-9]){re.escape(p)}(?![a-z0-9])", text):
             return f'summary says "{phrase.strip()}"'
     return None
