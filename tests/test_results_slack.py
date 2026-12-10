@@ -20,8 +20,11 @@ Every Slack call goes through a fake poster; conftest makes the real one raise.
 from __future__ import annotations
 
 import json
+import logging
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
 
 from src.app import workflow_routes
@@ -409,3 +412,211 @@ async def test_pass_ticket_counts_the_checklist_and_names_the_hand_tester(db, mo
     assert f["counts"]["passed"] == 1 and f["testers"] == ["hand-tested by Ram"]
     assert f["video"] == {"attached": True}
     assert "*passed to Ready for Release*" in results_slack.render(f)
+
+
+# ---------------------------------------------------------------------------
+# Incoming-webhook posting (no token): N3 "B now"
+# ---------------------------------------------------------------------------
+
+HOOK = "https://hooks.slack.com/services/T0AAAAAAA/B0BBBBBBB/SECRETsecretSECRET123"
+
+
+class Hook:
+    """A mock Slack webhook: records each request, answers as told. Nothing
+    leaves the process."""
+
+    def __init__(self, status=200, body="ok", exc=None):
+        self.status, self.body, self.exc = status, body, exc
+        self.requests: list[httpx.Request] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        if self.exc:
+            raise self.exc
+        return httpx.Response(self.status, text=self.body)
+
+    @property
+    def sent(self):
+        return [json.loads(r.content) for r in self.requests]
+
+
+# The class itself is patched above; keep the real one reachable.
+_RealWebhookPoster = results_slack.SlackWebhookPoster
+
+
+@pytest.fixture
+def hook(monkeypatch):
+    def make(**kw):
+        h = Hook(**kw)
+        monkeypatch.setattr(settings, "results_slack_webhook_url", HOOK)
+        monkeypatch.setattr(results_slack, "SlackWebhookPoster",
+                            lambda: _RealWebhookPoster(HOOK, transport=httpx.MockTransport(h)))
+        return h
+    return make
+
+
+@pytest.mark.asyncio
+async def test_webhook_posts_the_text_once_and_records_it(db, monkeypatch, hook, jira_url):
+    _mode(monkeypatch, "post", channel="")  # the webhook has its own channel
+    h = hook()
+    first = await results_slack.record(db, _facts())
+    assert first["state"] == "posted" and first["error"] is None
+    assert len(h.requests) == 1 and str(h.requests[0].url) == HOOK
+    assert h.sent[0] == {"text": first["posted"]["text"]}
+    assert first["posted"]["ts"] is None and first["posted"]["update"] is False
+    assert HOOK not in json.dumps(first, default=str)
+
+    # Idempotent: the same sign-off again posts nothing.
+    again = await results_slack.record(db, _facts())
+    assert again["_id"] == first["_id"] and len(h.requests) == 1
+    assert await db[results_slack.COLLECTION].count_documents({}) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [400, 403, 404, 410, 429, 500, 503])
+async def test_webhook_error_codes_are_a_failure_not_a_post(db, monkeypatch, hook, status):
+    _mode(monkeypatch, "post", channel="")
+    h = hook(status=status, body="no_service")
+    entry = await results_slack.record(db, _facts())
+    assert entry["state"] == "post_failed" and f"HTTP {status}" in entry["error"]
+    assert "posted" not in entry
+    assert len(h.requests) == 1
+    # Never retried by itself: recording the same sign-off again does nothing.
+    await results_slack.record(db, _facts())
+    assert len(h.requests) == 1
+    view = await results_slack.view(db, "SK-7")
+    assert view["current"]["state"] == "post_failed" and f"HTTP {status}" in view["current"]["error"]
+    assert view["current"]["text"]  # the draft is kept
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", ["", "OK", "okay", "ok\nok", "no_text", "<html>proxy</html>"])
+async def test_a_200_whose_body_is_not_ok_is_a_failure(db, monkeypatch, hook, body):
+    _mode(monkeypatch, "post", channel="")
+    hook(status=200, body=body)
+    entry = await results_slack.record(db, _facts())
+    assert entry["state"] == "post_failed" and "not ok" in entry["error"]
+
+
+@pytest.mark.asyncio
+async def test_a_redirect_is_a_failure(db, monkeypatch, hook):
+    _mode(monkeypatch, "post", channel="")
+    hook(status=302, body="")
+    entry = await results_slack.record(db, _facts())
+    assert entry["state"] == "post_failed" and "HTTP 302" in entry["error"]
+
+
+@pytest.mark.asyncio
+async def test_a_timeout_says_it_may_have_arrived_and_a_person_can_retry_once(db, monkeypatch, hook):
+    _mode(monkeypatch, "post", channel="")
+    h = hook(exc=httpx.ReadTimeout("slow", request=httpx.Request("POST", HOOK)))
+    entry = await results_slack.record(db, _facts())
+    assert entry["state"] == "post_failed" and "may still have arrived" in entry["error"]
+    assert HOOK not in entry["error"]
+    assert len(h.requests) == 1
+    h.exc = None
+    retried = await results_slack.post_entry(db, entry["_id"])
+    assert retried["state"] == "posted" and len(h.requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_connection_error_carrying_the_url_is_masked(db, monkeypatch, hook, caplog):
+    _mode(monkeypatch, "post", channel="")
+    hook(exc=httpx.ConnectError(f"All connection attempts failed for {HOOK}"))
+    with caplog.at_level(logging.DEBUG):
+        entry = await results_slack.record(db, _facts())
+    assert entry["state"] == "post_failed" and "could not be reached" in entry["error"]
+    assert "SECRET" not in entry["error"] and "SECRET" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_token_is_preferred_over_the_webhook(db, monkeypatch, hook):
+    _mode(monkeypatch, "post")
+    h = hook()
+    monkeypatch.setattr(settings, "results_slack_token", "xoxb-test")
+    chat = FakePoster()
+    monkeypatch.setattr(results_slack, "SlackChatPoster", lambda: chat)
+    assert results_slack.transport() == "token"
+    entry = await results_slack.record(db, _facts())
+    assert entry["state"] == "posted" and len(chat.calls) == 1 and h.requests == []
+    assert (await results_slack.view(db, "SK-7"))["transport"] == "token"
+
+
+@pytest.mark.asyncio
+async def test_without_a_token_or_a_webhook_post_mode_fails_loudly(db, monkeypatch):
+    _mode(monkeypatch, "post")
+    assert results_slack.transport() is None
+    entry = await results_slack.record(db, _facts())
+    # conftest refuses the real poster; the failure is on the card, the draft stays.
+    assert entry["state"] == "post_failed" and entry["error"]
+
+
+@pytest.mark.asyncio
+async def test_a_webhook_update_is_standalone_and_names_the_ticket_and_outcome(db, monkeypatch, hook, jira_url):
+    _mode(monkeypatch, "post", channel="")
+    h = hook()
+    await results_slack.record(db, _facts())
+    second = await results_slack.record(
+        db, _facts(signoff_id="workflow:fail-to-in-progress:c-2", outcome="failed_in_progress",
+                   counts={"passed": 5, "failed": 2, "not_run": 1}))
+    assert second["state"] == "posted" and second["posted"]["update"] is True
+    assert second["posted"]["thread_ts"] is None
+    text = h.sent[1]["text"]
+    assert text.startswith(":arrows_counterclockwise: Update to *<https://example.atlassian.net/browse/SK-7|SK-7>*")
+    assert "Tabs &lt;scroll&gt; &amp; wrap" in text and "*failed back to In Progress*" in text
+    assert "thread_ts" not in h.sent[1] and set(h.sent[1]) == {"text"}
+    assert len(h.requests) == 2
+
+    # The card shows exactly this standalone text.
+    view = await results_slack.view(db, "SK-7")
+    assert view["transport"] == "webhook" and view["current"]["text"] == text
+
+
+def test_render_standalone_vs_threaded_update():
+    f = _facts()
+    assert results_slack.render(f, update=True).startswith(":arrows_counterclockwise: Update: *")
+    assert "Update to *" in results_slack.render(f, update=True, standalone=True)
+    # A first message is unchanged by the flag.
+    assert results_slack.render(f, standalone=True) == results_slack.render(f)
+
+
+@pytest.mark.asyncio
+async def test_the_webhook_url_is_never_in_logs_or_the_api(db, api, monkeypatch, hook, caplog):
+    _mode(monkeypatch, "post", channel="")
+    hook(status=404, body=f"no_service {HOOK}")
+    with caplog.at_level(logging.DEBUG):
+        entry = await results_slack.record(db, _facts())
+        await results_slack.record(db, _facts(signoff_id="uat_run:2"))
+    assert entry["state"] == "post_failed"
+    stored = json.dumps([r async for r in db[results_slack.COLLECTION].find({})], default=str)
+    async with api as c:
+        r = await c.get("/tickets/SK-7/results-slack")
+    assert r.status_code == 200
+    for blob in (caplog.text, stored, r.text, entry["error"]):
+        assert HOOK not in blob and "SECRET" not in blob and "hooks.slack.com/services" not in blob
+    assert r.json()["transport"] == "webhook" and r.json()["channel_set"] is True
+
+
+@pytest.mark.asyncio
+async def test_httpx_request_logging_does_not_leak_the_url(monkeypatch, caplog):
+    h = Hook()
+    monkeypatch.setattr(settings, "results_slack_webhook_url", HOOK)
+    poster = _RealWebhookPoster(HOOK, transport=httpx.MockTransport(h))
+    with caplog.at_level(logging.DEBUG, logger="httpx"):
+        await poster.post(None, "hi")
+    assert caplog.text and "SECRET" not in caplog.text and h.sent == [{"text": "hi"}]
+
+
+def test_scrub_masks_the_url_its_path_and_any_hooks_url(monkeypatch):
+    monkeypatch.setattr(settings, "results_slack_webhook_url", HOOK)
+    path = "/services/T0AAAAAAA/B0BBBBBBB/SECRETsecretSECRET123"
+    assert results_slack.scrub(f"bad {HOOK} x") == "bad <webhook> x"
+    assert "SECRET" not in results_slack.scrub(f"bad {path} x")
+    assert "SECRET" not in results_slack.scrub("see https://hooks.slack.com/services/T1/B1/OTHER now")
+
+
+def test_the_env_example_documents_the_webhook_with_a_placeholder_only():
+    text = (Path(__file__).resolve().parents[1] / ".env.example").read_text()
+    line = next(l for l in text.splitlines() if "RESULTS_SLACK_WEBHOOK_URL" in l and "=" in l)
+    assert line.startswith("# RESULTS_SLACK_WEBHOOK_URL=") and "hooks.slack.com/services/T" not in line
+    assert Settings.model_fields["results_slack_webhook_url"].default is None

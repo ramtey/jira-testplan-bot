@@ -18,12 +18,17 @@ What happens to it is ``RESULTS_SLACK_MODE``:
   message and Mark posted by hand. Nothing reaches Slack;
 * ``post``: it is also posted once to ``RESULTS_SLACK_CHANNEL``. A failed post
   is said on the card, keeps the draft, and is never retried by itself.
+  Posting goes by ``RESULTS_SLACK_TOKEN`` (``chat.postMessage``) when a token
+  is set, else by ``RESULTS_SLACK_WEBHOOK_URL`` (an incoming webhook), else
+  fails. A webhook is a secret: it is never logged, shown or put in an error.
 
 One message per ticket per sign-off: each sign-off has a stable id (the UAT
 run, or the Jira comment the sign-off wrote), stored as the document id, so a
 retried or resumed sign-off finds its entry and posts nothing new. A later
 sign-off of a ticket that already has a message in the channel is an "update"
-line, threaded under the first message when its ts is known. Posting takes a
+line, threaded under the first message when its ts is known (a webhook gives
+no ts, so there it is a standalone "Update to SK-x" message that names the
+ticket and outcome itself). Posting takes a
 per-ticket lease (``ticket_lease_repository``, as the watcher does), so two
 sign-offs at once cannot both post a full block. It never DMs anyone: a
 channel id that is not a channel is refused.
@@ -155,15 +160,25 @@ def _links(f: dict) -> list[str]:
     return out
 
 
-def render(f: dict, *, update: bool = False) -> str:
+def render(f: dict, *, update: bool = False, standalone: bool = False) -> str:
     """The Slack message for one sign-off. ``update``: the short line a later
-    sign-off of a ticket already announced in the channel gets."""
+    sign-off of a ticket already announced in the channel gets. ``standalone``
+    (an update that cannot be a thread reply): it names the ticket and title
+    itself, "Update to SK-x"."""
     key = f["ticket_key"]
     emoji, words = OUTCOMES.get(f.get("outcome"), (":grey_question:", f.get("outcome") or "signed off"))
     key_link = f"*{_link(jira_browse(key), key)}*"
     counts = _counts_words(f.get("counts") or {})
     links = _links(f)
     deploy = f.get("deploy_note")
+    if update and standalone:
+        title = f" {_esc(f['title'])}" if f.get("title") else ""
+        line = f":arrows_counterclockwise: Update to {key_link}{title}: {emoji} *{words}* · {counts}"
+        if links:
+            line += " · " + " · ".join(links)
+        if deploy:
+            line += f" · :warning: {_link_keys(deploy)}"
+        return line
     if update:
         line = f":arrows_counterclockwise: Update: {key_link} {emoji} *{words}* · {counts}"
         if links:
@@ -407,6 +422,91 @@ class SlackChatPoster:
         return {"ts": data.get("ts"), "channel": data.get("channel") or channel}
 
 
+def webhook_url() -> str | None:
+    return (settings.results_slack_webhook_url or "").strip() or None
+
+
+def scrub(text: Any) -> str:
+    """``text`` with the webhook URL (and its secret path) masked. Every error
+    or log line that could carry an exception message goes through this."""
+    out = str(text)
+    url = webhook_url()
+    if url:
+        out = out.replace(url, "<webhook>")
+        # Parts of it can appear alone (a path, a host-less fragment).
+        path = re.sub(r"^https?://[^/]+", "", url)
+        if len(path) > 8:
+            out = out.replace(path, "/<webhook>")
+    return re.sub(r"https://hooks\.slack\.com/\S+", "<webhook>", out)
+
+
+class _ScrubWebhook(logging.Filter):
+    """httpx logs ``HTTP Request: POST <url>`` at INFO; keep the secret out."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            record.msg = scrub(record.getMessage())
+            record.args = None
+        except Exception:  # noqa: BLE001 — never break logging
+            pass
+        return True
+
+
+_scrub_filter = _ScrubWebhook()
+
+
+class SlackWebhookPoster:
+    """An incoming webhook: ``POST {"text": ...}``. Slack answers 200 with the
+    body ``ok``; anything else (a 4xx/5xx, a redirect, a 200 with another body)
+    is a failure. There is no message ts, so nothing can be threaded, and the
+    channel is the one the webhook was made for. ``needs_channel`` is False."""
+
+    needs_channel = False
+
+    def __init__(self, url: str | None = None, *, transport: Any = None):
+        self.url = url or webhook_url()
+        self._transport = transport
+
+    async def post(self, channel: str | None, text: str, thread_ts: str | None = None) -> dict:
+        import httpx
+
+        if not self.url:
+            raise RuntimeError("no Slack webhook URL is set (RESULTS_SLACK_WEBHOOK_URL)")
+        httpx_log = logging.getLogger("httpx")
+        if _scrub_filter not in httpx_log.filters:
+            httpx_log.addFilter(_scrub_filter)
+        try:
+            async with httpx.AsyncClient(timeout=20.0, transport=self._transport,
+                                         follow_redirects=False) as client:
+                r = await client.post(self.url, json={"text": text})
+        except httpx.TimeoutException as e:
+            raise RuntimeError(
+                f"the webhook did not answer ({type(e).__name__}); the message may still have "
+                f"arrived: check the channel before retrying") from None
+        except Exception as e:  # noqa: BLE001 — httpx messages can carry the URL
+            raise RuntimeError(f"the webhook could not be reached ({type(e).__name__})") from None
+        body = (r.text or "").strip()
+        if r.status_code != 200:
+            raise RuntimeError(f"Slack refused the webhook post: HTTP {r.status_code} {scrub(body)[:100]}".rstrip())
+        if body != "ok":
+            raise RuntimeError(f"Slack's webhook answer was not ok (HTTP 200, body {scrub(body)[:100]!r})")
+        return {"ts": None, "channel": None}
+
+
+def default_poster() -> SlackPoster:
+    """A token wins (it can thread, and B+ needs no code change); else the
+    webhook; else the token poster, which says there is no token."""
+    return SlackWebhookPoster() if transport() == "webhook" else SlackChatPoster()
+
+
+def transport() -> str | None:
+    """Which way post mode would post: "token", "webhook" or None. Never the
+    URL or the token."""
+    if settings.results_slack_token or settings.slack_user_token:
+        return "token"
+    return "webhook" if webhook_url() else None
+
+
 def _id(key: str, signoff_id: str) -> str:
     return f"{key.upper()}:{signoff_id}"
 
@@ -458,7 +558,11 @@ async def message_for(db, entry: dict) -> dict:
     thread_ts = next(((p.get("posted") or {}).get("ts") for p in prior
                       if (p.get("posted") or {}).get("ts")), None)
     update = bool(prior)
-    return {"text": render(entry["facts"], update=update), "update": update, "thread_ts": thread_ts}
+    # No thread to reply in (a webhook has no ts): the update says what it is
+    # about on its own.
+    standalone = update and not thread_ts
+    return {"text": render(entry["facts"], update=update, standalone=standalone),
+            "update": update, "thread_ts": thread_ts}
 
 
 async def post_entry(db, entry_id: str, *, poster: SlackPoster | None = None, auto: bool = False) -> dict:
@@ -474,13 +578,14 @@ async def post_entry(db, entry_id: str, *, poster: SlackPoster | None = None, au
         if auto:
             return entry
         raise _err(409, "not_post_mode", "RESULTS_SLACK_MODE is not post; copy it and mark it posted by hand")
+    poster = poster or default_poster()
     channel = settings.results_slack_channel
     allowed = ("draft",) if auto else OPEN_STATES
     if entry["state"] not in allowed:
         if auto:
             return entry
         raise _err(409, "entry_state", f"the message is {entry['state']}, not waiting to post")
-    if not channel_ok(channel):
+    if getattr(poster, "needs_channel", True) and not channel_ok(channel):
         why = ("RESULTS_SLACK_CHANNEL is not set" if not channel else
                f"RESULTS_SLACK_CHANNEL {channel!r} is not a channel id (DMs are never posted)")
         return await _set(db, entry, "post_failed", expect=allowed, extra={"error": why})
@@ -494,13 +599,13 @@ async def post_entry(db, entry_id: str, *, poster: SlackPoster | None = None, au
         entry = await _set(db, entry, "posting", expect=allowed)
         msg = await message_for(db, entry)
         try:
-            result = await (poster or SlackChatPoster()).post(channel, msg["text"], msg["thread_ts"])
+            result = await poster.post(channel, msg["text"], msg["thread_ts"])
         except Exception as e:  # noqa: BLE001 — said on the card; the draft stays
-            logger.warning("results message for %s not posted: %s", entry["ticket_key"], e)
-            return await _set(db, entry, "post_failed", expect=("posting",),
-                              extra={"error": f"{type(e).__name__}: {e}"[:300]})
+            reason = scrub(f"{type(e).__name__}: {e}")[:300]
+            logger.warning("results message for %s not posted: %s", entry["ticket_key"], reason)
+            return await _set(db, entry, "post_failed", expect=("posting",), extra={"error": reason})
         return await _set(db, entry, "posted", expect=("posting",), extra={
-            "error": None, "posted": {"at": utcnow(), "channel": channel, "ts": result.get("ts"),
+            "error": None, "posted": {"at": utcnow(), "channel": channel or None, "ts": result.get("ts"),
                                       "thread_ts": msg["thread_ts"], "update": msg["update"],
                                       "text": msg["text"], "by_hand": False}})
     finally:
@@ -550,7 +655,12 @@ def _iso(v):
 
 async def view(db, key: str) -> dict:
     """The card: the newest sign-off's message, and the earlier ones."""
-    out = {"mode": mode(), "channel_set": channel_ok(settings.results_slack_channel),
+    # channel_set: a place to post exists. A webhook carries its own channel,
+    # so the card's "channel id missing" hint must not show for one.
+    out = {"mode": mode(),
+           "channel_set": channel_ok(settings.results_slack_channel) or transport() == "webhook",
+           # "token" | "webhook" | None; never the secret itself.
+           "transport": transport(),
            "channel_label": channel_label(),
            "current": None, "history": []}
     if out["mode"] == "off":

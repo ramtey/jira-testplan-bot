@@ -250,6 +250,10 @@ class Settings(BaseSettings):
     # Shown on the ticket page card ("Results for #<name>"); display only.
     results_slack_channel_name: str = ""
     results_slack_token: str | None = None
+    # Slack incoming-webhook URL (a secret: hooks.slack.com/services/...), used
+    # only when no token is set; a token wins. It posts to the channel the
+    # webhook was made for, cannot thread, and is never logged or shown.
+    results_slack_webhook_url: str | None = None
 
     @field_validator("results_slack_mode")
     @classmethod
