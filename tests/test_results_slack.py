@@ -490,7 +490,8 @@ async def test_webhook_error_codes_are_a_failure_not_a_post(db, monkeypatch, hoo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("body", ["", "OK", "okay", "ok\nok", "no_text", "<html>proxy</html>"])
+@pytest.mark.parametrize("body", ["", "OK", "okay", "ok\nok", "no_text", "<html>proxy</html>",
+                                  '{"ok": false, "error": "invalid_workflow"}', '{"ok": "true"}', "[true]"])
 async def test_a_200_whose_body_is_not_ok_is_a_failure(db, monkeypatch, hook, body):
     _mode(monkeypatch, "post", channel="")
     hook(status=200, body=body)
@@ -620,3 +621,21 @@ def test_the_env_example_documents_the_webhook_with_a_placeholder_only():
     line = next(l for l in text.splitlines() if "RESULTS_SLACK_WEBHOOK_URL" in l and "=" in l)
     assert line.startswith("# RESULTS_SLACK_WEBHOOK_URL=") and "hooks.slack.com/services/T" not in line
     assert Settings.model_fields["results_slack_webhook_url"].default is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", ["ok", '{"ok": true}', '{"ok":true,"warning":"x"}'])
+async def test_classic_and_workflow_builder_webhook_answers_count_as_posted(db, monkeypatch, hook, body):
+    # /services/... answers plain "ok"; Workflow Builder /triggers/... answers {"ok": true}.
+    _mode(monkeypatch, "post", channel="")
+    h = hook(status=200, body=body)
+    entry = await results_slack.record(db, _facts())
+    assert entry["state"] == "posted"
+    assert len(h.requests) == 1
+    sent = json.loads(h.requests[0].content)
+    assert list(sent) == ["text"] and sent["text"]
+
+
+def test_workflow_builder_trigger_url_is_masked():
+    url = "https://hooks.slack.com/triggers/T0000/123/abcSECRETdef"
+    assert "abcSECRETdef" not in results_slack.scrub(f"failed posting to {url}")

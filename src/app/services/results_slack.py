@@ -39,6 +39,7 @@ returns, so the card is the message that is posted.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import time
@@ -456,8 +457,8 @@ _scrub_filter = _ScrubWebhook()
 
 
 class SlackWebhookPoster:
-    """An incoming webhook: ``POST {"text": ...}``. Slack answers 200 with the
-    body ``ok``; anything else (a 4xx/5xx, a redirect, a 200 with another body)
+    """An incoming webhook (classic /services/ or Workflow Builder /triggers/): ``POST {"text": ...}``. Slack answers 200 with the
+    body ``ok`` (or JSON ``{"ok": true}`` for a trigger); anything else (a 4xx/5xx, a redirect, a 200 with another body)
     is a failure. There is no message ts, so nothing can be threaded, and the
     channel is the one the webhook was made for. ``needs_channel`` is False."""
 
@@ -488,9 +489,23 @@ class SlackWebhookPoster:
         body = (r.text or "").strip()
         if r.status_code != 200:
             raise RuntimeError(f"Slack refused the webhook post: HTTP {r.status_code} {scrub(body)[:100]}".rstrip())
-        if body != "ok":
+        if not _webhook_body_ok(body):
             raise RuntimeError(f"Slack's webhook answer was not ok (HTTP 200, body {scrub(body)[:100]!r})")
         return {"ts": None, "channel": None}
+
+
+def _webhook_body_ok(body: str) -> bool:
+    """A classic incoming webhook (``/services/...``) answers the plain text
+    ``ok``; a Workflow Builder trigger (``/triggers/...``) answers JSON
+    ``{"ok": true}``. Anything else, including ``{"ok": false, ...}``, is a
+    failure."""
+    if body == "ok":
+        return True
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return False
+    return isinstance(data, dict) and data.get("ok") is True
 
 
 def default_poster() -> SlackPoster:
