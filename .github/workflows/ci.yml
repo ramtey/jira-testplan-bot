@@ -1,11 +1,6 @@
 name: CI
 
-# The suite is hermetic — no network, no real credentials. MONGODB_URI is the
-# one thing it insists on: `init_client` refuses to guess, so a handful of tests
-# fail without it even though every query is mocked. A throwaway URI satisfies
-# that check without a database — Motor connects lazily, so nothing dials out —
-# which is why this workflow needs no repository secrets at all. Keep it that
-# way: this repo is public.
+# The test suite uses fixture data and in-memory Mongo without repository secrets.
 
 on:
   push:
@@ -15,11 +10,9 @@ on:
 jobs:
   backend:
     runs-on: ubuntu-latest
-    env:
-      MONGODB_URI: mongodb://ci:ci@localhost:27017/ci
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
       - run: uv sync --frozen
@@ -31,8 +24,8 @@ jobs:
       run:
         working-directory: frontend
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: '22'
           cache: npm

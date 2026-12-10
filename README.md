@@ -160,8 +160,24 @@ recurring bug is a transient failure that reads as a clean result:
 Run one with `uv run pytest tests/<file> -q`.
 
 CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs pytest plus
-frontend lint and build on every push and PR, and needs **no repository
+frontend tests, lint and build on pushes to `main` and on PRs, and needs **no repository
 secrets** — see [docs/CLI.md](docs/CLI.md#continuous-integration) for why.
+
+### Check pushes to main locally
+
+Run these from the main checkout to install or refresh the hook. The hook also
+runs for pushes to `main` from linked worktrees.
+
+```bash
+uv sync --frozen
+install -m 755 scripts/prepush.sh "$(git rev-parse --path-format=absolute --git-common-dir)/hooks/pre-push"
+```
+
+With Node.js 22 or newer on your PATH, the hook runs backend pytest and frontend
+unit tests against the commit being pushed. It uses only committed files and
+ignores local `.env` and exported settings. Run `scripts/prepush.sh` to check
+your current commit manually. For an emergency push, prefix the push command
+with `SKIP_PREPUSH=1`. GitHub CI still runs.
 
 ## Deploying for a team
 

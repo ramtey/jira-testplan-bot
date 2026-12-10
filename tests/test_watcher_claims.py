@@ -8,7 +8,6 @@ import json
 import os
 from contextvars import ContextVar
 from datetime import timedelta
-
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -20,7 +19,7 @@ from motor.motor_asyncio import AsyncIOMotorClient
 
 from src.app.config import settings
 from src.app.db import mongo
-from src.app.db.base import _as_aware, utcnow
+from src.app.db.base import utcnow
 from src.app.db.models.plan import GeneratedPlan, PlanFormat
 from src.app.db.models.run import Run, RunStatus, RunType
 from src.app.repositories import jira_ticket_repository, ticket_lease_repository
@@ -44,7 +43,7 @@ async def watchers(monkeypatch):
             for _ in range(2)
         )
     else:
-        first = second = AsyncMongoMockClient()
+        first = second = AsyncMongoMockClient(tz_aware=True)
     db = first[db_name]
     active_db = ContextVar("watcher_database", default=db)
     monkeypatch.setattr(mongo, "get_db", active_db.get)
@@ -272,8 +271,7 @@ async def test_bug_lens_dispatch_and_snapshot_can_race(watchers):
     assert sorted((first[1], second[1])) == [False, True]
     ticket = await db.jira_tickets.find_one({"ticket_key": KEY})
     assert ticket["status"] == "In Testing"
-    # The mongomock fallback returns naive datetimes; the real client is tz_aware.
-    assert _as_aware(ticket["auto_bug_analysis_dispatched_at"]) == first[0]
+    assert ticket["auto_bug_analysis_dispatched_at"] == first[0]
 
 
 async def test_overlapping_group_releases_the_leases_it_acquired(watchers, tracker, monkeypatch):

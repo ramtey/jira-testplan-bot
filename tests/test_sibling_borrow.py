@@ -5,6 +5,7 @@ every PR of the parent's first 8 children: 104 PRs, 100 used for grounding,
 ~202s per plan. Their own work had been merged under SK-3021, the epic's
 100-PR proof of concept, whose ticket text says nothing about any of them.
 """
+from itertools import count
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -14,10 +15,12 @@ from src.app import sibling_borrow as sb
 from src.app.source_grounding import spec_only_notice
 
 
-def _pr(title, branch="", status="MERGED", n=None):
-    n = n if n is not None else abs(hash(title)) % 100000
+_pr_numbers = count(1)
+
+
+def _pr(title, branch="", status="MERGED"):
     return SimpleNamespace(title=title, source_branch=branch, status=status,
-                           url=f"https://github.com/acme/mcp/pull/{n}")
+                           url=f"https://github.com/acme/mcp/pull/{next(_pr_numbers)}")
 
 
 def _row(key, summary, description="", linked_keys=()):

@@ -236,16 +236,13 @@ The same data is served at `GET /escaped-bugs/runs`, `/escaped-bugs/runs/latest`
 ## Continuous integration
 
 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) runs on every push to
-`main` and every pull request: `pytest` for the backend, `npm run lint` plus
-`npm run build` for the frontend.
+`main` and every pull request. It runs `pytest` for the backend and `npm test`,
+`npm run lint`, and `npm run build` for the frontend.
 
-It needs **no repository secrets**. The suite is hermetic — no network, no real
-credentials — with one wrinkle: `init_client` refuses to guess a database, so a
-handful of tests fail without `MONGODB_URI` even though every query is mocked.
-CI sets a throwaway URI, which satisfies the check without a database — Motor
-connects lazily, so nothing dials out. The repository tests go further and run
-against an in-memory Mongo (`mongomock-motor`), so the query layer is exercised
-for real without CI needing a server. Keep it that way; this repo is public.
+The suite uses fixture data and needs **no repository secrets**. Repository
+tests exercise the query layer with in-memory Mongo (`mongomock-motor`).
+Use the [pre-push hook](../README.md#check-pushes-to-main-locally) to run the
+backend and frontend tests against the outgoing commit before GitHub runs CI.
 
 `pyproject.toml` pins `testpaths = ["tests"]`. Without it a bare `pytest`
 walks `src/` and tries to import `test_plan_progress` and

@@ -5,11 +5,13 @@ from pathlib import Path
 from typing import Any, Optional
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class CLIConfig(BaseModel):
     """CLI configuration model."""
+
+    model_config = ConfigDict(extra="ignore")
 
     jira_url: Optional[str] = Field(None, description="Jira base URL")
     jira_email: Optional[str] = Field(None, description="Jira email")
@@ -17,11 +19,6 @@ class CLIConfig(BaseModel):
     anthropic_key: Optional[str] = Field(None, description="Anthropic API key")
     github_token: Optional[str] = Field(None, description="GitHub Personal Access Token (optional)")
     figma_token: Optional[str] = Field(None, description="Figma API token (optional)")
-
-    class Config:
-        """Pydantic config."""
-
-        extra = "ignore"
 
 
 class ConfigManager:
