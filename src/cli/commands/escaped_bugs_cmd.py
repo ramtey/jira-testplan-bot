@@ -1,0 +1,74 @@
+"""escaped-bugs command — goal N4: bugs that escaped QA, per ticket.
+
+Reads Jira (and, within a budget, GitHub) read-only, works out which bugs
+filed after a ticket left QA trace back to it, whether its test plan had a
+case for each, and how long after sign-off and where each was found. Writes a
+Markdown report and saves the run to Mongo so the next run can be compared
+with it. No Jira, Slack or GitHub writes.
+
+    .venv/bin/python -m src.cli.main escaped-bugs --since 2026-10-01 --project SK \\
+        --out ~/uat-walkthroughs/n4-escaped-bugs/
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+from datetime import date, datetime
+from pathlib import Path
+from typing import Optional
+
+import typer
+from rich.console import Console
+from typing_extensions import Annotated
+
+console = Console()
+
+
+def _date(value: str | None) -> date | None:
+    if not value:
+        return None
+    try:
+        return datetime.strptime(value, "%Y-%m-%d").date()
+    except ValueError:
+        raise typer.BadParameter(f"{value!r} is not a YYYY-MM-DD date")
+
+
+def escaped_bugs(
+    since: Annotated[str, typer.Option("--since", help="Tickets that left QA on or after this date (YYYY-MM-DD)")],
+    project: Annotated[str, typer.Option("--project", "-p", help="Jira project key")] = "SK",
+    until: Annotated[Optional[str], typer.Option("--until", help="…and on or before this date")] = None,
+    out: Annotated[Optional[str], typer.Option("--out", "-o", help="Report file, or a folder to write it into")] = None,
+    model: Annotated[bool, typer.Option("--model/--no-model", help="Ask the small model when text can't decide")] = True,
+    max_model_calls: Annotated[int, typer.Option("--max-model-calls")] = 60,
+    github: Annotated[bool, typer.Option("--github/--no-github", help="Read PR files/branches (shared token)")] = True,
+    max_github_calls: Annotated[int, typer.Option("--max-github-calls")] = 300,
+    save: Annotated[bool, typer.Option("--save/--no-save", help="Store the run in Mongo for trends")] = True,
+):
+    """Escaped bugs per ticket: which bugs got past QA, whether the plan had a case, and when."""
+    from ...app.services import escaped_bugs as svc
+
+    start, end = _date(since), _date(until)
+    path = None
+    if out:
+        p = Path(os.path.expanduser(out))
+        if p.is_dir() or out.endswith("/"):
+            p.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now().strftime("%Y-%m-%d")
+            p = p / f"escaped-bugs-{project.upper()}-since-{since}-{stamp}.md"
+        else:
+            p.parent.mkdir(parents=True, exist_ok=True)
+        path = str(p)
+
+    result = asyncio.run(svc.run(project=project, since=start, until=end, persist=save, report_path=path,
+                                 use_model=model, max_model_calls=max_model_calls, use_github=github,
+                                 max_github_calls=max_github_calls))
+    if path:
+        Path(path).write_text(result["markdown"])
+    s = result["run"]["summary"]
+    console.print(f"[bold]Run {result['run']['_id']}[/bold] {project.upper()} since {since}")
+    console.print(f"  signed-off tickets {s['signed_off_tickets']} · escaped bugs {s['escaped_bugs']} · "
+                  f"per ticket {s['escaped_bugs_per_ticket']} · escape rate {s['escape_rate_pct']}%")
+    console.print(f"  had a case {s['had_case_pct']}% (missed {s['missed_pct']}%, not run {s['not_run_pct']}%) · "
+                  f"gap {s['gap_pct']}% · no plan {s['no_plan_pct']}% · median days {s['median_days_to_escape']}")
+    console.print(f"  saved: {'yes' if save else 'no'} · report: {path or '(not written; pass --out)'}")

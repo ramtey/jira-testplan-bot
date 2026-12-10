@@ -471,6 +471,25 @@ class Settings(BaseSettings):
     # The small model asked only when rules cannot tell where a case runs.
     test_route_model: str = "claude-haiku-5-5"
 
+    # Escaped bugs per ticket (N4, services/escaped_bugs.py). A ticket "left QA"
+    # when it moved from one of the QA statuses to one of the sign-off statuses.
+    escaped_bug_qa_statuses: list[str] = ["In Testing"]
+    escaped_bug_signoff_statuses: list[str] = [
+        "Ready for UAT", "Ready for Release", "Waiting on Release", "Done", "Closed",
+    ]
+    escaped_bug_issue_types: list[str] = ["Bug"]
+    # Extra bug fields read as bug text, e.g. a team's bug-template rich-text
+    # field ("customfield_11361"). Team-specific, so empty by default.
+    escaped_bug_text_fields: list[str] = []
+    # The small model asked only when text overlap cannot tell whether a plan
+    # case covered the bug.
+    escaped_bug_match_model: str = "claude-haiku-5-5"
+    # File-overlap ("possible") links: only tickets signed off this many days
+    # before the bug, and only while the shared GitHub token has this many
+    # calls left.
+    escaped_bug_weak_window_days: int = 30
+    escaped_bug_min_github_remaining: int = 1500
+
     # Database (MongoDB)
     # Connection string for the QA bot's Mongo database. Point this at the NPE
     # Atlas cluster — never the prod one; this app writes on every ticket fetch.

@@ -172,6 +172,40 @@ convenience, not infrastructure. And the sweep needs `MONGODB_URI`, which
 settings read from `.env` relative to the working directory; that is why the
 runner `cd`s into the repo before anything else.
 
+## Escaped bugs per ticket
+
+`testplan escaped-bugs` answers, for every ticket that left QA since a date:
+which bugs filed afterwards trace back to it, whether its test plan had a case
+that should have caught each one, and how long after sign-off (and where) each
+was found. It reads Jira (and, within a call budget, GitHub) read-only, writes
+a Markdown report, and stores the run in Mongo so the next run can be compared
+with it.
+
+```bash
+testplan escaped-bugs --since 2026-10-01 --project SK --out ~/reports/
+testplan escaped-bugs --since 2026-10-01 --no-model --no-github --no-save   # quick, nothing stored
+```
+
+- **Sign-off** is a move from `ESCAPED_BUG_QA_STATUSES` (default `In Testing`)
+  to `ESCAPED_BUG_SIGNOFF_STATUSES` (Ready for UAT, Ready for Release, Done, …).
+  A bug filed before the ticket's first sign-off is not an escape.
+- **Links** carry a confidence and a reason. High: a "caused by" link, or the
+  bug saying the ticket caused it, or a person's link agreeing with Bug Lens.
+  Medium: a "relates to" link, the bug naming the ticket or saying it was found
+  while testing it, or Bug Lens blaming a PR tagged with the ticket. Low
+  ("possible", not counted): a bare mention in a comment, or the bug's fix PR
+  changing the same files as the ticket's PR. A denial next to the key ("not
+  caused by it", "already there before SK-…") rules the link out.
+- **Plan coverage** matches the bug against the ticket's live plan by text;
+  `ESCAPED_BUG_MATCH_MODEL` (Haiku) decides only when text can't. A failed
+  model call is "undecided", never a gap.
+- `ESCAPED_BUG_TEXT_FIELDS` adds team-specific bug fields (a bug-template
+  rich-text field) to the bug text.
+
+The same data is served at `GET /escaped-bugs/runs`, `/escaped-bugs/runs/latest`,
+`/escaped-bugs/runs/{id}/report.md` and `/escaped-bugs/tickets/{key}`;
+`POST /escaped-bugs/runs` starts a run in the background.
+
 ## Continuous integration
 
 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) runs on every push to
