@@ -415,13 +415,21 @@ def _provenance_lines(test_plan: dict, format: str) -> list[str]:
         from src.app.pr_state_recheck import sha_suffix
 
         suffix = sha_suffix(entry)
-        excluded = "" if entry.get("used_as_grounding") else " (excluded)"
+        if entry.get("set_aside"):
+            why = entry.get("set_aside_reason")
+            excluded = f" (not this ticket's change, not used{': ' + why if why else ''})"
+        else:
+            excluded = "" if entry.get("used_as_grounding") else " (excluded)"
         lines.append(f"- {name} — {state}{suffix}{excluded}")
-    if any(not e.get("used_as_grounding") for e in entries):
+    if any(not e.get("used_as_grounding") and not e.get("set_aside") for e in entries):
         lines.append("")
         lines.append(
             "Closed-unmerged pull requests were deliberately not used as source."
         )
+    note = (prov.get("ticket_scope") or {}).get("note")
+    if note:
+        lines.append("")
+        lines.append(f"⚠ {note}")
     lines.append("")
     return lines
 

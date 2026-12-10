@@ -321,13 +321,19 @@ def _provenance_text(test_plan_dict: dict) -> str:
         from src.app.pr_state_recheck import sha_suffix
 
         text += f"  • {name} — {state}{sha_suffix(entry)}"
-        if not entry.get("used_as_grounding"):
+        if entry.get("set_aside"):
+            why = entry.get("set_aside_reason")
+            text += f" (not this ticket's change, not used{': ' + why if why else ''})"
+        elif not entry.get("used_as_grounding"):
             text += " (excluded)"
         text += "\n"
-    if any(not e.get("used_as_grounding") for e in entries):
+    if any(not e.get("used_as_grounding") and not e.get("set_aside") for e in entries):
         text += (
             "\nClosed-unmerged pull requests were deliberately not used as source.\n"
         )
+    note = (prov.get("ticket_scope") or {}).get("note")
+    if note:
+        text += f"\n⚠️ {note}\n"
     text += "\n════════════════════════════════════════════\n\n"
     return text
 

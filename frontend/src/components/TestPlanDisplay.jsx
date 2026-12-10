@@ -1705,6 +1705,7 @@ function SourceProvenancePanel({ provenance }) {
               {' — '}
               {PR_STATE_LABELS[e.state] || e.state || 'unknown'}
               {e.borrowed && e.ticket_key && <> — from {e.ticket_key}</>}
+              {e.set_aside && <> — not this ticket's change, not used{e.set_aside_reason ? `: ${e.set_aside_reason}` : ''}</>}
               {sha && (
                 <code style={{ fontSize: 11, marginLeft: 6, color: 'var(--fg-subtle)' }}>{sha}</code>
               )}
@@ -1712,10 +1713,21 @@ function SourceProvenancePanel({ provenance }) {
           )
         })}
       </ul>
-      {entries.some((e) => !e.used_as_grounding) && (
+      {entries.some((e) => !e.used_as_grounding && !e.set_aside) && (
         <div style={{ fontSize: 'var(--t-xs)', color: 'var(--fg-subtle)', marginTop: 'var(--s-3)' }}>
           Closed-unmerged pull requests were deliberately not used as source.
           Code that was abandoned cannot be tested.
+        </div>
+      )}
+      {entries.some((e) => e.set_aside) && (
+        <div style={{ fontSize: 'var(--t-xs)', color: 'var(--fg-subtle)', marginTop: 'var(--s-3)' }}>
+          PRs marked “not this ticket's change” are linked to the ticket (they mention its key)
+          but are tagged with another ticket. No case, build check or deploy warning rests on them.
+        </div>
+      )}
+      {provenance?.ticket_scope?.note && (
+        <div style={{ fontSize: 'var(--t-sm)', color: '#fcd34d', marginTop: 'var(--s-3)' }}>
+          {provenance.ticket_scope.note}
         </div>
       )}
     </div>

@@ -305,6 +305,133 @@ def filter_development_info(dev_info: dict | None) -> tuple[dict | None, dict]:
     return filtered, provenance
 
 
+def _pr_identity(pr: dict) -> tuple:
+    return (pr.get("url"), pr.get("repository"), pr_number(pr))
+
+
+def _commit_is_other_tickets(message: str | None, ticket_key: str) -> bool:
+    """A commit whose first line leads with (or ends tagged with) other keys
+    only. Untagged commits are kept: they carry no attribution to go on."""
+    from .build_targets import ticket_projects, title_keys
+
+    first = (message or "").strip().splitlines()[0] if (message or "").strip() else ""
+    keys, _ = title_keys(first, ticket_projects([ticket_key]))
+    return bool(keys) and ticket_key.upper() not in keys
+
+
+def scope_to_ticket(
+    dev_info: dict | None, provenance: dict, ticket_key: str | None
+) -> tuple[dict | None, dict]:
+    """Keep only the ticket's own PRs as grounding once it has one.
+
+    Every linked PR must already carry ``ticket_match``
+    (``build_targets.annotate_ticket_match``). Jira's dev panel and the
+    description/comment link scan list a PR on any ticket whose key appears
+    in its branch, title, body or commits, so another ticket's PR that only
+    mentions this one lands here too. SK-3325 (plan 892): SK-3355's
+    unmerged #573 and #1527, which reuse SK-3325's helper, became integration,
+    security and regression cases plus a "#1527 not deployed" warning, none
+    of it SK-3325's change.
+
+    * Some PR is tagged with the ticket (``branch``/``title``/``commit``):
+      only those ground cases. Every other PR is set aside: dropped from
+      ``dev_info`` (with its branch and its other-key commits) and kept in
+      provenance with ``set_aside_reason``, a "related, not this ticket"
+      row, never a source.
+    * None is: nothing changes. A verification ticket whose work landed under
+      another key (SK-2756 → SK-2758, SK-3310 → SK-3021) still grounds on
+      it, and ``ticket_scope.note`` says the PRs are tagged with other keys.
+
+    Returns ``(dev_info, provenance)``; both are new objects when anything
+    was set aside, so the caller's originals are untouched.
+    """
+    from .build_targets import IMPLEMENTS
+
+    if not isinstance(dev_info, dict) or not ticket_key:
+        return dev_info, provenance
+    prs = [p for p in dev_info.get("pull_requests") or [] if isinstance(p, dict)]
+    annotated = [p for p in prs if "ticket_match" in p and not p.get("borrowed_from")]
+    if not annotated:
+        return dev_info, provenance
+    own = [p for p in annotated if p.get("ticket_match") in IMPLEMENTS]
+    key = ticket_key.upper()
+    if not own:
+        tagged = sorted({k for p in annotated if p.get("ticket_match") == "other"
+                         for k in _lead_keys_of(p, key)})
+        if not tagged:
+            return dev_info, provenance
+        provenance = dict(provenance)
+        provenance["ticket_scope"] = {
+            "own_pr_count": 0,
+            "set_aside_pr_count": 0,
+            "note": (f"No linked PR is tagged with {key}; the plan is grounded on PRs "
+                     f"tagged with {', '.join(tagged)}. Confirm they are this ticket's change."),
+        }
+        return dev_info, provenance
+
+    set_aside = [p for p in annotated if p.get("ticket_match") not in IMPLEMENTS]
+    if not set_aside:
+        provenance = dict(provenance)
+        provenance["ticket_scope"] = {"own_pr_count": len(own), "set_aside_pr_count": 0}
+        return dev_info, provenance
+
+    aside_ids = {_pr_identity(p): p for p in set_aside}
+    kept = [p for p in dev_info.get("pull_requests") or []
+            if not (isinstance(p, dict) and _pr_identity(p) in aside_ids)]
+    kept_branches = {p.get("source_branch") for p in kept if isinstance(p, dict)}
+    dropped_branches = {p.get("source_branch") for p in set_aside
+                        if p.get("source_branch") and p.get("source_branch") not in kept_branches}
+    scoped = dict(dev_info)
+    scoped["pull_requests"] = kept
+    scoped["branches"] = [b for b in dev_info.get("branches") or [] if b not in dropped_branches]
+    scoped["commits"] = [
+        c for c in dev_info.get("commits") or []
+        if not (isinstance(c, dict) and _commit_is_other_tickets(c.get("message"), key))
+    ]
+
+    provenance = dict(provenance)
+    entries = []
+    for e in provenance.get("pull_requests") or []:
+        pr = aside_ids.get(_pr_identity(e)) if isinstance(e, dict) else None
+        if pr is not None:
+            e = {**e, "used_as_grounding": False, "set_aside": True,
+                 "ticket_match": pr.get("ticket_match"),
+                 "set_aside_reason": _set_aside_reason(pr, key)}
+        entries.append(e)
+    provenance["pull_requests"] = entries
+    provenance["branches"] = [b for b in provenance.get("branches") or [] if b not in dropped_branches]
+    grounding = [e for e in entries if isinstance(e, dict) and e.get("used_as_grounding")]
+    provenance["grounded_on_unmerged"] = any(
+        e.get("state") in (PR_STATE_OPEN, PR_STATE_UNKNOWN) for e in grounding)
+    provenance["authoritative"] = bool(grounding) and all(
+        e.get("state") in AUTHORITATIVE_STATES for e in grounding)
+    provenance["ticket_scope"] = {
+        "own_pr_count": len(own),
+        "set_aside_pr_count": len(set_aside),
+        "set_aside": [
+            {"url": p.get("url"), "repository": p.get("repository"), "number": pr_number(p),
+             "title": p.get("title"), "reason": _set_aside_reason(p, key)}
+            for p in set_aside
+        ],
+    }
+    return scoped, provenance
+
+
+def _lead_keys_of(pr: dict, ticket_key: str) -> list[str]:
+    from .build_targets import branch_keys, ticket_projects, title_keys
+
+    projects = ticket_projects([ticket_key])
+    keys = branch_keys(pr.get("source_branch"), projects) + title_keys(pr.get("title"), projects)[0]
+    return [k for k in dict.fromkeys(keys) if k != ticket_key]
+
+
+def _set_aside_reason(pr: dict, ticket_key: str) -> str:
+    why = pr.get("ticket_match_reason") or "not tagged with the ticket"
+    if pr.get("ticket_match") == "other":
+        return f"another ticket's PR ({why})"
+    return f"not tagged with {ticket_key} while another linked PR is ({why})"
+
+
 def searched_surfaces(provenance: dict) -> list[str]:
     """Human-readable list of what was looked at, for the no-source result.
 
@@ -320,7 +447,7 @@ def searched_surfaces(provenance: dict) -> list[str]:
     excluded = [
         e
         for e in (provenance.get("pull_requests") or [])
-        if not e.get("used_as_grounding")
+        if not e.get("used_as_grounding") and not e.get("set_aside")
     ]
     if excluded:
         searched.append(

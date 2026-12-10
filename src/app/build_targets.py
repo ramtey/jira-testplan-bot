@@ -642,6 +642,8 @@ async def annotate_ticket_match(github, prs: list[dict] | None, keys: Iterable[s
         mine = [pr["borrowed_from"]] if pr.get("borrowed_from") else keys
         if not mine:
             continue
+        if pr.get("ticket_keys") == mine and pr.get("ticket_match") not in (None, "unread"):
+            continue  # matched earlier in this run (source scoping); no second commit read
         pr["ticket_keys"] = mine
         found, why = match_ticket_reason(pr, mine, [])
         if found in ("branch", "title", "other"):

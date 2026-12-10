@@ -87,6 +87,7 @@ from ..source_grounding import (
     has_grounding_source,
     merge_provenance,
     no_source_result,
+    scope_to_ticket,
     spec_only_notice,
 )
 from . import plan_revision, run_tracker
@@ -616,6 +617,21 @@ async def _annotate_ticket_match(development_info: dict | None, ticket_keys) -> 
         logger.warning("ticket-key match for the build gate failed: %s", e)
 
 
+async def _scope_sources_to_ticket(development_info: dict | None, provenance: dict,
+                                   ticket_key: str | None) -> tuple[dict | None, dict]:
+    """Match every linked PR against the ticket key, then keep only the
+    ticket's own PRs as sources once it has one (``source_grounding.scope_to_ticket``).
+    Runs before the spec-only check, the prompt, the critics and the build
+    evidence, so cases, deploy warnings and build checks all read the same
+    PR set. Never raises: if matching fails the PRs stay as they were."""
+    await _annotate_ticket_match(development_info, [ticket_key] if ticket_key else None)
+    try:
+        return scope_to_ticket(development_info, provenance, ticket_key)
+    except Exception as e:
+        logger.warning("scoping %s's PRs to the ticket failed: %s", ticket_key, e)
+        return development_info, provenance
+
+
 async def _read_deploy_state(development_info: dict | None, deployments: dict | None = None) -> list[dict]:
     """Deployment state for the ticket's PRs; [] when no source is configured
     or was found in a deployments repo."""
@@ -781,9 +797,13 @@ async def generate_single(
     # the plan can say what was skipped and why.
     original_dev_info = request.development_info
     filtered_dev_info, provenance = filter_development_info(original_dev_info)
+    # Then keep only the ticket's own PRs once it has one: the dev panel and
+    # the link scan also list other tickets' PRs that merely mention this key.
+    filtered_dev_info, provenance = await _scope_sources_to_ticket(
+        filtered_dev_info, provenance, request.ticket_key)
     request = request.model_copy(update={"development_info": filtered_dev_info})
 
-    parent_key = (request.parent_info or {}).get("key")
+    parent_key =(request.parent_info or {}).get("key")
     parent_key_clean = (
         parent_key if isinstance(parent_key, str) and parent_key.strip() else None
     )
@@ -1719,6 +1739,8 @@ async def generate_multi(
     filtered_tickets: list[TicketInput] = []
     for ticket in tickets:
         filtered_dev_info, prov = filter_development_info(ticket.development_info)
+        filtered_dev_info, prov = await _scope_sources_to_ticket(
+            filtered_dev_info, prov, ticket.ticket_key)
         per_ticket_provenance.append((ticket.ticket_key, prov))
         filtered_tickets.append(
             ticket.model_copy(update={"development_info": filtered_dev_info})

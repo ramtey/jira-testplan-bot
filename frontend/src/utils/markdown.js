@@ -792,6 +792,11 @@ const PR_STATE_LABELS = {
   unknown: 'state unconfirmed',
 }
 
+// A PR linked to the ticket but tagged with another ticket's key, set aside
+// because the ticket has its own tagged PR (source_grounding.scope_to_ticket).
+// SK-3325: SK-3355's unmerged PRs became cases and a deploy warning.
+const SET_ASIDE_NOTE = "PRs marked “not this ticket's change” are linked to the ticket (they mention its key) but are tagged with another ticket. No case, build check or deploy warning rests on them."
+
 const prLabel = (entry) => {
   const repo = entry.repository || ''
   const num = entry.number
@@ -844,12 +849,18 @@ const formatProvenanceMarkdown = (plan) => {
     if (merge) md += ` @ merge \`${merge}\`${sha ? ` (head \`${sha}\`)` : ''}`
     else if (sha) md += ` @ \`${sha}\``
     if (e.state_at_generation) md += ` — was ${e.state_at_generation} when the plan was written; refreshed ${e.state_refreshed_at || ''}`.trimEnd()
-    if (!e.used_as_grounding) md += ' — **excluded**'
+    if (e.set_aside) md += ` — **not this ticket's change, not used**${e.set_aside_reason ? `: ${e.set_aside_reason}` : ''}`
+    else if (!e.used_as_grounding) md += ' — **excluded**'
     md += '\n'
   })
-  if (entries.some((e) => !e.used_as_grounding)) {
+  if (entries.some((e) => !e.used_as_grounding && !e.set_aside)) {
     md += '\n_Closed-unmerged pull requests were deliberately not used as source. Code that was abandoned cannot be tested._\n'
   }
+  if (entries.some((e) => e.set_aside)) {
+    md += `\n_${SET_ASIDE_NOTE}_\n`
+  }
+  const scopeNote = plan.source_provenance.ticket_scope?.note
+  if (scopeNote) md += `\n> ⚠️ ${scopeNote}\n`
   const reread = groundingRereadLine(plan)
   if (reread) md += `\n${reread}\n`
   md += '\n'
@@ -938,13 +949,19 @@ const formatProvenanceJira = (plan) => {
     if (merge) jira += ` @ merge ${merge}${sha ? ` (head ${sha})` : ''}`
     else if (sha) jira += ` @ ${sha}`
     if (e.state_at_generation) jira += ` — was ${e.state_at_generation} when the plan was written; refreshed ${e.state_refreshed_at || ''}`.trimEnd()
-    if (!e.used_as_grounding) jira += ' (excluded)'
+    if (e.set_aside) jira += ` (not this ticket's change, not used${e.set_aside_reason ? `: ${e.set_aside_reason}` : ''})`
+    else if (!e.used_as_grounding) jira += ' (excluded)'
     if (e.url) jira += `\n    ${e.url}`
     jira += '\n'
   })
-  if (entries.some((e) => !e.used_as_grounding)) {
+  if (entries.some((e) => !e.used_as_grounding && !e.set_aside)) {
     jira += '\nClosed-unmerged pull requests were deliberately not used as source. Code that was abandoned cannot be tested.\n'
   }
+  if (entries.some((e) => e.set_aside)) {
+    jira += `\n${SET_ASIDE_NOTE}\n`
+  }
+  const scopeNote = plan.source_provenance.ticket_scope?.note
+  if (scopeNote) jira += `\n⚠️ ${scopeNote}\n`
   const reread = groundingRereadLine(plan)
   if (reread) jira += `\n${reread}\n`
   jira += '\n════════════════════════════════════════════\n\n'
