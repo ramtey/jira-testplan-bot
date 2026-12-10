@@ -489,6 +489,19 @@ class Settings(BaseSettings):
     # calls left.
     escaped_bug_weak_window_days: int = 30
     escaped_bug_min_github_remaining: int = 1500
+    # Handoff tickets are QA or design-review hand-offs (e.g. "integration QA and
+    # design review handoff"): bugs found in them are QA catches, not escapes, so
+    # they leave the signed-off count and every headline number. A ticket is a
+    # handoff when it carries one of these labels (case-insensitive), its summary
+    # contains one of these phrases (case-insensitive; a bare "handoff" is NOT
+    # one, it also names product features), or its key is listed. Set the JSON
+    # lists in .env (ESCAPED_BUG_HANDOFF_LABELS, ESCAPED_BUG_HANDOFF_KEYWORDS,
+    # ESCAPED_BUG_EXCLUDE_KEYS) to match your team's wording.
+    escaped_bug_handoff_labels: list[str] = ["qa-handoff", "design-review"]
+    escaped_bug_handoff_keywords: list[str] = [
+        "qa handoff", "qa hand-off", "design review handoff", "design review hand-off", "integration qa",
+    ]
+    escaped_bug_exclude_keys: list[str] = []
 
     # Database (MongoDB)
     # Connection string for the QA bot's Mongo database. Point this at the NPE

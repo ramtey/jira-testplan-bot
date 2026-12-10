@@ -495,6 +495,38 @@ def outcome_for_case(state: str | None, plan_has_marks: bool) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Handoff tickets
+# ---------------------------------------------------------------------------
+
+
+def handoff_reason(key: str, summary: str | None, labels: Iterable[str] | None, *,
+                   handoff_labels: Iterable[str], handoff_keywords: Iterable[str],
+                   exclude_keys: Iterable[str]) -> str | None:
+    """Why a ticket is a QA / design-review handoff, or None when it is not.
+
+    Bugs found in a handoff are QA catches, not escapes, so the run sets the
+    ticket aside. Deterministic, in this order: the explicit key list, a
+    label, a phrase in the summary. Matching is case-insensitive; a phrase
+    matches on word boundaries so "QA handoff" does not match inside another
+    word. A bare "handoff" is deliberately not a phrase: product tickets use
+    it too ("Hand-off signing sessions").
+    """
+    if (key or "").upper() in {k.strip().upper() for k in exclude_keys if k and k.strip()}:
+        return "listed in ESCAPED_BUG_EXCLUDE_KEYS"
+    have = {str(label).strip().lower(): str(label) for label in labels or []}
+    for want in handoff_labels:
+        w = (want or "").strip().lower()
+        if w and w in have:
+            return f'label "{have[w]}"'
+    text = re.sub(r"\s+", " ", (summary or "").lower())
+    for phrase in handoff_keywords:
+        p = re.sub(r"\s+", " ", (phrase or "").strip().lower())
+        if p and re.search(rf"(?<![a-z0-9]){re.escape(p)}(?![a-z0-9])", text):
+            return f'summary says "{phrase.strip()}"'
+    return None
+
+
+# ---------------------------------------------------------------------------
 # Headline numbers
 # ---------------------------------------------------------------------------
 

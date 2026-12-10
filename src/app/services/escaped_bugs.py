@@ -500,7 +500,7 @@ async def collect(*, project: str, since: date, until: date | None = None, db=No
     window = f'AFTER "{_jql_date(since)}"' + (f' BEFORE "{_jql_date(until)}"' if until else "")
     froms = " OR ".join(f'status CHANGED FROM "{s}" {window}' for s in from_st)
     issues = await reader.search(f"project = {project} AND ({froms}) ORDER BY key ASC",
-                                 ["summary", "issuetype", "status", "created"], expand="changelog")
+                                 ["summary", "issuetype", "status", "created", "labels"], expand="changelog")
     tickets: dict[str, dict] = {}
     for issue in issues:
         cl = issue.get("changelog") or {}
@@ -519,9 +519,22 @@ async def collect(*, project: str, since: date, until: date | None = None, db=No
         tickets[issue["key"]] = {
             "key": issue["key"], "id": issue.get("id"), "summary": f.get("summary") or "",
             "type": (f.get("issuetype") or {}).get("name"), "status": (f.get("status") or {}).get("name"),
-            "signoffs": offs, "changes": changes,
+            "signoffs": offs, "changes": changes, "labels": f.get("labels") or [],
         }
+    # Handoff tickets (QA / design-review hand-offs) are not escape sources: they
+    # leave the signed-off count and every headline number. Their keys still go
+    # through link detection so a bug that names one is recognised as set aside
+    # (and a bare mention of it still counts as "where the bug came from").
+    excluded: dict[str, dict] = {}
+    for key, t in list(tickets.items()):
+        why = eb.handoff_reason(key, t["summary"], t["labels"],
+                                handoff_labels=settings.escaped_bug_handoff_labels,
+                                handoff_keywords=settings.escaped_bug_handoff_keywords,
+                                exclude_keys=settings.escaped_bug_exclude_keys)
+        if why:
+            excluded[key] = {**tickets.pop(key), "reason": why, "bugs_set_aside": [], "other_links": 0}
     ticket_keys = set(tickets)
+    all_keys = ticket_keys | set(excluded)
 
     # 2. Bugs filed since the window opened.
     types = ", ".join(f'"{t}"' for t in settings.escaped_bug_issue_types)
@@ -556,14 +569,24 @@ async def collect(*, project: str, since: date, until: date | None = None, db=No
     # 4. Deterministic links, timing, where found.
     links: list[dict] = []
     before_signoff = 0
+    set_aside_bugs: set[str] = set()
     for bug in bugs:
         if bug["created"] is None:
             unread.append(f"created date of {bug['key']}")
             continue
-        lens_rows, lens_unread = await map_bug_lens(lens.get(bug["key"], []), ticket_keys, project, gh)
+        lens_rows, lens_unread = await map_bug_lens(lens.get(bug["key"], []), all_keys, project, gh)
         unread += lens_unread
-        sigs = eb.link_signals(bug, ticket_keys, comment_texts=bug["comments"], bug_lens=lens_rows)
+        sigs = eb.link_signals(bug, all_keys, comment_texts=bug["comments"], bug_lens=lens_rows)
         for tkey, signals in sigs.items():
+            if tkey in excluded:
+                # Counted as set aside only when it would have been an escape:
+                # a confident link, filed after the handoff's first sign-off.
+                link = _make_link(bug, excluded[tkey], signals)
+                if link is not None and link["confidence"] in (eb.HIGH, eb.MEDIUM):
+                    excluded[tkey]["bugs_set_aside"].append(
+                        {"bug_key": bug["key"], "bug_summary": bug["summary"], "confidence": link["confidence"]})
+                    set_aside_bugs.add(bug["key"])
+                continue
             link = _make_link(bug, tickets[tkey], signals)
             if link is None:
                 before_signoff += 1
@@ -571,7 +594,7 @@ async def collect(*, project: str, since: date, until: date | None = None, db=No
             links.append(link)
 
     # 5. Weak tier: the bug's fix PR changes the ticket's files.
-    strong_bugs = {link["bug_key"] for link in links}
+    strong_bugs = {link["bug_key"] for link in links} | set_aside_bugs
     weak_candidates = [b for b in bugs if b["key"] not in strong_bugs and b["created"] is not None]
     if gh is not None and weak_candidates:
         links += await _weak_links(db, reader, gh, weak_candidates, tickets, unread)
@@ -593,6 +616,19 @@ async def collect(*, project: str, since: date, until: date | None = None, db=No
                 link["coverage"] = await coverage(db, bug, link["ticket_key"], model_budget=budget,
                                                   llm=llm, plan_cache=plan_cache)
 
+    # A set-aside bug still counts when it carries its own confident link to a
+    # ticket that is not a handoff; say which ones do.
+    counted = {link["bug_key"] for link in links if link["confidence"] in (eb.HIGH, eb.MEDIUM)}
+    for t in excluded.values():
+        for b in t["bugs_set_aside"]:
+            b["counted_under_another_ticket"] = b["bug_key"] in counted
+    excluded_docs = [
+        {"key": t["key"], "summary": t["summary"], "type": t["type"], "labels": t["labels"],
+         "reason": t["reason"], "first_signoff": _iso(t["signoffs"][0]["at"]),
+         "bugs_set_aside": sorted(t["bugs_set_aside"], key=lambda b: b["bug_key"])}
+        for t in sorted(excluded.values(), key=lambda t: t["key"])
+    ]
+
     summary = eb.summarize(links, len(tickets))
     run_id = started.strftime("%Y%m%dT%H%M%SZ")
     run = {
@@ -600,14 +636,20 @@ async def collect(*, project: str, since: date, until: date | None = None, db=No
         "created_at": started, "finished_at": datetime.now(timezone.utc),
         "params": {"use_model": use_model, "max_model_calls": max_model_calls, "use_github": use_github,
                    "max_github_calls": max_github_calls, "model": settings.escaped_bug_match_model,
-                   "qa_statuses": list(from_st), "signoff_statuses": list(to_st)},
+                   "qa_statuses": list(from_st), "signoff_statuses": list(to_st),
+                   "exclude_handoffs": {"labels": list(settings.escaped_bug_handoff_labels),
+                                        "keywords": list(settings.escaped_bug_handoff_keywords),
+                                        "keys": list(settings.escaped_bug_exclude_keys)}},
         "summary": summary,
         "counts": {"tickets_signed_off": len(tickets), "bugs_read": len(bugs),
                    "links_dropped_found_before_signoff": before_signoff,
+                   "excluded_handoff_tickets": len(excluded_docs),
+                   "bugs_set_aside": sum(len(t["bugs_set_aside"]) for t in excluded_docs),
                    "model_calls": (max_model_calls if use_model else 0) - budget["left"],
                    "model_cost_usd": round(budget["cost_usd"], 4),
                    "github_calls": gh.calls if gh is not None else 0},
         "unread": unread, "notes": notes,
+        "excluded_tickets": excluded_docs,
         "tickets": [{"key": t["key"], "summary": t["summary"], "type": t["type"], "status": t["status"],
                      "first_signoff": _iso(t["signoffs"][0]["at"]),
                      "signoffs": [{"at": _iso(s["at"]), "to": s["to"], "by": s["by"]} for s in t["signoffs"]]}

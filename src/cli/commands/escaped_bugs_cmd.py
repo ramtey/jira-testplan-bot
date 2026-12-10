@@ -71,4 +71,8 @@ def escaped_bugs(
                   f"per ticket {s['escaped_bugs_per_ticket']} · escape rate {s['escape_rate_pct']}%")
     console.print(f"  had a case {s['had_case_pct']}% (missed {s['missed_pct']}%, not run {s['not_run_pct']}%) · "
                   f"gap {s['gap_pct']}% · no plan {s['no_plan_pct']}% · median days {s['median_days_to_escape']}")
+    c = result["run"]["counts"]
+    console.print(f"  handoff tickets excluded {c['excluded_handoff_tickets']} "
+                  f"({c['bugs_set_aside']} bug(s) set aside): "
+                  + (", ".join(t["key"] for t in result["run"]["excluded_tickets"]) or "none"))
     console.print(f"  saved: {'yes' if save else 'no'} · report: {path or '(not written; pass --out)'}")

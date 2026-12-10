@@ -92,7 +92,8 @@ def render(run: dict, links: list[dict], *, previous: dict | None = None) -> str
     out.append("")
     out.append("| Measure | Value |")
     out.append("|---|---|")
-    out.append(f"| Tickets signed off in the window | {s['signed_off_tickets']} |")
+    out.append(f"| Tickets signed off in the window | {s['signed_off_tickets']}"
+               f"{_delta(s['signed_off_tickets'], p.get('signed_off_tickets'))} |")
     out.append(f"| Escaped bugs (high + medium) | {s['escaped_bugs']}"
                f"{_delta(s['escaped_bugs'], p.get('escaped_bugs'))} |")
     out.append(f"| Escaped bugs per signed-off ticket | {_num(s['escaped_bugs_per_ticket'])}"
@@ -168,6 +169,32 @@ def render(run: dict, links: list[dict], *, previous: dict | None = None) -> str
     for link in sorted(ruled, key=lambda link: (link["ticket_key"], link["bug_key"])):
         veto = next((sig["reason"] for sig in link["signals"] if sig["strength"] == "veto"), "")
         out.append(f"- {_k(link['bug_key'])} → {_k(link['ticket_key'])}: {_link_keys(_esc(veto))}")
+    out.append("")
+
+    excl = run.get("excluded_tickets")
+    out.append(f"## Excluded handoff tickets ({len(excl or [])})")
+    out.append("")
+    if excl is None:
+        out.append("This run predates the handoff exclusion: every signed-off ticket was counted.")
+    else:
+        out.append("QA or design-review handoffs are not escape sources: bugs found in them are QA catches. "
+                   "They are left out of the signed-off count and every number above, and their bugs are "
+                   "not moved to other tickets unless a bug has its own confident link to one.")
+        out.append("")
+        if not excl:
+            out.append("None matched.")
+        for t in excl:
+            bugs = t["bugs_set_aside"]
+            elsewhere = [b for b in bugs if b.get("counted_under_another_ticket")]
+            tail = f" ({len(elsewhere)} still counted under another ticket by its own link)" if elsewhere else ""
+            out.append(f"- {_k(t['key'])} {_esc(t['summary'])}: excluded because {_esc(t['reason'])}. "
+                       f"{len(bugs)} bug(s) set aside{tail}"
+                       + (": " + ", ".join(_k(b["bug_key"]) for b in bugs) if bugs else "") + ".")
+    prev_excl = (previous or {}).get("excluded_tickets")
+    if previous and excl is not None and prev_excl is None:
+        out.append("")
+        out.append(f"Last run (`{previous['_id']}`) counted these tickets, so the \"vs last run\" changes above "
+                   "reflect the exclusion as well as any new bugs.")
     out.append("")
 
     out.append("## How this was worked out")

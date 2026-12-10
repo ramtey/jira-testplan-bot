@@ -562,3 +562,78 @@ def test_a_bare_mention_is_only_possible_when_the_bug_places_itself_elsewhere():
     # With no such placement, the same bare mention stays medium.
     sigs = eb.link_signals(_bug(text="Every time, SK-1 iPhone Duo simulator, iOS 27.1."), KEYS)
     assert eb.confidence(sigs["SK-1"]) == eb.MEDIUM
+
+
+# --- Handoff tickets are not escape sources ------------------------------------
+
+_HANDOFF = dict(handoff_labels=["qa-handoff", "design-review"],
+                handoff_keywords=["qa handoff", "design review handoff", "integration qa"],
+                exclude_keys=["SK-77"])
+
+
+def test_handoff_rule_catches_the_real_handoff_but_not_feature_tickets():
+    why = eb.handoff_reason("SK-3071", "Agent Calculator web reskin: integration QA and design review handoff",
+                            [], **_HANDOFF)
+    assert why == 'summary says "design review handoff"'
+    assert "integration QA" in eb.handoff_reason(
+        "SK-1", "Integration QA pass for the reskin", [], **_HANDOFF)
+    assert eb.handoff_reason("SK-1", "Review: Design-Review Handoff notes", [], **_HANDOFF)  # case-insensitive
+    assert "label" in eb.handoff_reason("SK-1", "Anything", ["QA-Handoff"], **_HANDOFF)
+    assert "ESCAPED_BUG_EXCLUDE_KEYS" in eb.handoff_reason("sk-77", "Anything", [], **_HANDOFF)
+    # Product tickets that merely say "handoff" are features, not QA handoffs.
+    assert eb.handoff_reason("SK-2599", "[Envelope Service] Hand-off signing sessions", [], **_HANDOFF) is None
+    assert eb.handoff_reason("SK-3038", "iOS: require owner re-authentication after in-person signing handoff",
+                             [], **_HANDOFF) is None
+    assert eb.handoff_reason("SK-3325", "Forms background-load opens any page", ["security"], **_HANDOFF) is None
+    # A phrase must stand alone, not sit inside another word.
+    assert eb.handoff_reason("SK-1", "Disintegration QAs", [], **_HANDOFF) is None
+
+
+@pytest.mark.asyncio
+async def test_a_handoff_ticket_leaves_every_number_and_its_bugs_are_not_moved(db, monkeypatch):
+    monkeypatch.setattr(settings, "escaped_bug_handoff_labels", ["qa-handoff"])
+    monkeypatch.setattr(settings, "escaped_bug_handoff_keywords", ["integration qa"])
+    monkeypatch.setattr(settings, "escaped_bug_exclude_keys", [])
+    handoff = _ticket("SK-5", "2026-10-03T12:00:00.000+0000")
+    handoff["fields"]["summary"] = "Web reskin: integration QA and design review handoff"
+    reader = _FakeReader(
+        tickets=[_ticket("SK-1", "2026-10-03T12:00:00.000+0000"), handoff],
+        bugs=[
+            # Only the handoff: set aside, not re-attributed.
+            _bug_issue("SK-9", "2026-10-07T12:00:00.000+0000", "Chip colour wrong", "Found in review.",
+                       [_relates("SK-5")]),
+            # The handoff and a real ticket: counted under the real ticket only.
+            _bug_issue("SK-10", "2026-10-08T12:00:00.000+0000", "Header spacing off", "Seen on staging.",
+                       [_relates("SK-5"), _relates("SK-1")]),
+            # Filed before the handoff's sign-off: not an escape, so not "set aside" either.
+            _bug_issue("SK-11", "2026-10-02T12:00:00.000+0000", "Old", "x", [_relates("SK-5")]),
+        ])
+    out = await svc.collect(project="SK", since=date(2026, 10, 1), db=db, reader=reader,
+                            use_model=False, use_github=False)
+    run = out["run"]
+    assert {(x["bug_key"], x["ticket_key"]) for x in out["links"]} == {("SK-10", "SK-1")}
+    assert run["summary"]["signed_off_tickets"] == 1 and run["summary"]["escaped_bugs"] == 1
+    assert [t["key"] for t in run["tickets"]] == ["SK-1"]
+    (ex,) = run["excluded_tickets"]
+    assert ex["key"] == "SK-5" and "integration qa" in ex["reason"]
+    assert [(b["bug_key"], b["counted_under_another_ticket"]) for b in ex["bugs_set_aside"]] == [
+        ("SK-10", True), ("SK-9", False)]
+    assert run["counts"]["excluded_handoff_tickets"] == 1 and run["counts"]["bugs_set_aside"] == 2
+    md = render(run, out["links"])
+    assert "## Excluded handoff tickets (1)" in md
+    assert "SK-5](https://example.atlassian.net/browse/SK-5)" in md and "2 bug(s) set aside" in md
+
+
+@pytest.mark.asyncio
+async def test_a_label_excludes_and_the_report_notes_when_last_run_counted_handoffs(db, monkeypatch):
+    monkeypatch.setattr(settings, "escaped_bug_handoff_labels", ["qa-handoff"])
+    t = _ticket("SK-5", "2026-10-03T12:00:00.000+0000")
+    t["fields"]["labels"] = ["QA-Handoff"]
+    reader = _FakeReader(tickets=[_ticket("SK-1", "2026-10-03T12:00:00.000+0000"), t], bugs=[])
+    out = await svc.collect(project="SK", since=date(2026, 10, 1), db=db, reader=reader,
+                            use_model=False, use_github=False)
+    assert out["run"]["excluded_tickets"][0]["reason"] == 'label "QA-Handoff"'
+    old = {"_id": "20261210T164324Z", "summary": {"signed_off_tickets": 2, "escaped_bugs": 3}}
+    md = render(out["run"], out["links"], previous=old)
+    assert "counted these tickets" in md and "-1 vs last run" in md
+    assert "predates the handoff exclusion" in render({**out["run"], "excluded_tickets": None}, [])

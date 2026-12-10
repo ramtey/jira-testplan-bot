@@ -199,6 +199,17 @@ testplan escaped-bugs --since 2026-10-01 --no-model --no-github --no-save   # qu
 - **Plan coverage** matches the bug against the ticket's live plan by text;
   `ESCAPED_BUG_MATCH_MODEL` (Haiku) decides only when text can't. A failed
   model call is "undecided", never a gap.
+- **Handoff tickets are excluded.** A QA or design-review handoff (e.g. "Agent
+  Calculator web reskin: integration QA and design review handoff") is not an
+  escape source: bugs found in it are QA catches. A ticket is a handoff when its
+  key is in `ESCAPED_BUG_EXCLUDE_KEYS`, it carries a label in
+  `ESCAPED_BUG_HANDOFF_LABELS` (default `qa-handoff`, `design-review`), or its
+  summary contains a phrase in `ESCAPED_BUG_HANDOFF_KEYWORDS` (default "qa
+  handoff", "design review handoff", "integration qa"; a bare "handoff" is not
+  one). Set them as JSON lists in `.env`. Excluded tickets leave the signed-off
+  count and every headline number; their bugs are not moved to other tickets
+  unless a bug has its own confident link to one. The report lists them under
+  "Excluded handoff tickets" with the reason and the bugs set aside.
 - `ESCAPED_BUG_TEXT_FIELDS` adds team-specific bug fields (a bug-template
   rich-text field) to the bug text.
 
