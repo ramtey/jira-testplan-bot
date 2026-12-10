@@ -416,6 +416,40 @@ ffmpeg must be installed either way (`brew install ffmpeg`).
 * Health: `GET /health/uat` from the dispatcher heartbeat, and a header pill:
   dispatcher stopped or failing, else "N UAT runs to review".
 
+## Test routing (N1): local runner, Swarm, or both
+
+When the watcher sees a ticket enter testing, it now decides who tests it
+before queueing (`src/app/services/qa_router.py`). The rules and the risky
+definition are in that module's docstring; in short:
+
+* Only open cases count (passed and unit-tested cases are skipped by the same
+  rule the runner uses).
+* A case goes to Swarm only if it is a web case on a product Swarm has a login
+  for (`SWARM_LOGINS`, label → repos, base URL, name patterns) and names no
+  product Swarm lacks a login for (`SWARM_MISSING_LOGINS`).
+* Swarm takes one ticket at a time; while a handoff is awaiting approval,
+  blocked or sent, other tickets go local.
+* Risky tickets (open security case, risk-profile case, many repos, many
+  cases) go to both. A loaded Mac (1-minute load ≥ `TEST_ROUTE_BUSY_LOAD`)
+  defers the local half of a mixed ticket until the load drops.
+* Rules decide almost every ticket; a small model is asked only about cases
+  with no surface or no clear login, and a failed call leaves them local.
+* With `SWARM_LOGINS` unset nothing changes: every ticket goes local, as
+  before, with no extra reads.
+
+The decision is stored once per plan version in `test_routes` and shown in
+the ticket page ("Test route: …"), in `GET /tickets/{key}/test-route` and in
+the watcher's output.
+
+For a Swarm route the bot builds the handoff (`swarm_handoff.py`): the JSON
+file and the DM, with case text verbatim apart from internal notes, accounts
+named by label only, a build gate from a live deploy check, and a PII scan
+that blocks sending on any hit. It is stored as pending. Nothing is sent
+until Ram presses Send to Swarm and confirms; the send posts one DM with the
+JSON attached to `SWARM_SLACK_CHANNEL` (needs a token with `files:write`).
+Mark sent by hand, Results received, Recheck build and Run locally instead
+cover the rest. The feature never writes to Jira.
+
 ## Definition of done
 
 * 5 real tickets end to end with no human action except the checkpoint —

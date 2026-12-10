@@ -10,14 +10,17 @@ import logging
 from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from . import deploy_check
 from .db.mongo import get_db
 from .repositories import uat_run_repository
 from .config import settings
-from .services import uat_bug_drafts, uat_dispatch, uat_review, uat_runs, uat_video, walkthrough_audit
+from .services import (
+    swarm_handoff, qa_router, uat_bug_drafts, uat_dispatch, uat_review, uat_runs, uat_video,
+    walkthrough_audit,
+)
 from .services.uat_runs import RunRefused
 
 logger = logging.getLogger(__name__)
@@ -148,6 +151,53 @@ async def ticket_deploy_check(ticket_key: str, step: str = "uat", envs: str | No
         raise HTTPException(status_code=422, detail=f"step must be one of {', '.join(deploy_check.STEPS)}")
     env_list = [e.strip() for e in (envs or "").split(",") if e.strip()]
     return await deploy_check.check(ticket_key, step, env_list)
+
+
+class HandoffAction(BaseModel):
+    # Sending (or marking sent) needs this set by the person who clicked.
+    confirm: bool = False
+    note: str | None = None
+
+
+@router.get("/tickets/{ticket_key}/test-route")
+async def ticket_test_route(ticket_key: str):
+    """Who tests this ticket (qa_router) and its Swarm handoff, if any."""
+    db = get_db()
+    doc = await qa_router.latest_for_ticket(db, ticket_key)
+    found = await uat_runs._live_run_plan(db, ticket_key.upper())
+    return swarm_handoff.view(doc, live_plan_id=found[1].id if found else None)
+
+
+@router.get("/tickets/{ticket_key}/test-route/handoff.json")
+async def ticket_handoff_json(ticket_key: str):
+    db = get_db()
+    doc = await qa_router.latest_for_ticket(db, ticket_key)
+    h = (doc or {}).get("handoff") or {}
+    if not h.get("json"):
+        raise HTTPException(status_code=404, detail={"error": "no_handoff", "message": "no handoff JSON"})
+    return JSONResponse(h["json"], headers={
+        "Content-Disposition": f'attachment; filename="{h.get("file_name") or "handoff.json"}"'})
+
+
+@router.post("/tickets/{ticket_key}/test-route/handoff/{action}")
+async def ticket_handoff_action(ticket_key: str, action: str, request: HandoffAction):
+    """send (posts to Slack; needs confirm), mark-sent (needs confirm),
+    results-received, run-locally, recheck. Nothing here moves the ticket."""
+    db = get_db()
+    if action == "send":
+        doc = await swarm_handoff.send(db, ticket_key, confirm=request.confirm)
+    elif action == "mark-sent":
+        doc = await swarm_handoff.mark_sent(db, ticket_key, confirm=request.confirm, note=request.note)
+    elif action == "results-received":
+        doc = await swarm_handoff.results_received(db, ticket_key)
+    elif action == "run-locally":
+        doc = await swarm_handoff.run_locally(db, ticket_key)
+    elif action == "recheck":
+        doc = await swarm_handoff.recheck(db, ticket_key)
+    else:
+        raise HTTPException(status_code=404, detail={"error": "unknown_action", "message": action})
+    found = await uat_runs._live_run_plan(db, ticket_key.upper())
+    return swarm_handoff.view(doc, live_plan_id=found[1].id if found else None)
 
 
 @router.get("/uat-runs/{run_id}/review")

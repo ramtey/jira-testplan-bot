@@ -1,0 +1,203 @@
+{
+ "happy_path": [
+  {
+   "title": "Envelopes tab at phone width shows every file tab on one scrollable line with a fade on the right",
+   "priority": "critical",
+   "preconditions": "BLOCKED BY SETUP (rule AF): not deployed per the deployment read at 2026-12-07 22:50 UTC: integ runs dev-cf84a26, which does not contain the change (example-org/forms-deployments/forms/files-ui/integ-west/values.yaml); staging runs hotfixv2.56.3-8749089, which does not contain the change (example-org/forms-deployments/forms/files-ui/staging-east/values.yaml); prod runs hotfixv2.56.2-fd6aa18, which does not contain the change (example-org/forms-deployments/forms/files-ui/ss-prod-west/values.yaml) — run once it exists. Precondition: Build check passed for files-ui (see Build check at the top of the plan). Precondition: S1 and S2 passed. Use file (a), the seller file with Offers and Net Sheet Calculator.",
+   "steps": [
+    "Unverified — not checked against the files-ui web app (example-org/files-ui)'s inputs (rule P): Open file (a) and go to its Envelopes tab (URL /file/<fileId>/envelopes).",
+    "Look at the file tab row under the file name.",
+    "Look at the right edge of the tab row.",
+    "Look for a horizontal scrollbar under the tab row."
+   ],
+   "expected": "All file tabs sit in ONE horizontal row. None wraps to a second line, unlike the attached 'Current' screenshot where File Details and Home Estimate were on a second line. The tabs past the right edge of the screen are cut off. Envelopes is underlined as the active tab and is fully readable, not under the fade. A white fade sits at the right edge of the row over the cut-off tabs. No scrollbar is visible.",
+   "test_data": "Viewport 390x844. File (a): seller file with Offers and Net Sheet Calculator.",
+   "surface": "web_ui",
+   "credentials": "User session: test agent signed in through the normal Forms login (S1).",
+   "expected_source": "src/components/layout/app-header/tabs/mobile-header-tabs.tsx:40-50",
+   "grounded_in": [
+    "pr:src/components/layout/app-header/tabs/mobile-header-tabs.tsx",
+    "pr:src/components/layout/app-header/mobile-menu/mobile-menu.tsx",
+    "pr:src/components/layout/app-header/tabs/mobile-header-tabs.test.tsx"
+   ],
+   "unit_test_ref": "src/components/layout/app-header/tabs/mobile-header-tabs.test.tsx › renders every tab in a single horizontally scrollable row with a right fade"
+  },
+  {
+   "title": "Swiping the tab row reaches every tab, and the fade does not block taps (seller and buyer files)",
+   "priority": "critical",
+   "preconditions": "BLOCKED BY SETUP (rule AF): not deployed per the deployment read at 2026-12-07 22:50 UTC: integ runs dev-cf84a26, which does not contain the change (example-org/forms-deployments/forms/files-ui/integ-west/values.yaml); staging runs hotfixv2.56.3-8749089, which does not contain the change (example-org/forms-deployments/forms/files-ui/staging-east/values.yaml); prod runs hotfixv2.56.2-fd6aa18, which does not contain the change (example-org/forms-deployments/forms/files-ui/ss-prod-west/values.yaml) — run once it exists. Precondition: Build check passed for files-ui (see Build check at the top of the plan). Precondition: S1 and S2 passed.",
+   "steps": [
+    "Open file (a) on its Envelopes tab. Note which tab is partly covered by the right-edge fade.",
+    "Unverified — not checked against the files-ui web app (example-org/files-ui)'s inputs (rule P): If that partly covered tab is Signed Documents or File Details, tap its visible text under the fade.",
+    "Go back to the Envelopes tab. Swipe the tab row left until it stops. Write down every tab label that scrolls past.",
+    "At the end of the scroll, look at the last tab (Net Sheet Calculator) and the fade.",
+    "Swipe right back to the start and check that Forms is fully visible with the 16px left inset.",
+    "Unverified — assumption (“Home Estimate tab” not found in the linked code): Repeat steps 3-5 on file (b), the buyer file whose last tab is Home Estimate."
+   ],
+   "expected": "Step 2: the tap goes through the fade to the tab underneath, and the page changes to that tab's route. Steps 3 and 6: every tab you noted on desktop for that file can be reached by swiping. The fade stays fixed at the right edge while the row moves. Step 4: when scrolled to the end, the last tab's label is readable. Record whether any part of its text sits under the fade (see risk: the row has 24px trailing padding but the fade is 48px wide). Step 5: the row returns to Forms at the left.",
+   "test_data": "| File | Last tab |\n|---|---|\n| (a) seller | Net Sheet Calculator |\n| (b) buyer | Home Estimate |\nViewport 390x844.",
+   "surface": "web_ui",
+   "credentials": "User session: test agent (S1).",
+   "expected_source": "src/components/layout/app-header/tabs/mobile-header-tabs.tsx:43-49",
+   "grounded_in": [
+    "pr:src/components/layout/app-header/tabs/mobile-header-tabs.tsx",
+    "pr:src/components/layout/app-header/tabs/mobile-header-tabs.test.tsx",
+    "ticket:SK-2435-desc"
+   ]
+  },
+  {
+   "title": "The active tab is scrolled into view, clear of the fade, on direct load and when switching tabs",
+   "priority": "high",
+   "preconditions": "BLOCKED BY SETUP (rule AF): not deployed per the deployment read at 2026-12-07 22:50 UTC: integ runs dev-cf84a26, which does not contain the change (example-org/forms-deployments/forms/files-ui/integ-west/values.yaml); staging runs hotfixv2.56.3-8749089, which does not contain the change (example-org/forms-deployments/forms/files-ui/staging-east/values.yaml); prod runs hotfixv2.56.2-fd6aa18, which does not contain the change (example-org/forms-deployments/forms/files-ui/ss-prod-west/values.yaml) — run once it exists. Precondition: Build check passed for files-ui (see Build check at the top of the plan). Precondition: S1 and S2 passed. Use file (a), and set the Net Sheet promo as already viewed (NetSheetTabViewed key present in localStorage, or promo flag off) so the Forms route does not auto-scroll to Net Sheet.",
+   "steps": [
+    "Type /file/<fileId>/details into the address bar and load it.",
+    "Look at the tab row.",
+    "Unverified — not checked against the files-ui web app (example-org/files-ui)'s inputs (rule P): Swipe the row back to the start and tap Forms.",
+    "Look at the tab row.",
+    "Load /file/<fileId>/signed-documents directly and look at the tab row."
+   ],
+   "expected": "Step 2: File Details is underlined and fully visible, and not under the right-edge fade. The row has scrolled without you touching it. Step 4: the page is the Forms tab and Forms is visible and underlined. Step 5: Signed Documents is visible, underlined, and not under the fade.",
+   "test_data": "Viewport 390x844. File (a).",
+   "surface": "web_ui",
+   "credentials": "User session: test agent (S1).",
+   "expected_source": "src/components/layout/app-header/tabs/mobile-header-tabs.tsx:27-37",
+   "grounded_in": [
+    "pr:src/components/layout/app-header/tabs/mobile-header-tabs.tsx",
+    "pr:src/components/layout/app-header/tabs/mobile-header-tabs.test.tsx"
+   ],
+   "unit_test_ref": "src/components/layout/app-header/tabs/mobile-header-tabs.test.tsx › scrolls again when the route changes but not on unrelated re-renders; src/components/layout/app-header/tabs/mobile-header-tabs.test.tsx › scrolls the active tab into view on load"
+  },
+  {
+   "title": "The mobile tab row reuses the existing tab styling and adds no new controls",
+   "priority": "high",
+   "preconditions": "BLOCKED BY SETUP (rule AF): not deployed per the deployment read at 2026-12-07 22:50 UTC: integ runs dev-cf84a26, which does not contain the change (example-org/forms-deployments/forms/files-ui/integ-west/values.yaml); staging runs hotfixv2.56.3-8749089, which does not contain the change (example-org/forms-deployments/forms/files-ui/staging-east/values.yaml); prod runs hotfixv2.56.2-fd6aa18, which does not contain the change (example-org/forms-deployments/forms/files-ui/ss-prod-west/values.yaml) — run once it exists. Precondition: Build check passed for files-ui (see Build check at the top of the plan). Precondition: S1 and S2 passed. Use file (b), the buyer file. The Figma frame from the PR (node 2504-19649) is open for comparison.",
+   "steps": [
+    "Unverified — assumption (“Home Estimate tab 'New' badge” not found in the linked code): At 390px width, open file (b) on its Envelopes tab and look at the tab labels, the active underline and any 'New' badge on Home Estimate.",
+    "Unverified — not checked against the files-ui web app (example-org/files-ui)'s inputs (rule P): Widen the window to desktop width (1280px) on the same page and look at the desktop tab row.",
+    "Compare the two."
+   ],
+   "expected": "The mobile tabs use the same label font, colour and active underline as the desktop tabs. A 'New' badge, if shown, looks the same in both. Tabs now take their natural width instead of being stretched into equal columns with centred text as before. The only additions are horizontal scrolling and the right-edge fade. There are no arrows, buttons or new menu controls.",
+   "test_data": "File (b). Widths 390px and 1280px.",
+   "surface": "web_ui",
+   "credentials": "User session: test agent (S1).",
+   "expected_source": "src/components/layout/app-header/tabs/mobile-header-tabs.tsx:45",
+   "grounded_in": [
+    "pr:src/components/layout/app-header/tabs/mobile-header-tabs.tsx",
+    "pr:src/components/layout/app-header/mobile-menu/mobile-menu.tsx",
+    "pr:src/components/layout/app-header/tabs/old-forms-layout-header-tabs.tsx"
+   ]
+  }
+ ],
+ "edge_cases": [
+  {
+   "title": "Crossing the md breakpoint switches between the mobile scroller and the unchanged desktop tab row",
+   "priority": "high",
+   "preconditions": "BLOCKED BY SETUP (rule AF): not deployed per the deployment read at 2026-12-07 22:50 UTC: integ runs dev-cf84a26, which does not contain the change (example-org/forms-deployments/forms/files-ui/integ-west/values.yaml); staging runs hotfixv2.56.3-8749089, which does not contain the change (example-org/forms-deployments/forms/files-ui/staging-east/values.yaml); prod runs hotfixv2.56.2-fd6aa18, which does not contain the change (example-org/forms-deployments/forms/files-ui/ss-prod-west/values.yaml) — run once it exists. Precondition: Build check passed for files-ui (see Build check at the top of the plan). Precondition: S1 and S2 passed. Use file (a).",
+   "steps": [
+    "Open file (a) on its Envelopes tab with the window width at 899px.",
+    "Look at the tab row.",
+    "Widen the window to 900px.",
+    "Look at the tab row.",
+    "Narrow the window back to 899px."
+   ],
+   "expected": "At 899px you see the hamburger header, the single-line scrollable tab row and the right-edge fade. At 900px you see the desktop header: the tab row keeps its usual left margin and active underline, with no fade and no horizontal scroller. Going back to 899px restores the mobile row. The 900px breakpoint assumes the MUI default md value; the theme value was not read. If the switch happens at a different width, record that width.",
+   "test_data": "Widths: 899px (below md) and 900px (md, assuming the MUI default). Record the actual switch width if it differs.",
+   "surface": "web_ui",
+   "credentials": "User session: test agent (S1).",
+   "expected_source": "src/hooks/use-is-small.ts:5-10",
+   "grounded_in": [
+    "pr:src/components/layout/app-header/mobile-menu/mobile-menu.tsx",
+    "pr:src/components/layout/app-header/tabs/old-forms-layout-header-tabs.tsx"
+   ]
+  },
+  {
+   "title": "File with few tabs at a width where they all fit: the fade is still drawn",
+   "priority": "medium",
+   "preconditions": "BLOCKED BY SETUP (rule AF): not deployed per the deployment read at 2026-12-07 22:50 UTC: integ runs dev-cf84a26, which does not contain the change (example-org/forms-deployments/forms/files-ui/integ-west/values.yaml); staging runs hotfixv2.56.3-8749089, which does not contain the change (example-org/forms-deployments/forms/files-ui/staging-east/values.yaml); prod runs hotfixv2.56.2-fd6aa18, which does not contain the change (example-org/forms-deployments/forms/files-ui/ss-prod-west/values.yaml) — run once it exists. Precondition: Build check passed for files-ui (see Build check at the top of the plan). Precondition: S1 and S2 passed. Use file (c), the tenant file with 4 tabs.",
+   "steps": [
+    "Set the viewport to 768x1024 (iPad portrait, which is below md).",
+    "Open file (c) on its Envelopes tab.",
+    "Try to swipe the tab row left.",
+    "Look at the right edge of the row and at the File Details label."
+   ],
+   "expected": "The fade is drawn at the right edge even when nothing scrolls. Record whether the row scrolls at all, and whether the fade dims part of the File Details label. A fade with nothing to scroll does not match the AC's purpose of signalling more options; this is raised for PM in risks_and_gaps.",
+   "test_data": "Viewport 768x1024. File (c) with Forms, Envelopes, Signed Documents and File Details.",
+   "surface": "web_ui",
+   "credentials": "User session: test agent (S1).",
+   "expected_source": "src/components/layout/app-header/tabs/mobile-header-tabs.tsx:47-50",
+   "grounded_in": [
+    "pr:src/components/layout/app-header/tabs/mobile-header-tabs.tsx"
+   ]
+  },
+  {
+   "title": "Tab row and fade stay in place while the page scrolls vertically and the toolbar collapses",
+   "priority": "medium",
+   "preconditions": "BLOCKED BY SETUP (rule AF): not deployed per the deployment read at 2026-12-07 22:50 UTC: integ runs dev-cf84a26, which does not contain the change (example-org/forms-deployments/forms/files-ui/integ-west/values.yaml); staging runs hotfixv2.56.3-8749089, which does not contain the change (example-org/forms-deployments/forms/files-ui/staging-east/values.yaml); prod runs hotfixv2.56.2-fd6aa18, which does not contain the change (example-org/forms-deployments/forms/files-ui/ss-prod-west/values.yaml) — run once it exists. Precondition: Build check passed for files-ui (see Build check at the top of the plan). Precondition: S1 and S2 passed. Use file (a) on its Envelopes tab at 390px width.",
+   "steps": [
+    "Scroll the page content down until the top toolbar collapses.",
+    "Look at the tab row and the fade.",
+    "Scroll back to the top."
+   ],
+   "expected": "The tab row stays pinned in the header while the toolbar above it collapses and comes back. The fade stays at the right edge of the tab row, the same height as the row, and does not drift over the page content.",
+   "test_data": "File (a) with enough envelopes or content to scroll; otherwise use the Forms tab.",
+   "surface": "web_ui",
+   "credentials": "User session: test agent (S1).",
+   "expected_source": "src/components/layout/app-header/mobile-menu/mobile-menu.tsx:109-112",
+   "grounded_in": [
+    "pr:src/components/layout/app-header/mobile-menu/mobile-menu.tsx",
+    "pr:src/components/layout/app-header/tabs/mobile-header-tabs.tsx"
+   ]
+  },
+  {
+   "title": "[Unit] MobileHeaderTabs does not re-scroll on unrelated re-renders, only on route change",
+   "priority": "medium",
+   "steps": [
+    "Run `pnpm run test` from the files-ui repo root (it includes src/components/layout/app-header/tabs/mobile-header-tabs.test.tsx)."
+   ],
+   "expected": "The test 'scrolls again when the route changes but not on unrelated re-renders' passes. scrollIntoView is called once after a rerender with the same pathname, and a second time, on File Details, after the pathname changes.",
+   "surface": "cli",
+   "credentials": "none",
+   "expected_source": "src/components/layout/app-header/tabs/mobile-header-tabs.tsx:37",
+   "grounded_in": [
+    "pr:src/components/layout/app-header/tabs/mobile-header-tabs.test.tsx"
+   ],
+   "covered_by_unit_test": true,
+   "unit_test_ref": "src/components/layout/app-header/tabs/mobile-header-tabs.test.tsx › scrolls again when the route changes but not on unrelated re-renders"
+  }
+ ],
+ "integration_tests": [
+  {
+   "title": "After sending an agreement from Pilot, the Envelopes tab you land on shows the new single-line tab row",
+   "priority": "high",
+   "preconditions": "BLOCKED BY SETUP (rule AF): not deployed per the deployment read at 2026-12-07 22:50 UTC: integ runs dev-cf84a26, which does not contain the change (example-org/forms-deployments/forms/files-ui/integ-west/values.yaml); staging runs hotfixv2.56.3-8749089, which does not contain the change (example-org/forms-deployments/forms/files-ui/staging-east/values.yaml); prod runs hotfixv2.56.2-fd6aa18, which does not contain the change (example-org/forms-deployments/forms/files-ui/ss-prod-west/values.yaml) — run once it exists. Precondition: Build check passed for files-ui (see Build check at the top of the plan). Precondition: S1 passed (390px viewport). You have a buyer file you can send an agreement from in Pilot (epic SK-2581).",
+   "steps": [
+    "Unverified — assumption: from the buyer file, open Pilot and send an agreement, following the SK-2581 send flow.",
+    "When you are returned to Forms, check that the URL is /file/<fileId>/envelopes.",
+    "Look at the header and the tab row."
+   ],
+   "expected": "Unverified — assumption: you land on the Envelopes tab. The page uses the file header with the hamburger menu and file tabs, not the redesign FormsAppBar, which has no file tabs. The tab row is one scrollable line with the right-edge fade, and Envelopes is visible and underlined.",
+   "test_data": "A buyer file that can send an agreement from Pilot. Viewport 390x844.",
+   "surface": "web_ui",
+   "credentials": "User session: test agent with Pilot access.",
+   "grounded_in": [
+    "ticket:SK-2435-desc",
+    "pr:src/components/layout/app-header/tabs/mobile-header-tabs.tsx"
+   ]
+  }
+ ],
+ "regression_checklist": [
+  "🔴 Precondition: Build check passed (top of plan). Unverified — assumption (no code shows this): Desktop file tab row — at risk via src/components/layout/app-header/tabs/old-forms-layout-header-tabs.tsx:19 (OldFormsLayoutHeaderTabs className passthrough). Chain: app-header.tsx:31-52 → main-menu.tsx:251-269 → old-forms-layout-header-tabs.tsx:19. Steps: 1. At 1280px width, open a seller file with Offers and Net Sheet Calculator on its Envelopes tab. 2. Look at the tab row. Expected: the tabs keep their left margin and active underline, none is cut off, and there is no fade or horizontal scroller. Check: screenshot compared with prod (forms.example.com).",
+  "🟢 Feature-flagged tabs on mobile — at risk via src/components/layout/app-header/tabs/old-forms-layout-header-tabs.tsx:19 (same filter, now rendered inside MobileHeaderTabs). Chain: mobile-menu.tsx:112 → mobile-header-tabs.tsx:45 → old-forms-layout-header-tabs.tsx:19. Steps: 1. At 390px and at 1280px width, open the same buyer file. Expected: both widths show the same set of tabs (for example, Home Estimate appears at both or at neither). Check: compare the tab lists."
+ ],
+ "security_negative_tests": [],
+ "shared_preconditions": [
+  {
+   "id": "S1",
+   "text": "You are signed in to files-ui as a test agent (for integ, the profile's qa-agent7@ account or the dev agent account, not a real customer). The browser viewport is below the MUI md breakpoint: Chrome DevTools device toolbar at 390x844 (iPhone 12/13/14), or Safari on a real iPhone. To confirm you are in the mobile layout, check that the hamburger menu shows at the top left, as in the attached screenshot."
+  },
+  {
+   "id": "S2",
+   "text": "You have test files of these kinds in the account. (a) A seller (or landlord) file whose tab row includes Offers and 'Net Sheet Calculator'. (b) A buyer file whose tab row includes 'Home Estimate'. (c) A tenant file with no buyer listing, which shows only Forms, Envelopes, Signed Documents and File Details. Tab composition comes from use-get-file-header-tabs.ts:44-98. Open each file on a desktop-width window first and write down its tab list."
+  }
+ ]
+}

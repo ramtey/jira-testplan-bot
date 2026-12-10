@@ -126,6 +126,8 @@ def _render_auto_post(result: queue_watcher.AutoPostSweepResult, *, quiet: bool)
         console.print(f"[red]✗ Could not read \"{status}\":[/red] {result.queue_error}")
     # Always printed, quiet or not: a queued run is what the dispatcher acts
     # on, and a refusal is the only trace of why a ticket never ran.
+    for key, route in result.routes.items():
+        print(f"test route {key}: {route}")
     for key in result.uat_queued:
         print(f"uat run queued {key}")
     for key, why in result.uat_errors.items():

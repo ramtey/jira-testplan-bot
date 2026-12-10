@@ -326,3 +326,25 @@ def no_live_deploy_reads(monkeypatch: pytest.MonkeyPatch):
     deploy_check.clear_cache()
     yield
     deploy_check.clear_cache()
+
+
+@pytest.fixture(autouse=True)
+def no_swarm_unless_asked(monkeypatch: pytest.MonkeyPatch):
+    """Keep test routing on "local runner only" and Slack unreachable.
+
+    A developer's .env may configure Swarm (SWARM_LOGINS, SWARM_SLACK_CHANNEL);
+    tests that route to Swarm set it themselves. The real Slack sender raises
+    here, so no test can post a handoff: the send path is tested with a fake.
+    """
+    from src.app.config import settings
+    from src.app.services import swarm_handoff
+
+    monkeypatch.setattr(settings, "swarm_logins", {})
+    monkeypatch.setattr(settings, "swarm_missing_logins", {})
+    monkeypatch.setattr(settings, "swarm_slack_channel", "")
+    monkeypatch.setattr(settings, "swarm_local_tz", "")
+
+    async def _refuse(self, *a, **kw):
+        raise AssertionError("a test reached the real Slack sender")
+
+    monkeypatch.setattr(swarm_handoff.SlackApiSender, "send", _refuse)

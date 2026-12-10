@@ -397,6 +397,40 @@ class Settings(BaseSettings):
     # How long to wait for Drive for desktop to give a copied file its id.
     uat_video_drive_wait_s: int = 90
 
+    # Test routing (src/app/services/qa_router.py): when a ticket enters
+    # testing with UAT_AUTO_QUEUE on, decide who tests it — the local runner,
+    # an outside human test team ("Swarm"), or both. Unset SWARM_LOGINS means
+    # every ticket goes to the local runner, exactly as before.
+    # SWARM_LOGINS maps an account label (never a username) to the repos its
+    # web cases run on, the base URL, and optional words that name it, e.g.
+    # '{"Forms integ": {"repos": ["acme/web"], "base_url": "https://integ.example.com",
+    #   "mentions": ["\\bForms\\b"]}}'
+    swarm_logins: dict[str, dict] = {}
+    # Products Swarm has no login for, as name -> regex. A case whose text or
+    # credentials name one stays with the local runner (or a person), e.g.
+    # '{"Admin console": "\\badmin console\\b"}'.
+    swarm_missing_logins: dict[str, str] = {}
+    # Swarm's pilot rules: one ticket at a time, at most this many cases.
+    swarm_max_cases: int = 10
+    # A sent handoff counts as "Swarm busy" until results are marked received
+    # or this many hours pass.
+    swarm_result_wait_hours: int = 48
+    # Where "Send to Swarm" posts: a Slack DM/channel id. Unset: the send
+    # button is off and the handoff is copied by hand, then marked sent.
+    swarm_slack_channel: str = ""
+    # Time zone shown beside UTC in the handoff's build line, e.g.
+    # "America/Los_Angeles". Unset: UTC only.
+    swarm_local_tz: str = ""
+    # A ticket is "risky" (both Swarm and the local runner test it) with this
+    # many repos, this many open cases, or any open security case or case
+    # taken from a product risk profile.
+    test_route_risky_repos: int = 3
+    test_route_risky_cases: int = 25
+    # Route to Swarm (for cases it can run) while the Mac is this loaded.
+    test_route_busy_load: float = 38.0
+    # The small model asked only when rules cannot tell where a case runs.
+    test_route_model: str = "claude-haiku-5-5"
+
     # Database (MongoDB)
     # Connection string for the QA bot's Mongo database. Point this at the NPE
     # Atlas cluster — never the prod one; this app writes on every ticket fetch.

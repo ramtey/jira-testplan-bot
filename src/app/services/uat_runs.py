@@ -204,6 +204,7 @@ async def read_ticket_builds(ticket_key: str, *, jira: JiraClient | None = None)
     return {
         "deploy_errors": deploy_errors,
         "issue_type": issue.issue_type,
+        "summary": getattr(issue, "summary", None),
         "status": issue.status,
         "dev_status_unavailable": bool(getattr(issue, "dev_status_unavailable", False)),
         "targets": targets,

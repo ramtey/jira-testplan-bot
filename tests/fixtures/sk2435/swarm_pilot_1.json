@@ -1,0 +1,157 @@
+{
+  "ticket": "SK-2435",
+  "plan_id": 879,
+  "plan_version": 1,
+  "progress_key": "SK-2435:4-3-1-2-1",
+  "builds": [
+    {
+      "repo": "example-org/files-ui",
+      "env": "integ (integ-west)",
+      "required_commit": "e5817ee3b71096f28c81a8d26139ad3853dd8e41",
+      "pr": "example-org/files-ui#528"
+    }
+  ],
+  "gate": "Build already confirmed by us: integ files-ui contains e5817ee (PR #528) as of 16:18Z (8:18am PT), integ files-ui dev-8669c55. You don't need to check it. If the app looks like the old layout (tabs wrapping to a second line), stop and report every case as blocked: build not deployed.",
+  "base_url": "https://forms.integ.example.com",
+  "viewport": "390x844 unless the case says otherwise",
+  "shared_preconditions": [
+    {
+      "id": "S1",
+      "text": "You are signed in to files-ui as a test agent (use the 'Forms integ' login). The browser viewport is below the MUI md breakpoint: Chrome DevTools device toolbar at 390x844 (iPhone 12/13/14), or Safari on a real iPhone. To confirm you are in the mobile layout, check that the hamburger menu shows at the top left, as in the attached screenshot."
+    },
+    {
+      "id": "S2",
+      "text": "You have test files of these kinds in the account. (a) A seller (or landlord) file whose tab row includes Offers and 'Net Sheet Calculator'. (b) A buyer file whose tab row includes 'Home Estimate'. (c) A tenant file with no buyer listing, which shows only Forms, Envelopes, Signed Documents and File Details. Tab composition comes from use-get-file-header-tabs.ts:44-98. Open each file on a desktop-width window first and write down its tab list."
+    }
+  ],
+  "cases": [
+    {
+      "id": "happy_path:0",
+      "title": "Envelopes tab at phone width shows every file tab on one scrollable line with a fade on the right",
+      "preconditions": "Precondition: S1 and S2 passed. Use file (a), the seller file with Offers and Net Sheet Calculator.",
+      "steps": [
+        "Open file (a) and go to its Envelopes tab (URL /file/<fileId>/envelopes).",
+        "Look at the file tab row under the file name.",
+        "Look at the right edge of the tab row.",
+        "Look for a horizontal scrollbar under the tab row."
+      ],
+      "expected": "All file tabs sit in ONE horizontal row. None wraps to a second line, unlike the attached 'Current' screenshot where File Details and Home Estimate were on a second line. The tabs past the right edge of the screen are cut off. Envelopes is underlined as the active tab and is fully readable, not under the fade. A white fade sits at the right edge of the row over the cut-off tabs. No scrollbar is visible.",
+      "test_data": "Viewport 390x844. File (a): seller file with Offers and Net Sheet Calculator.",
+      "account_label": "Forms integ"
+    },
+    {
+      "id": "happy_path:1",
+      "title": "Swiping the tab row reaches every tab, and the fade does not block taps (seller and buyer files)",
+      "preconditions": "Precondition: S1 and S2 passed.",
+      "steps": [
+        "Open file (a) on its Envelopes tab. Note which tab is partly covered by the right-edge fade.",
+        "If that partly covered tab is Signed Documents or File Details, tap its visible text under the fade.",
+        "Go back to the Envelopes tab. Swipe the tab row left until it stops. Write down every tab label that scrolls past.",
+        "At the end of the scroll, look at the last tab (Net Sheet Calculator) and the fade.",
+        "Swipe right back to the start and check that Forms is fully visible with the 16px left inset.",
+        "Repeat steps 3-5 on file (b), the buyer file whose last tab is Home Estimate."
+      ],
+      "expected": "Step 2: the tap goes through the fade to the tab underneath, and the page changes to that tab's route. Steps 3 and 6: every tab you noted on desktop for that file can be reached by swiping. The fade stays fixed at the right edge while the row moves. Step 4: when scrolled to the end, the last tab's label is readable. Record whether any part of its text sits under the fade (see risk: the row has 24px trailing padding but the fade is 48px wide). Step 5: the row returns to Forms at the left.",
+      "test_data": "| File | Last tab |\n|---|---|\n| (a) seller | Net Sheet Calculator |\n| (b) buyer | Home Estimate |\nViewport 390x844.",
+      "account_label": "Forms integ"
+    },
+    {
+      "id": "happy_path:2",
+      "title": "The active tab is scrolled into view, clear of the fade, on direct load and when switching tabs",
+      "preconditions": "Precondition: S1 and S2 passed. Use file (a), and set the Net Sheet promo as already viewed (NetSheetTabViewed key present in localStorage, or promo flag off) so the Forms route does not auto-scroll to Net Sheet.",
+      "steps": [
+        "Type /file/<fileId>/details into the address bar and load it.",
+        "Look at the tab row.",
+        "Swipe the row back to the start and tap Forms.",
+        "Look at the tab row.",
+        "Load /file/<fileId>/signed-documents directly and look at the tab row."
+      ],
+      "expected": "Step 2: File Details is underlined and fully visible, and not under the right-edge fade. The row has scrolled without you touching it. Step 4: the page is the Forms tab and Forms is visible and underlined. Step 5: Signed Documents is visible, underlined, and not under the fade.",
+      "test_data": "Viewport 390x844. File (a).",
+      "account_label": "Forms integ"
+    },
+    {
+      "id": "happy_path:3",
+      "title": "The mobile tab row reuses the existing tab styling and adds no new controls",
+      "preconditions": "Precondition: S1 and S2 passed. Use file (b), the buyer file. The Figma frame from the PR (node 2504-19649) is open for comparison.",
+      "steps": [
+        "At 390px width, open file (b) on its Envelopes tab and look at the tab labels, the active underline and any 'New' badge on Home Estimate.",
+        "Widen the window to desktop width (1280px) on the same page and look at the desktop tab row.",
+        "Compare the two."
+      ],
+      "expected": "The mobile tabs use the same label font, colour and active underline as the desktop tabs. A 'New' badge, if shown, looks the same in both. Tabs now take their natural width instead of being stretched into equal columns with centred text as before. The only additions are horizontal scrolling and the right-edge fade. There are no arrows, buttons or new menu controls.",
+      "test_data": "File (b). Widths 390px and 1280px.",
+      "account_label": "Forms integ"
+    },
+    {
+      "id": "edge_cases:1",
+      "title": "File with few tabs at a width where they all fit: the fade is still drawn",
+      "preconditions": "Precondition: S1 and S2 passed. Use file (c), the tenant file with 4 tabs.",
+      "steps": [
+        "Set the viewport to 768x1024 (iPad portrait, which is below md).",
+        "Open file (c) on its Envelopes tab.",
+        "Try to swipe the tab row left.",
+        "Look at the right edge of the row and at the File Details label."
+      ],
+      "expected": "The fade is drawn at the right edge even when nothing scrolls. Record whether the row scrolls at all, and whether the fade dims part of the File Details label. A fade with nothing to scroll does not match the AC's purpose of signalling more options; this is raised for PM in risks_and_gaps.",
+      "test_data": "Viewport 768x1024. File (c) with Forms, Envelopes, Signed Documents and File Details.",
+      "account_label": "Forms integ"
+    },
+    {
+      "id": "edge_cases:2",
+      "title": "Tab row and fade stay in place while the page scrolls vertically and the toolbar collapses",
+      "preconditions": "Precondition: S1 and S2 passed. Use file (a) on its Envelopes tab at 390px width.",
+      "steps": [
+        "Scroll the page content down until the top toolbar collapses.",
+        "Look at the tab row and the fade.",
+        "Scroll back to the top."
+      ],
+      "expected": "The tab row stays pinned in the header while the toolbar above it collapses and comes back. The fade stays at the right edge of the tab row, the same height as the row, and does not drift over the page content.",
+      "test_data": "File (a) with enough envelopes or content to scroll; otherwise use the Forms tab.",
+      "account_label": "Forms integ"
+    },
+    {
+      "id": "regression_checklist:1",
+      "title": "🟢 Feature-flagged tabs on mobile — at risk via src/components/layout/app-header/tabs/old-forms-layout-header-tabs.tsx:19 (same filter, now rendered inside MobileHeaderTabs). Chain: mobile-menu.tsx:112 → mobile-header-tabs.tsx:45 → old-forms-layout-header-tabs.tsx:19. Steps: 1. At 390px and at 1280px width, open the same buyer file. Expected: both widths show the same set of tabs (for example, Home Estimate appears at both or at neither). Check: compare the tab lists.",
+      "steps": [
+        "At 390px and at 1280px width, open the same buyer file."
+      ],
+      "expected": "both widths show the same set of tabs (for example, Home Estimate appears at both or at neither). Check: compare the tab lists.",
+      "account_label": "Forms integ"
+    }
+  ],
+  "out_of_scope": [
+    {
+      "id": "integration_tests:0",
+      "why": "needs a Pilot web login and sends a real agreement; Pilot web login unconfirmed"
+    },
+    {
+      "id": "edge_cases:0",
+      "why": "already passed"
+    },
+    {
+      "id": "regression_checklist:0",
+      "why": "already passed"
+    },
+    {
+      "id": "covered_by_unit_test:0",
+      "why": "covered by a unit test"
+    }
+  ],
+  "return": {
+    "where": "files in this DM thread; nothing to Jira",
+    "per_case": {
+      "id": "case id as given",
+      "status": "passed | failed | blocked",
+      "observed": "one or two lines on what you saw, quoting the Expected line it fails if failed",
+      "evidence": "screenshot per check named <id>.png (e.g. happy_path_1-step4.png); screen recording for edge_cases:2",
+      "blocked_reason": "if blocked: what stopped you"
+    },
+    "run": {
+      "files_ui_build_seen": "integ files-ui tag or commit you confirmed at the gate",
+      "account_label_used": "Forms integ",
+      "files_used": "which file was (a), (b), (c) — file name only"
+    },
+    "format": "one results.json in the thread plus the evidence files"
+  }
+}

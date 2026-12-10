@@ -1,0 +1,618 @@
+"""The handoff Swarm gets for a ticket the router sends its way (goal N1).
+
+Built automatically, sent only by a person. ``qa_router`` stores a route;
+for a Swarm or both route this module builds, next to it:
+
+* the handoff JSON, in the shape of Swarm pilot #1 (SK-2435): the ticket, the
+  plan and its progress key, the build to test with its gate, the base URL,
+  the shared preconditions, up to SWARM_MAX_CASES cases (id, title,
+  preconditions, steps, expected, test data, account label), what is out of
+  scope and why, and what to send back;
+* the DM text to post with it (one top-level DM per ticket, JSON attached).
+
+Case text is the plan's, verbatim, minus the bot's internal notes: the
+"BLOCKED BY SETUP (rule AF): ... run once it exists." deploy note, the
+"Build check passed ... plan." precondition and the "Unverified — ...:"
+prefix. Parenthesised account mentions (anything with a username before an
+@) become "(use the '<label>' login)": Swarm gets account labels, never
+usernames or passwords. A PII scan (emails, bare usernames, passwords,
+tokens, phone numbers) then blocks the handoff on any hit.
+
+The build gate comes from a live ``deploy_check`` (step uat): confirmed when
+every repo the cases exercise has its fix on the test environment, "check it
+yourself first" when no source could say, and blocked when a read shows the
+fix missing (``state: blocked``) until a recheck finds it.
+
+The handoff waits as ``pending_approval``. Nothing is posted until Ram presses
+Send to Swarm and confirms (``send``), or posts it by hand and marks it sent
+(``mark_sent``). ``results_received`` frees Swarm's one slot.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from datetime import datetime
+from typing import Any, Protocol
+
+from fastapi import HTTPException
+
+from ..build_targets import short_name
+from ..config import settings
+from ..db.base import utcnow
+from . import qa_router
+
+logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Text cleaning
+# ---------------------------------------------------------------------------
+
+_AF_NOTE = re.compile(r"BLOCKED BY SETUP \(rule [A-Z]+\):.*?— run once it exists\.\s*", re.S)
+_BUILD_PASSED = re.compile(r"(?:Precondition:\s*)?Build check passed\b[^.()]*(?:\([^()]*\))?\.\s*")
+_UNVERIFIED = re.compile(r"^Unverified\s+—\s+(?:[^:()]|\([^()]*\))*?:\s*")
+_ACCOUNT_PAREN = re.compile(r"\([^()]*?[\w.+-]+@[^()]*\)")
+
+
+def strip_notes(text: Any) -> Any:
+    """The case text without the bot's internal notes. Non-strings pass through."""
+    if not isinstance(text, str):
+        return text
+    out = _AF_NOTE.sub("", text)
+    out = _BUILD_PASSED.sub("", out)
+    out = _UNVERIFIED.sub("", out.lstrip())
+    return out.strip()
+
+
+def scrub_accounts(text: Any, label: str) -> Any:
+    if not isinstance(text, str):
+        return text
+    return _ACCOUNT_PAREN.sub(f"(use the '{label}' login)", text)
+
+
+def _clean(text: Any, label: str) -> Any:
+    return scrub_accounts(strip_notes(text), label)
+
+
+# ---------------------------------------------------------------------------
+# PII scan
+# ---------------------------------------------------------------------------
+
+PII_PATTERNS = [
+    ("email", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")),
+    ("username", re.compile(r"(?<![\w/@.])[A-Za-z0-9._%+-]{3,}@(?=[\s)'\",;:]|$)")),
+    ("password", re.compile(r"(?i)\b(?:pass(?:word|wd)?|pwd)\b\s*(?:is\s*)?[:=]\s*\S+")),
+    ("token", re.compile(r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}"
+                         r"|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+)")),
+    ("token", re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/-]{16,}")),
+    ("token", re.compile(r"(?i)\b(?:api[_-]?key|secret|token|client[_-]?secret)\b\s*[:=]\s*['\"]?[A-Za-z0-9._~+/-]{12,}")),
+    ("phone", re.compile(r"(?<![\d-])(?:\+?1[\s.-]?)?\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}(?![\d-])")),
+]
+
+
+def _strings(value: Any, path: str = ""):
+    if isinstance(value, str):
+        yield path, value
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            yield from _strings(v, f"{path}.{k}" if path else str(k))
+    elif isinstance(value, list):
+        for i, v in enumerate(value):
+            yield from _strings(v, f"{path}[{i}]")
+
+
+def _mask(s: str) -> str:
+    return s[:3] + "…" if len(s) > 4 else "…"
+
+
+def pii_scan(handoff_json: dict, dm_text: str) -> list[dict]:
+    """Every PII-looking string, as ``{"kind", "where", "sample"}`` (masked)."""
+    hits = []
+    for where, text in list(_strings(handoff_json)) + [("dm_text", dm_text or "")]:
+        for kind, pattern in PII_PATTERNS:
+            for m in pattern.finditer(text):
+                hits.append({"kind": kind, "where": where, "sample": _mask(m.group(0))})
+    return hits
+
+
+# ---------------------------------------------------------------------------
+# The cases
+# ---------------------------------------------------------------------------
+
+_REGRESSION = re.compile(r"\bSteps:\s*(.+?)\s*Expected:\s*(.+)$", re.S)
+_NUMBERED = re.compile(r"(?:^|\s)\d+\.\s+")
+_VIEWPORT = re.compile(r"\b(\d{3,4})x(\d{3,4})\b")
+_LETTERED = re.compile(r"\(([a-z])\)\s")
+
+WHY_NO_STEPS = "regression line has no steps and expected result to hand off"
+
+
+def case_entry(c: dict, label: str) -> dict | None:
+    """One case as Swarm gets it, or None when there is nothing to hand off."""
+    item = c.get("case")
+    if isinstance(item, dict):
+        out = {"id": c["id"], "title": _clean(item.get("title"), label)}
+        if item.get("preconditions"):
+            out["preconditions"] = _clean(item["preconditions"], label)
+        out["steps"] = [_clean(s, label) for s in item.get("steps") or [] if isinstance(s, str)]
+        out["expected"] = _clean(item.get("expected"), label)
+        if item.get("test_data"):
+            out["test_data"] = _clean(item["test_data"], label)
+        out["account_label"] = label
+        return out if out["steps"] and out["expected"] else None
+    text = _clean(item, label)
+    m = _REGRESSION.search(text or "")
+    if not m:
+        return None
+    steps = [s.strip() for s in _NUMBERED.split(m.group(1)) if s.strip()]
+    if not steps:
+        return None
+    return {"id": c["id"], "title": text, "steps": steps, "expected": m.group(2).strip(),
+            "account_label": label}
+
+
+def _out_of_scope(route: dict, cases: list[dict], skipped: dict[str, str]) -> list[dict]:
+    """Every case not handed off, with why, grouped: where it runs, then already
+    passed, then over the limit, then unit-tested (pilot #1's order)."""
+    placement = route.get("placement") or {}
+    excluded = (route.get("cases") or {}).get("excluded") or {}
+    handed = set((route.get("cases") or {}).get("swarm") or [])
+    order = {None: 0, qa_router.WHY_PASSED: 1, qa_router.WHY_OVER_LIMIT: 2, qa_router.WHY_UNIT: 3}
+    rows = []
+    for pos, c in enumerate(cases):
+        cid = c["id"]
+        if cid in handed and cid not in skipped:
+            continue
+        why = skipped.get(cid) or excluded.get(cid)
+        if why is None:
+            p = placement.get(cid) or {}
+            why = p.get("why") or (
+                f"{qa_router._PLATFORM_WORDS.get(p.get('platform'), p.get('platform'))} case; "
+                "the local runner takes it")
+        rows.append((order.get(why, 0), pos, {"id": cid, "why": why}))
+    return [r for _, _, r in sorted(rows, key=lambda t: (t[0], t[1]))]
+
+
+# ---------------------------------------------------------------------------
+# The build gate
+# ---------------------------------------------------------------------------
+
+
+def _clock(at: datetime) -> str:
+    out = at.strftime("%H:%MZ")
+    if settings.swarm_local_tz:
+        try:
+            from zoneinfo import ZoneInfo
+
+            local = at.astimezone(ZoneInfo(settings.swarm_local_tz))
+            tz = local.tzname() or ""
+            if len(tz) == 3 and tz[1] in "SD" and tz.endswith("T"):
+                tz = tz[0] + "T"  # PST/PDT -> PT
+            hour = local.strftime("%I").lstrip("0") or "12"
+            out += f" ({hour}:{local.strftime('%M')}{local.strftime('%p').lower()} {tz})"
+        except Exception:  # noqa: BLE001 — a bad zone name only loses the local time
+            logger.warning("SWARM_LOCAL_TZ %r is not a time zone", settings.swarm_local_tz)
+    return out
+
+
+def _env_label(target: dict | None, family: str) -> str:
+    """``integ (integ-west)`` when the deploy source names the copy, else ``integ``."""
+    from ..deploy_check import env_family
+
+    for d in (target or {}).get("deploy") or []:
+        if env_family(d.get("env")) != family:
+            continue
+        names = [d.get("env")] + str(d.get("source") or "").split("/")
+        for n in names:
+            if n and n != family and env_family(n) == family and re.fullmatch(r"[\w.-]+", n):
+                return f"{family} ({n.split('.')[-1] if '.' in n else n})"
+    return family
+
+
+def build_gate(check: dict, ticket: dict, repos: list[str]) -> dict:
+    """``{"status", "text", "dm", "builds", "lines"}`` for the repos the handed-off
+    cases exercise. ``status``: confirmed / swarm_checks / not_deployed."""
+    targets = {t["repo"]: t for t in ticket.get("targets") or []}
+    entries = [r for r in check.get("repos") or [] if not repos or r["repo"] in repos]
+    family = (check.get("families") or ["integ"])[0]
+    when = _clock(datetime.fromisoformat(check["checked_at"])) if check.get("checked_at") else "now"
+    builds, confirmed, tags, to_check, missing = [], [], [], [], []
+    for e in entries:
+        if e["state"] == "not_applicable":
+            continue
+        name, sha = short_name(e["repo"]), (e.get("commit") or "")[:7]
+        prs = [m for m in e.get("matched") or [] if m.get("number")]
+        pr_words = ", ".join(f"#{m['number']}" for m in prs)
+        builds.append({"repo": e["repo"], "env": _env_label(targets.get(e["repo"]), family),
+                       "required_commit": e.get("commit"),
+                       "pr": ", ".join(f"{e['repo']}#{m['number']}" for m in prs) or None})
+        what = f"{family} {name} contains {sha}" + (f" (PR {pr_words})" if pr_words else "")
+        if e["state"] == "deployed":
+            confirmed.append(what)
+            for d in ((e.get("envs") or {}).get(family) or {}).get("deployed") or []:
+                tag = d.get("tag") or (d.get("deployed_commit") or "")[:7]
+                if tag and f"{family} {name} {tag}" not in tags:
+                    tags.append(f"{family} {name} {tag}")
+        elif e["state"] == "not_deployed":
+            missing.extend(e.get("lines") or [f"{name} fix {sha} is not on {family}"])
+        else:
+            to_check.append(what)
+    if check.get("status") == "unconfirmed" and not entries:
+        to_check.append("the build " + "; ".join(check.get("lines") or []))
+    if missing:
+        text = "Not sendable yet: " + "; ".join(missing) + "."
+        return {"status": "not_deployed", "text": text, "dm": text, "builds": builds, "lines": missing}
+    if to_check or not confirmed:
+        what = " and ".join(to_check) or "the build contains the change"
+        return {"status": "swarm_checks", "builds": builds, "lines": [],
+                "text": (f"Before any case: confirm {what}. If it does not, stop and report every "
+                         "case as blocked: build not deployed."),
+                "dm": f"please confirm {what} before any case; if it doesn't, report every case as blocked."}
+    seen = ", ".join(tags)
+    return {"status": "confirmed", "builds": builds, "lines": [],
+            "text": (f"Build already confirmed by us: {'; '.join(confirmed)} as of {when}"
+                     + (f", {seen}" if seen else "") + ". You don't need to check it. If the change "
+                     "is not there, stop and report every case as blocked: build not deployed."),
+            "dm": (f"we confirmed {'; '.join(confirmed)} at {when}" + (f", {seen}" if seen else "")
+                   + ", so you don't need to check it.")}
+
+
+# ---------------------------------------------------------------------------
+# Building
+# ---------------------------------------------------------------------------
+
+
+def _body(plan) -> dict:
+    body = plan.body
+    if isinstance(body, str):
+        try:
+            body = json.loads(body)
+        except (ValueError, TypeError):
+            body = {}
+    return body if isinstance(body, dict) else {}
+
+
+def build(route: dict, *, plan, cases: list[dict], ticket: dict, check: dict) -> dict:
+    """``(json, dm_text, gate, skipped)`` as a dict, pure: no reads, no writes."""
+    key = route["ticket_key"]
+    body = _body(plan)
+    logins = route.get("logins") or []
+    label = logins[0] if logins else "Swarm"
+    confs = settings.swarm_logins or {}
+    by_id = {c["id"]: c for c in cases}
+    placement = route.get("placement") or {}
+    entries, skipped = [], {}
+    for cid in (route.get("cases") or {}).get("swarm") or []:
+        c = by_id.get(cid)
+        e = case_entry(c, (placement.get(cid) or {}).get("login") or label) if c else None
+        if e is None:
+            skipped[cid] = WHY_NO_STEPS
+        else:
+            entries.append(e)
+    repos = sorted({r for cid in (route.get("cases") or {}).get("swarm") or []
+                    for r in (placement.get(cid) or {}).get("repos") or []})
+    gate = build_gate(check, ticket, repos)
+    shared = []
+    for i, p in enumerate(body.get("shared_preconditions") or []):
+        if isinstance(p, dict):
+            shared.append({"id": p.get("id") or f"S{i + 1}", "text": _clean(p.get("text"), label)})
+        elif isinstance(p, str):
+            shared.append({"id": f"S{i + 1}", "text": _clean(p, label)})
+    vp = next((m.group(0) for s in shared for m in [_VIEWPORT.search(s["text"] or "")] if m), None)
+    base = {lb: (confs.get(lb) or {}).get("base_url") for lb in logins}
+    out: dict[str, Any] = {
+        "ticket": key, "plan_id": plan.id, "plan_version": plan.version,
+        "progress_key": route.get("progress_key"),
+        "builds": gate["builds"], "gate": gate["text"],
+    }
+    if any(base.values()):
+        out["base_url"] = base[label] if len(base) == 1 else base
+    if vp:
+        out["viewport"] = f"{vp} unless the case says otherwise"
+    out["shared_preconditions"] = shared
+    out["cases"] = entries
+    out["out_of_scope"] = _out_of_scope(route, cases, skipped)
+    first = entries[0] if entries else None
+    example = (f" (e.g. {first['id'].replace(':', '_')}-step{len(first['steps'])}.png)" if first else "")
+    family = (check.get("families") or ["integ"])[0]
+    run_block = {f"{short_name(b['repo']).replace('-', '_')}_build_seen":
+                 f"{family} {short_name(b['repo'])} tag or commit you confirmed at the gate"
+                 for b in gate["builds"]}
+    run_block["account_label_used"] = label if len(logins) <= 1 else ", ".join(logins)
+    if any(_LETTERED.search(s["text"] or "") for s in shared):
+        run_block["test_data_used"] = "which record you used for each lettered item in the preconditions, name only"
+    out["return"] = {
+        "where": "files in this DM thread; nothing to Jira",
+        "per_case": {"id": "case id as given", "status": "passed | failed | blocked",
+                     "observed": "one or two lines on what you saw, quoting the Expected line it fails if failed",
+                     "evidence": f"screenshot per check named <id>.png{example}",
+                     "blocked_reason": "if blocked: what stopped you"},
+        "run": run_block,
+        "format": "one results.json in the thread plus the evidence files",
+    }
+    file_name = f"{key}-swarm.json"
+    dm = dm_text(key, route.get("summary"), out, gate, file_name, label, logins)
+    return {"json": out, "dm_text": dm, "gate": gate, "skipped": skipped, "file_name": file_name}
+
+
+def _out_words(rows: list[dict]) -> str:
+    counts: dict[str, int] = {}
+    for r in rows:
+        counts[r["why"]] = counts.get(r["why"], 0) + 1
+    return "; ".join(f"{n} {why}" for why, n in counts.items())
+
+
+def dm_text(key: str, summary: str | None, out: dict, gate: dict, file_name: str, label: str,
+            logins: list[str]) -> str:
+    n = len(out["cases"])
+    urls = out.get("base_url")
+    if isinstance(urls, str):
+        base = urls
+    elif isinstance(urls, dict) and any(urls.values()):
+        base = ", ".join(f"{k}: {v}" for k, v in urls.items() if v)
+    else:
+        base = "the app behind that login"
+    account = f"account *{label}*" if len(logins) <= 1 else "accounts " + ", ".join(f"*{x}*" for x in logins)
+    lines = [f"*Swarm handoff: {key}*" + (f", {summary}" if summary else "")]
+    vp = f" Viewport {out['viewport'].replace(' unless the case says otherwise', '')} unless a case says otherwise." \
+        if out.get("viewport") else ""
+    lines.append(f"• *In scope:* {n} web case{'s' if n != 1 else ''} on {base}, {account}.{vp} The full case "
+                 f"list is in the attached {file_name}. Please follow the steps and expected results as written.")
+    lines.append(f"• *Build:* {gate['dm']}")
+    if out["shared_preconditions"]:
+        ids = ", ".join(s["id"] for s in out["shared_preconditions"])
+        lines.append(f"• *Setup:* shared preconditions {ids} are in the JSON. Use existing test data; please "
+                     "don't create, send or edit anything a case doesn't ask for.")
+    if out["out_of_scope"]:
+        lines.append(f"• *Out of scope:* {_out_words(out['out_of_scope'])}.")
+    lines.append("• *Send back in this thread:* a results.json (per case: id, passed/failed/blocked, what you "
+                 "saw, evidence file names) and a screenshot per check.")
+    lines.append("• Please *don't touch Jira*. I'll record the results on our side.")
+    return "\n".join(lines)
+
+
+async def build_for_route(db, route: dict, *, plan, cases: list[dict], ticket: dict | None) -> dict:
+    """The stored handoff for a new route. A build that fails is stored as
+    ``build_failed`` with the error, never as a handoff ready to send."""
+    from .. import deploy_check
+
+    now = utcnow()
+    try:
+        if ticket is None:
+            raise ValueError("the ticket's builds were not read")
+        check = deploy_check.evaluate(ticket, "uat")
+        built = build({**route, "summary": ticket.get("summary")}, plan=plan, cases=cases,
+                      ticket=ticket, check=check)
+    except Exception as e:  # noqa: BLE001 — stored and shown; the next recheck retries
+        logger.exception("swarm handoff for %s could not be built", route.get("ticket_key"))
+        return {"state": "build_failed", "state_at": now, "error": f"{type(e).__name__}: {e}"[:400],
+                "built_at": now}
+    return _stored(built, check, now)
+
+
+def _stored(built: dict, check: dict, now) -> dict:
+    hits = pii_scan(built["json"], built["dm_text"])
+    blocked = []
+    if hits:
+        blocked.append(f"PII scan: {len(hits)} hit(s) — " + ", ".join(
+            f"{h['kind']} in {h['where']} ({h['sample']})" for h in hits[:5]))
+    if built["gate"]["status"] == "not_deployed":
+        blocked.append("build not deployed: " + "; ".join(built["gate"]["lines"]))
+    if not built["json"]["cases"]:
+        blocked.append("no case could be handed off")
+    return {"state": "blocked" if blocked else "pending_approval", "state_at": now,
+            "blocked_reasons": blocked, "pii_hits": hits, "json": built["json"],
+            "dm_text": built["dm_text"], "file_name": built["file_name"],
+            "gate": {"status": built["gate"]["status"], "text": built["gate"]["text"],
+                     "checked_at": check.get("checked_at")},
+            "built_at": now, "error": None}
+
+
+# ---------------------------------------------------------------------------
+# Actions (all need a person)
+# ---------------------------------------------------------------------------
+
+
+class SlackSender(Protocol):
+    async def send(self, channel: str, text: str, file_name: str, content: bytes) -> dict: ...
+
+
+class SlackApiSender:
+    """Posts one top-level message with the JSON attached, as the token's user.
+
+    Uses Slack's external upload (files.getUploadURLExternal, upload,
+    files.completeUploadExternal with ``initial_comment``). Needs the
+    ``files:write`` scope on SLACK_USER_TOKEN.
+    """
+
+    def __init__(self, token: str | None = None):
+        self.token = token or settings.slack_user_token
+
+    async def send(self, channel: str, text: str, file_name: str, content: bytes) -> dict:
+        import httpx
+
+        if not self.token:
+            raise RuntimeError("SLACK_USER_TOKEN is not set")
+        auth = {"Authorization": f"Bearer {self.token}"}
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            r = await client.post("https://slack.com/api/files.getUploadURLExternal", headers=auth,
+                                  data={"filename": file_name, "length": str(len(content))})
+            data = r.json()
+            if not data.get("ok"):
+                raise RuntimeError(f"Slack refused the upload: {data.get('error')}")
+            up = await client.post(data["upload_url"], content=content)
+            up.raise_for_status()
+            r = await client.post("https://slack.com/api/files.completeUploadExternal", headers=auth,
+                                  json={"files": [{"id": data["file_id"], "title": file_name}],
+                                        "channel_id": channel, "initial_comment": text})
+            done = r.json()
+            if not done.get("ok"):
+                raise RuntimeError(f"Slack refused the message: {done.get('error')}")
+        f = (done.get("files") or [{}])[0]
+        return {"file_id": data["file_id"], "permalink": f.get("permalink")}
+
+
+def _err(status: int, code: str, message: str) -> HTTPException:
+    return HTTPException(status_code=status, detail={"error": code, "message": message})
+
+
+async def _route_or_404(db, key: str) -> dict:
+    doc = await qa_router.latest_for_ticket(db, key)
+    if doc is None:
+        raise _err(404, "no_route", f"{key.upper()} has not been routed")
+    return doc
+
+
+async def _set_state(db, doc: dict, state: str, *, expect: tuple[str, ...], extra: dict | None = None,
+                     by: str | None = None) -> dict:
+    now = utcnow()
+    res = await db[qa_router.COLLECTION].update_one(
+        {"_id": doc["_id"], "handoff.state": {"$in": list(expect)}},
+        {"$set": {"handoff.state": state, "handoff.state_at": now, **(extra or {})},
+         "$push": {"handoff.history": {"state": state, "at": now, "by": by}}})
+    if res.modified_count != 1:
+        current = ((await db[qa_router.COLLECTION].find_one({"_id": doc["_id"]})) or {}).get("handoff") or {}
+        raise _err(409, "handoff_state", f"the handoff is {current.get('state')}, not {' or '.join(expect)}")
+    return await db[qa_router.COLLECTION].find_one({"_id": doc["_id"]})
+
+
+async def _actor(db) -> dict:
+    from ..repositories import case_result_repository
+
+    return await case_result_repository.human_actor(db)
+
+
+async def _live_plan_id(db, key: str) -> int | None:
+    from . import uat_runs
+
+    found = await uat_runs._live_run_plan(db, key)
+    return found[1].id if found else None
+
+
+async def send(db, key: str, *, confirm: bool, sender: SlackSender | None = None) -> dict:
+    """Post the handoff to Swarm. Needs ``confirm``; refuses a blocked, stale,
+    PII-flagged or already-sent handoff, or one while Swarm is busy."""
+    if not confirm:
+        raise _err(422, "confirm_required", "sending to Swarm needs an explicit confirmation")
+    doc = await _route_or_404(db, key)
+    h = doc.get("handoff") or {}
+    if h.get("state") != "pending_approval":
+        raise _err(409, "handoff_state", f"the handoff is {h.get('state') or 'missing'}, not pending approval")
+    if await _live_plan_id(db, doc["ticket_key"]) != doc["plan_id"]:
+        raise _err(409, "stale_plan", f"plan {doc['plan_id']} is no longer the live plan; recheck first")
+    hits = pii_scan(h["json"], h["dm_text"])
+    if hits:
+        raise _err(409, "pii_found", f"the PII scan found {len(hits)} hit(s); nothing was sent")
+    busy = await qa_router.swarm_busy(db, except_key=doc["ticket_key"])
+    if busy and busy["state"] == "sent":
+        raise _err(409, "swarm_busy", f"Swarm is busy with {busy['ticket_key']} ({busy['state_words']})")
+    channel = settings.swarm_slack_channel
+    if not channel:
+        raise _err(409, "no_channel", "SWARM_SLACK_CHANNEL is not set; post it by hand and mark it sent")
+    actor = await _actor(db)
+    doc = await _set_state(db, doc, "sending", expect=("pending_approval",), by=actor.get("email"))
+    content = json.dumps(h["json"], indent=2, ensure_ascii=False).encode()
+    try:
+        result = await (sender or SlackApiSender()).send(channel, h["dm_text"], h["file_name"], content)
+    except Exception as e:  # noqa: BLE001 — said, and the handoff stays sendable
+        logger.warning("swarm handoff for %s was not sent: %s", key, e)
+        await _set_state(db, doc, "pending_approval", expect=("sending",),
+                         extra={"handoff.last_send_error": f"{type(e).__name__}: {e}"[:300]})
+        raise _err(502, "send_failed", f"Slack did not take it: {e}")
+    return await _set_state(db, doc, "sent", expect=("sending",), extra={
+        "handoff.sent": {"at": utcnow(), "by": actor, "channel": channel, "by_hand": False, **result},
+        "handoff.last_send_error": None})
+
+
+async def mark_sent(db, key: str, *, confirm: bool, note: str | None = None) -> dict:
+    if not confirm:
+        raise _err(422, "confirm_required", "marking the handoff sent needs an explicit confirmation")
+    doc = await _route_or_404(db, key)
+    actor = await _actor(db)
+    return await _set_state(db, doc, "sent", expect=("pending_approval", "sending"), by=actor.get("email"), extra={
+        "handoff.sent": {"at": utcnow(), "by": actor, "by_hand": True, "note": (note or "").strip() or None}})
+
+
+async def results_received(db, key: str) -> dict:
+    doc = await _route_or_404(db, key)
+    return await _set_state(db, doc, "results_received", expect=("sent",))
+
+
+async def run_locally(db, key: str) -> dict:
+    """Withdraw a handoff not yet sent and queue the local run, so the ticket is
+    never left with nobody testing it. A sent handoff stays sent."""
+    from . import uat_runs
+
+    doc = await _route_or_404(db, key)
+    state = (doc.get("handoff") or {}).get("state")
+    if state in ("pending_approval", "blocked", "build_failed"):
+        doc = await _set_state(db, doc, "withdrawn", expect=(state,))
+    await db[qa_router.COLLECTION].update_one({"_id": doc["_id"]}, {"$set": {
+        "local.wanted": True, "local.deferred": False, "local.requested_at": utcnow()}})
+    try:
+        run = await uat_runs.queue_run(db, ticket_key=doc["ticket_key"], trigger="route",
+                                       budget_usd=settings.uat_run_budget_usd)
+    except uat_runs.RunRefused as e:
+        raise _err(e.status, e.code, e.message)
+    if run is not None:
+        await db[qa_router.COLLECTION].update_one({"_id": doc["_id"]}, {"$set": {"local.run_id": run.id}})
+    return await db[qa_router.COLLECTION].find_one({"_id": doc["_id"]})
+
+
+async def recheck(db, key: str, *, jira=None) -> dict:
+    """Rebuild a handoff not yet sent from a fresh read of the ticket's builds."""
+    from .. import deploy_check
+    from ..repositories import plan_repository
+    from . import uat_runs
+
+    doc = await _route_or_404(db, key)
+    state = (doc.get("handoff") or {}).get("state")
+    if state not in ("pending_approval", "blocked", "build_failed"):
+        raise _err(409, "handoff_state", f"the handoff is {state}; only an unsent one is rebuilt")
+    found = await plan_repository.get_plan_with_cases(db, plan_id=doc["plan_id"])
+    if found is None:
+        raise _err(409, "plan_missing", f"plan {doc['plan_id']} is gone")
+    plan = found[0]
+    try:
+        ticket = await uat_runs.read_ticket_builds(doc["ticket_key"], jira=jira)
+    except Exception as e:  # noqa: BLE001
+        raise _err(503, "ticket_unreadable", f"{doc['ticket_key']} could not be read: {type(e).__name__}: {e}")
+    from . import progress_key as pk
+
+    cases = pk.cases_by_id(plan.body)
+    check = deploy_check.evaluate(ticket, "uat")
+    built = build({**doc, "summary": ticket.get("summary")}, plan=plan, cases=cases, ticket=ticket, check=check)
+    handoff = {**_stored(built, check, utcnow()), "history": (doc.get("handoff") or {}).get("history") or []}
+    res = await db[qa_router.COLLECTION].update_one(
+        {"_id": doc["_id"], "handoff.state": state}, {"$set": {"handoff": handoff}})
+    if res.modified_count != 1:
+        raise _err(409, "handoff_state", "the handoff changed while it was rebuilt; reload")
+    return await db[qa_router.COLLECTION].find_one({"_id": doc["_id"]})
+
+
+def view(doc: dict | None, *, live_plan_id: int | None) -> dict:
+    """The route and its handoff as the UI reads them."""
+    if doc is None:
+        return {"route": None}
+    h = doc.get("handoff")
+    out = {k: doc.get(k) for k in ("ticket_key", "plan_id", "plan_version", "route", "rule", "reason",
+                                   "decided_by", "model", "logins", "risky", "load", "local")}
+    out["route_label"] = qa_router.ROUTE_LABELS.get(doc.get("route"), doc.get("route"))
+    out["cases"] = doc.get("cases")
+    out["created_at"] = doc["created_at"].isoformat() if hasattr(doc.get("created_at"), "isoformat") else None
+    out["stale"] = live_plan_id is not None and live_plan_id != doc.get("plan_id")
+    if h:
+        hv = {k: h.get(k) for k in ("state", "blocked_reasons", "pii_hits", "json", "dm_text", "file_name",
+                                     "gate", "error", "last_send_error")}
+        for k in ("state_at", "built_at"):
+            hv[k] = h[k].isoformat() if hasattr(h.get(k), "isoformat") else h.get(k)
+        sent = dict(h.get("sent") or {})
+        if hasattr(sent.get("at"), "isoformat"):
+            sent["at"] = sent["at"].isoformat()
+        hv["sent"] = sent or None
+        hv["can_send_by_slack"] = bool(settings.swarm_slack_channel)
+        out["handoff"] = hv
+    else:
+        out["handoff"] = None
+    return out

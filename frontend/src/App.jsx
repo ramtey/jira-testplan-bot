@@ -21,6 +21,7 @@ import UntrackedPlanNotice from './components/UntrackedPlanNotice'
 import HistoricalPlanPreview from './components/HistoricalPlanPreview'
 import StalePlanNotice from './components/StalePlanNotice'
 import UatReviewPanel from './components/UatReviewPanel'
+import TestRoute from './components/TestRoute'
 import WatcherStatus from './components/WatcherStatus'
 import UatStatus from './components/UatStatus'
 import EpicChildrenList from './components/EpicChildrenList'
@@ -805,6 +806,10 @@ function App() {
                       onRegenerate={() => handleGenerateTestPlan()}
                       regenerating={testPlan.generating}
                     />
+                  )}
+
+                  {!isMultiTicket && ticketData?.key && (
+                    <TestRoute key={`route-${ticketData.key}`} ticketKey={ticketData.key} />
                   )}
 
                   {!isMultiTicket && ticketData?.key && (

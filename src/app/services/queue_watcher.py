@@ -851,6 +851,8 @@ class AutoPostSweepResult:
     # (UAT_AUTO_QUEUE), and why any could not be.
     uat_queued: list[str] = field(default_factory=list)
     uat_errors: dict[str, str] = field(default_factory=dict)
+    # Routes decided this sweep (qa_router): key -> "route (rule: reason)".
+    routes: dict[str, str] = field(default_factory=dict)
 
 
 async def sweep_auto_post(
@@ -915,17 +917,21 @@ async def sweep_auto_post(
 
 
 async def _queue_uat_run(key: str, status_name: str, result: AutoPostSweepResult) -> None:
-    """Queue a UAT run for `key` if its own plan is live and has no run yet.
+    """Route `key`'s live plan (``qa_router``) and queue its UAT run when the
+    route includes the local runner.
 
-    A DB write only; the dispatcher runs it. "No plan live yet" is not an
-    error (the post may land on a later sweep); anything else is recorded.
+    DB writes only; the dispatcher runs the run, and a Swarm handoff waits for
+    a person to send it. "No plan live yet" is not an error (the post may land
+    on a later sweep); anything else is recorded.
     """
-    from . import uat_runs
+    from . import qa_router, uat_runs
 
     try:
-        run = await uat_runs.queue_run(get_db(), ticket_key=key, trigger="sweep",
-                                       ticket_status=status_name,
-                                       budget_usd=settings.uat_run_budget_usd)
+        routed = await qa_router.route_ticket(get_db(), key, ticket_status=status_name)
+        run_id = routed.queued_run_id
+        if routed.new:
+            result.routes[key] = f"{routed.route} ({routed.rule}: {routed.reason})" + (
+                f"; Swarm handoff {routed.handoff_state}" if routed.handoff_state else "")
     except uat_runs.RunRefused as e:
         # covered_by_group: a member of a watcher group whose plan is hosted
         # elsewhere — the host's run tests it, queued when the host is swept.
@@ -933,10 +939,10 @@ async def _queue_uat_run(key: str, status_name: str, result: AutoPostSweepResult
             result.uat_errors[key] = f"{e.code}: {e.message}"
         return
     except Exception as e:
-        logger.exception("uat: could not queue a run for %s", key)
+        logger.exception("uat: could not route or queue a run for %s", key)
         result.uat_errors[key] = f"{type(e).__name__}: {e}"
         return
-    if run is not None:
+    if run_id is not None:
         result.uat_queued.append(key)
 
 
