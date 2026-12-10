@@ -226,7 +226,8 @@ async def reject(db: AsyncIOMotorDatabase, run: UatRun, *, notes: str | None) ->
 async def approve(db: AsyncIOMotorDatabase, run: UatRun, *, next_step: str | None,
                   notes: str | None, jira: JiraClient | None = None,
                   transition=None, proceed_anyway: bool = False,
-                  proceed_reason: str | None = None, deploy_check_fn=None) -> UatRun:
+                  proceed_reason: str | None = None, deploy_check_fn=None,
+                  attestation: dict[str, str] | None = None) -> UatRun:
     """Approve the run and post it, or resume a post that stopped partway.
 
     Refused before anything is written when the run is not reviewable or its
@@ -271,6 +272,8 @@ async def approve(db: AsyncIOMotorDatabase, run: UatRun, *, next_step: str | Non
                       "at": utcnow().isoformat(), "next_step": next_step,
                       "notes": (notes or "").strip() or None,
                       "deploy_check": {**_check_summary(checked), "override": override}}
+        if attestation:
+            run.review["human_tested"] = attestation
         run.status = "approved"
         run.tracker = {"outcome": "pending"}
         await uat_run_repository.save(db, run)
@@ -278,7 +281,14 @@ async def approve(db: AsyncIOMotorDatabase, run: UatRun, *, next_step: str | Non
         # review as the record of who accepted them.
         await db[CaseResult.__collection__].update_many(
             {"run_id": run.id, "actor.kind": "agent"}, {"$set": {"review_approved": True}})
-    return await _post(db, run, jira=jira or JiraClient(), transition=transition)
+    recorded = (run.review or {}).get("human_tested")
+    pending_label = recorded and not run.tracker.get("human_tested_label_added")
+    if pending_label and not attestation:
+        raise RunRefused("human_tested_confirmation_required",
+                         "Confirm the recorded hand-testing choice in the review panel to retry.",
+                         status=409)
+    return await _post(db, run, jira=jira or JiraClient(), transition=transition,
+                       attestation=recorded if pending_label else None)
 
 
 async def _deploy_check(ticket_key: str) -> dict:
@@ -302,6 +312,10 @@ async def repost(db: AsyncIOMotorDatabase, run: UatRun, *, jira: JiraClient | No
     """
     if run.status != "approved":
         raise RunRefused("not_approved", f"run {run.id} is {run.status}; only an approved run can be re-posted")
+    if (run.review or {}).get("human_tested") and not (run.tracker or {}).get("human_tested_label_added"):
+        raise RunRefused("human_tested_confirmation_required",
+                         "Finish the hand-tested sign-off in the review panel before re-posting.",
+                         status=409)
     tracker = dict(run.tracker or {})
     tracker.pop("video", None)
     tracker["outcome"] = "pending"
@@ -310,7 +324,8 @@ async def repost(db: AsyncIOMotorDatabase, run: UatRun, *, jira: JiraClient | No
     return await _post(db, run, jira=jira or JiraClient(), transition=transition)
 
 
-async def _post(db, run: UatRun, *, jira: JiraClient, transition) -> UatRun:
+async def _post(db, run: UatRun, *, jira: JiraClient, transition,
+                attestation: dict[str, str] | None = None) -> UatRun:
     tracker = dict(run.tracker or {})
     key = run.ticket_key
 
@@ -368,6 +383,14 @@ async def _post(db, run: UatRun, *, jira: JiraClient, transition) -> UatRun:
         except Exception as exc:
             return await fail("transition_failed", exc)
         tracker["transition"] = {**moved, "done": True}
+        run.tracker = tracker
+        await uat_run_repository.save(db, run)
+    if attestation:
+        try:
+            await jira.add_human_tested_label(key, attestation)
+        except Exception as exc:
+            return await fail("human_tested_label_failed", exc)
+        tracker["human_tested_label_added"] = True
     tracker.update(outcome="posted", error=None)
     run.tracker = tracker
     return await uat_run_repository.save(db, run)

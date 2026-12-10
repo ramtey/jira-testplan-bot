@@ -122,6 +122,8 @@ export const formatUatResultsAsJira = (view, opts = {}) => {
   )
   lines.push(`**Next step:** ${nextStepLabel(nextStep)}`)
   if (notes.trim()) lines.push(`**Reviewer notes:** ${notes.trim().replace(/\n+/g, ' ')}`)
+  const humanTestedBy = 'humanTestedBy' in opts ? opts.humanTestedBy : review.human_tested?.by
+  if (humanTestedBy) lines.push(`Hand-tested by ${humanTestedBy}`)
   // Said whenever the deploy check warned at approval, whatever the next step.
   const deploy = 'deployCheck' in opts ? opts.deployCheck : review.deploy_check
   const deployLine = deployCheckLine(deploy, 'deployOverride' in opts ? opts.deployOverride : deploy?.override)

@@ -116,14 +116,9 @@ app.include_router(workflow_router)
 app.include_router(uat_router)
 
 # Configure CORS for frontend communication
-# NOTE: For production, update allow_origins to include your production URLs
-# or configure via environment variable (e.g., settings.cors_origins)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",  # Vite dev server default port
-        "http://127.0.0.1:5173",
-    ],
+    allow_origins=settings.frontend_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -289,6 +284,8 @@ def get_config():
     return {
         "jira_base_url": settings.jira_url,
         "workflow_project_prefixes": settings.workflow_project_prefixes,
+        "human_tested_label": settings.human_tested_label,
+        "human_tested_by": settings.human_tested_by,
     }
 
 

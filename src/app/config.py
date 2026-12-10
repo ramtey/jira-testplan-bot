@@ -21,6 +21,9 @@ class Settings(BaseSettings):
     jira_url: str = ""
     jira_username: str = ""
     jira_api_token: str = ""
+    human_tested_label: str = "human-tested"
+    human_tested_by: str = "Ram"
+    frontend_origins: list[str] = ["http://localhost:5173", "http://127.0.0.1:5173"]
     # Story Points custom field id. Many Jira instances expose it as
     # customfield_10004; others (esp. newer Jira Cloud) use customfield_10016.
     # Check /rest/api/3/field on your instance and override via env.

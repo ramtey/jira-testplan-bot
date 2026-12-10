@@ -4820,6 +4820,18 @@ class JiraClient:
             )
         r.raise_for_status()
 
+    async def add_human_tested_label(self, issue_key: str, attestation: dict[str, str]) -> None:
+        """Add the label and record the attestation with the same issue edit."""
+        url = f"{self.base_url}/rest/api/3/issue/{issue_key}"
+        headers = {**self._headers(), "Content-Type": "application/json"}
+        payload = {
+            "update": {"labels": [{"add": settings.human_tested_label}]},
+            "properties": [{"key": "jira-testplan-bot.human-tested", "value": attestation}],
+        }
+        async with retrying_client(timeout=20) as client:
+            response = await client.put(url, headers=headers, json=payload)
+        response.raise_for_status()
+
     async def assign_issue(self, issue_key: str, account_id: str | None) -> None:
         """Assign an issue to the given accountId. Pass None to unassign."""
         url = f"{self.base_url}/rest/api/3/issue/{issue_key}/assignee"

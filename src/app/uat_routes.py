@@ -9,12 +9,13 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 
 from . import deploy_check
 from .db.mongo import get_db
+from .human_signoff import browser_attestation
 from .repositories import uat_run_repository
 from .config import settings
 from .services import (
@@ -86,6 +87,10 @@ class ReviewDecision(BaseModel):
     # (deploy_unconfirmed), and why. Recorded with who and when.
     proceed_anyway: bool = False
     proceed_reason: str | None = None
+
+
+class ApproveRequest(ReviewDecision):
+    human_tested: StrictBool = False
 
 
 class FileBugRequest(BaseModel):
@@ -263,19 +268,20 @@ async def record_override(run_id: int, request: OverrideRequest):
 
 
 @router.post("/uat-runs/{run_id}/approve")
-async def approve(run_id: int, request: ReviewDecision):
+async def approve(run_id: int, request: ApproveRequest, http_request: Request):
     """Approve & post. Calling it again resumes a post that stopped partway.
 
     Returns 200 with ``tracker.outcome`` naming the step that failed, rather
     than an error, once the approval itself is recorded: the decision stands
     and the panel offers a retry.
     """
+    attestation = browser_attestation(http_request, request.human_tested, source="uat-review")
     db = get_db()
     run = await _run(db, run_id)
     try:
         run = await uat_review.approve(db, run, next_step=request.next_step, notes=request.notes,
                                        proceed_anyway=request.proceed_anyway,
-                                       proceed_reason=request.proceed_reason)
+                                       proceed_reason=request.proceed_reason, attestation=attestation)
     except RunRefused as e:
         raise _refused(e)
     return await uat_review.review_view(db, run)

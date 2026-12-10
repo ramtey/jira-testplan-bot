@@ -8,7 +8,8 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { API_BASE_URL, useJiraTicketUrl } from '../config'
+import { API_BASE_URL, useHumanTestedConfig, useJiraTicketUrl } from '../config'
+import HumanTestedCheckbox from './HumanTestedCheckbox'
 import { Alert, Btn, Chip, Coll, ErrNote, SectLbl } from './ui'
 import Icon from './Icon'
 import { DeployCheckAlert, DeployCheckPill } from './DeployCheck'
@@ -27,6 +28,7 @@ const OUTCOME_TEXT = {
   attachments_failed: 'Attaching the video or failure frames failed',
   comment_failed: 'Writing the results comment failed',
   transition_failed: 'The comment landed, but moving the ticket failed',
+  human_tested_label_failed: 'Posting finished, but adding the hand-tested label failed',
   pending: 'Posting did not finish',
 }
 
@@ -221,6 +223,8 @@ export default function UatReviewPanel({ ticketKey }) {
   const [nextStep, setNextStep] = useState(undefined)
   const [notes, setNotes] = useState('')
   const [rejecting, setRejecting] = useState(false)
+  const [humanTested, setHumanTested] = useState(false)
+  const { by: humanTestedBy, label: humanTestedLabel } = useHumanTestedConfig()
   // The sign-off deploy check (step uat): is each repo's fix on integ?
   const [deploy, setDeploy] = useState(null)
   const [deployLoading, setDeployLoading] = useState(false)
@@ -292,13 +296,14 @@ export default function UatReviewPanel({ ticketKey }) {
       nextStep: step,
       notes,
       ...(view.status === 'awaiting_review' ? {
+        humanTestedBy: humanTested ? humanTestedBy : null,
         deployCheck: deploy,
         deployOverride: deployWarns && step === 'pass-to-uat'
           ? { actor: { name: 'You' }, reason: proceedReason.trim() || null }
           : null,
       } : {}),
     }) : ''),
-    [view, step, notes, deploy, deployWarns, proceedReason],
+    [view, step, notes, deploy, deployWarns, proceedReason, humanTested, humanTestedBy],
   )
 
   if (error) return <ErrNote error={error} style={{ padding: 0, marginTop: 'var(--s-5)' }} />
@@ -344,6 +349,8 @@ export default function UatReviewPanel({ ticketKey }) {
 
   const awaiting = view.status === 'awaiting_review'
   const tracker = view.tracker || {}
+  const pendingHumanTested = view.review?.human_tested && !tracker.human_tested_label_added
+  const approveBody = { next_step: step, notes, ...(humanTested ? { human_tested: true } : {}) }
   const stale = !view.plan?.live
   const agentPasses = groups.passed.filter((c) => c.result?.actor?.kind === 'agent')
   const otherPasses = groups.passed.filter((c) => c.result?.actor?.kind !== 'agent')
@@ -469,6 +476,7 @@ export default function UatReviewPanel({ ticketKey }) {
             <Coll icon="message" title="Comment preview" preview="exactly what will be posted">
               <pre className="uat-preview">{preview}</pre>
             </Coll>
+            {!rejecting && <HumanTestedCheckbox checked={humanTested} onChange={setHumanTested} label={humanTestedLabel} />}
             {confirmingDeploy && step === 'pass-to-uat' ? (
               <div className="uat-actions deploy-confirm">
                 <DeployCheckPill check={deploy} targetId="uat-deploy-check" />
@@ -476,7 +484,7 @@ export default function UatReviewPanel({ ticketKey }) {
                   value={proceedReason} onChange={(e) => setProceedReason(e.target.value)} />
                 <Btn variant="primary" icon="send" loading={busy} disabled={stale}
                   onClick={() => post('approve', {
-                    next_step: step, notes, proceed_anyway: true,
+                    ...approveBody, proceed_anyway: true,
                     proceed_reason: proceedReason.trim() || null,
                   })}>
                   Proceed anyway & post
@@ -488,7 +496,7 @@ export default function UatReviewPanel({ ticketKey }) {
                 <Btn variant="primary" icon="send" loading={busy} disabled={stale}
                   onClick={() => (deployWarns && step === 'pass-to-uat'
                     ? setConfirmingDeploy(true)
-                    : post('approve', { next_step: step, notes }))}>
+                    : post('approve', approveBody))}>
                   Approve & post{step ? ` · ${nextStepLabel(step)}` : ''}{deployWarns && step === 'pass-to-uat' ? '…' : ''}
                 </Btn>
                 <DeployCheckPill check={deploy} loading={deployLoading} targetId="uat-deploy-check" />
@@ -513,11 +521,14 @@ export default function UatReviewPanel({ ticketKey }) {
               {tracker.transition?.target_status
                 ? `; moved to ${tracker.transition.target_status}, assigned to ${tracker.transition.assigned_to}.`
                 : '; ticket left where it was.'}
+              {tracker.human_tested_label_added && ` Added the ${humanTestedLabel} label.`}
             </Alert>
           ) : (
             <Alert tone="danger" title={OUTCOME_TEXT[tracker.outcome] || 'Posting did not finish'}
               action={<Btn variant="secondary" size="sm" icon="refresh" loading={busy}
-                onClick={() => post('approve', { next_step: null })}>Retry post</Btn>}>
+                onClick={() => post('approve', pendingHumanTested ? { human_tested: true } : {})}>
+                {pendingHumanTested ? 'Retry hand-tested sign-off' : 'Retry post'}
+              </Btn>}>
               {tracker.error || 'The approval is recorded. Retry resumes from the step that failed.'}
             </Alert>
           )

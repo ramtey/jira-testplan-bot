@@ -4,7 +4,9 @@ import {
   isWalkthroughCardCtaEnabled,
   isWorkflowEnabledForTicket,
   OPEN_PASS_TO_UAT_EVENT,
+  useHumanTestedConfig,
 } from '../config'
+import HumanTestedCheckbox from './HumanTestedCheckbox'
 import Icon from './Icon'
 import { holdReasonLabel } from '../hooks/useTicketHold'
 import { Btn, Cbx, Alert, Modal } from './ui'
@@ -817,6 +819,8 @@ function WorkflowActions({
   const [feedback, setFeedback] = useState(null)
   const [isLeaving, setIsLeaving] = useState(false)
   const [noteForAction, setNoteForAction] = useState(null)
+  const [humanTested, setHumanTested] = useState(false)
+  const { label: humanTestedLabel } = useHumanTestedConfig()
   const [summary, setSummary] = useState('')
   const [environments, setEnvironments] = useState(DEFAULT_ENVIRONMENTS)
   const [reason, setReason] = useState('')
@@ -982,6 +986,7 @@ function WorkflowActions({
     const handler = () => {
       const passAction = ACTIONS.find((a) => a.id === 'pass-to-uat')
       if (!passAction) return
+      setHumanTested(false)
       setEnvironments(detectEnvironments(description, comments))
       userChoseAssigneeRef.current = false
       setAssigneeOverride(defaultPassToUatAssignee)
@@ -1236,6 +1241,7 @@ function WorkflowActions({
       clearNoteDraft(ticketKey, noteForAction.id)
     }
     setNoteForAction(null)
+    setHumanTested(false)
     setSummary('')
     setEnvironments(DEFAULT_ENVIRONMENTS)
     setReason('')
@@ -1417,6 +1423,11 @@ function WorkflowActions({
           ? 'unassigned'
           : `assigned to ${data.assigned_to}`
       const noteText = data.comment_posted ? ' · note posted' : ''
+      const labelText = data.human_tested_label_added === true
+        ? ` · ${humanTestedLabel} label added`
+        : data.human_tested_label_added === false
+          ? ` · ${humanTestedLabel} label could not be added`
+          : ''
       const parentText =
         data.parent_transitioned && data.parent_key
           ? ` · parent ${data.parent_key} also moved`
@@ -1437,7 +1448,7 @@ function WorkflowActions({
       setFeedback({
         kind: 'success',
         actionId: action.id,
-        text: `${lead} · ${assigneeText}${noteText}${parentText}${cascadeText}${autoPostText}`,
+        text: `${lead} · ${assigneeText}${noteText}${labelText}${parentText}${cascadeText}${autoPostText}`,
       })
       closeNoteForm()
       if (onActionComplete) onActionComplete(action.id)
@@ -1450,6 +1461,7 @@ function WorkflowActions({
 
   const onActionClick = (action) => {
     if (action.id === 'pass-to-uat') {
+      setHumanTested(false)
       setEnvironments(detectEnvironments(description, comments))
       // Default the assignee to the person the ticket came from (the dev),
       // so the tester can just hit "Pass to UAT" without extra clicks in
@@ -1516,11 +1528,12 @@ function WorkflowActions({
         composedSummary ||
         environments.length > 0 ||
         imageFiles.length > 0
-      const baseBody = hasAnyField
+      const baseBody = hasAnyField || humanTested
         ? {
             pr_loom_urls: prLooms.length > 0 ? prLooms : null,
             pr_image_urls: prImages.length > 0 ? prImages : null,
             summary: composedSummary,
+            ...(humanTested ? { human_tested: true } : {}),
             environments: environments.length > 0 ? environments : null,
             mention_account_ids:
               mentionAccountIds.length > 0 ? mentionAccountIds : null,
@@ -1908,6 +1921,9 @@ function WorkflowActions({
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--s-4)', marginTop: 'var(--s-6)', flexWrap: 'wrap' }}>
+            {noteForAction.id === 'pass-to-uat' && (
+              <HumanTestedCheckbox checked={humanTested} onChange={setHumanTested} label={humanTestedLabel} />
+            )}
             {hasSubtasks && (
               <Cbx
                 checked={cascadeToSubtasks}

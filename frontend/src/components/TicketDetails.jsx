@@ -594,6 +594,7 @@ function TicketDetails({ ticketData, isDescriptionExpanded, onToggleDescription,
         <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--s-4)', flexWrap: 'wrap' }}>
           <div style={{ flex: 1, minWidth: 0 }}>
             <WorkflowActions
+              key={ticketData.key}
               ticketKey={ticketData.key}
               currentStatus={ticketData.status}
               description={ticketData.description}

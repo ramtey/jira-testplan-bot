@@ -15,6 +15,7 @@ export const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:80
 // belong to; the backend value wins as soon as the config call lands.
 let jiraBaseUrl = null
 let workflowProjectPrefixes = []
+let humanTestedConfig = { label: 'human-tested', by: 'Ram' }
 const configListeners = new Set()
 
 const notifyConfigChange = () => {
@@ -29,6 +30,9 @@ export const fetchConfig = async () => {
       jiraBaseUrl = data.jira_base_url
       if (Array.isArray(data.workflow_project_prefixes)) {
         workflowProjectPrefixes = data.workflow_project_prefixes
+      }
+      if (data.human_tested_label && data.human_tested_by) {
+        humanTestedConfig = { label: data.human_tested_label, by: data.human_tested_by }
       }
       notifyConfigChange()
     }
@@ -58,6 +62,9 @@ export const useJiraTicketUrl = (ticketKey) =>
     subscribeConfig,
     () => getJiraTicketUrl(ticketKey),
   )
+
+export const useHumanTestedConfig = () =>
+  useSyncExternalStore(subscribeConfig, () => humanTestedConfig)
 
 // Returns true when the QA workflow buttons should be shown for this ticket.
 // Match is case-insensitive on the project prefix (the part before the `-`).

@@ -15,7 +15,7 @@ import time
 from urllib.parse import urlparse
 
 import httpx
-from fastapi import APIRouter, BackgroundTasks, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, BackgroundTasks, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import Response
 
 from .attachment_types import (
@@ -26,6 +26,7 @@ from .attachment_types import (
 from .config import settings
 from .db.mongo import get_db
 from .github_client import GitHubClient
+from .human_signoff import append_attestation, browser_attestation
 from .jira_client import (
     ImageAttachment,
     JiraAuthError,
@@ -710,6 +711,7 @@ async def _post_workflow_comment(
     issue_key: str,
     parsed_payload: WorkflowActionRequest | None,
     image_attachments: list[ImageAttachment],
+    attestation: dict[str, str] | None = None,
 ) -> bool:
     """Post the pass or fail comment after the transition has already run.
 
@@ -725,6 +727,8 @@ async def _post_workflow_comment(
                 jira, issue_key, parsed_payload, image_attachments
             )
         )
+        if attestation:
+            summary = append_attestation(summary, attestation)
         try:
             result = await jira.post_qa_pass_comment(
                 issue_key,
@@ -762,6 +766,7 @@ async def _post_workflow_comment(
 async def run_workflow_action(
     issue_key: str,
     action: str,
+    request: Request,
     background_tasks: BackgroundTasks,
     payload: str | None = Form(default=None),
     images: list[UploadFile] | None = File(default=None),
@@ -784,8 +789,13 @@ async def run_workflow_action(
         raise HTTPException(status_code=400, detail=f"Unknown action: {action}")
 
     parsed_payload = _parse_workflow_payload(payload)
+    attestation = None
 
     if action == "pass-to-uat":
+        attestation = browser_attestation(
+            request, parsed_payload is not None and parsed_payload.human_tested,
+            source="pass-to-uat",
+        )
         await _enforce_pass_to_uat_walkthrough_gate(issue_key, parsed_payload, images)
         parsed_payload = await _enforce_pass_to_uat_deploy_check(issue_key, parsed_payload)
 
@@ -896,7 +906,7 @@ async def run_workflow_action(
         # so gather here can't fail after the transition already succeeded.
         async def _do_comment() -> bool:
             return await _post_workflow_comment(
-                jira, action, issue_key, parsed_payload, image_attachments
+                jira, action, issue_key, parsed_payload, image_attachments, attestation
             )
 
         async def _do_parent_transition() -> tuple[bool, str | None]:
@@ -922,6 +932,16 @@ async def run_workflow_action(
             _do_parent_transition(),
             _do_cascade(),
         )
+
+        human_tested_label_added = None
+        if attestation:
+            human_tested_label_added = False
+            if comment_posted:
+                try:
+                    await jira.add_human_tested_label(issue_key, attestation)
+                    human_tested_label_added = True
+                except (httpx.HTTPError, JiraConnectionError) as exc:
+                    logger.warning("Hand-tested label failed on %s: %s", issue_key, exc)
 
         # After the response, not inside it: the freshness check reads the
         # development panel, 5-14s on a real ticket, and the tester would be
@@ -953,6 +973,7 @@ async def run_workflow_action(
             "target_status": target_status,
             "assigned_to": assigned_label,
             "comment_posted": comment_posted,
+            "human_tested_label_added": human_tested_label_added,
             "parent_transitioned": parent_transitioned,
             "parent_key": parent_key if parent_transitioned else None,
             "cascaded_subtasks": cascaded_subtasks,

@@ -9,7 +9,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, StrictBool, field_validator
 
 
 # Canonical Loom share-URL pattern. Used both to validate tester input on
@@ -737,6 +737,7 @@ class WorkflowActionRequest(BaseModel):
     # carries one line saying so. `override_deploy_reason` is optional.
     override_deploy_check: bool = False
     override_deploy_reason: str | None = None
+    human_tested: StrictBool = False
     # Manual assignee override for pass-to-uat / fail-to-*. When the form
     # sends `assignee_override_set=True`, the route skips its auto-pick
     # (prior assignee → top PR contributor → unassigned) and uses
