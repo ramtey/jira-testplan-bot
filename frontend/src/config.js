@@ -15,7 +15,7 @@ export const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:80
 // belong to; the backend value wins as soon as the config call lands.
 let jiraBaseUrl = null
 let workflowProjectPrefixes = []
-let humanTestedConfig = { label: 'human-tested', by: 'Ram' }
+let humanTestedConfig = { label: 'human-tested', by: '' }
 const configListeners = new Set()
 
 const notifyConfigChange = () => {
@@ -31,8 +31,8 @@ export const fetchConfig = async () => {
       if (Array.isArray(data.workflow_project_prefixes)) {
         workflowProjectPrefixes = data.workflow_project_prefixes
       }
-      if (data.human_tested_label && data.human_tested_by) {
-        humanTestedConfig = { label: data.human_tested_label, by: data.human_tested_by }
+      if (data.human_tested_label) {
+        humanTestedConfig = { label: data.human_tested_label, by: data.human_tested_by || '' }
       }
       notifyConfigChange()
     }

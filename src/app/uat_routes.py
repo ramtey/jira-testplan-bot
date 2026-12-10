@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field, StrictBool
 from . import deploy_check
 from .db.mongo import get_db
 from .human_signoff import browser_attestation
+from .models import TestedBy
 from .repositories import uat_run_repository
 from .config import settings
 from .services import (
@@ -91,6 +92,8 @@ class ReviewDecision(BaseModel):
 
 class ApproveRequest(ReviewDecision):
     human_tested: StrictBool = False
+    human_tested_by: TestedBy = None
+    human_tested_by_account_id: str | None = Field(default=None, max_length=128)
 
 
 class FileBugRequest(BaseModel):
@@ -275,7 +278,9 @@ async def approve(run_id: int, request: ApproveRequest, http_request: Request):
     than an error, once the approval itself is recorded: the decision stands
     and the panel offers a retry.
     """
-    attestation = browser_attestation(http_request, request.human_tested, source="uat-review")
+    attestation = browser_attestation(
+        http_request, request.human_tested, source="uat-review",
+        by=request.human_tested_by, by_account_id=request.human_tested_by_account_id)
     db = get_db()
     run = await _run(db, run_id)
     try:

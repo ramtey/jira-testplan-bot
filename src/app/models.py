@@ -7,9 +7,15 @@ This module contains all Pydantic and dataclass models used throughout the appli
 import functools
 import re
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, StrictBool, field_validator
+from pydantic import BaseModel, BeforeValidator, Field, StrictBool, field_validator
+
+from .human_signoff import clean_tested_by
+
+
+# Who checked the hand-tested box: a one-line display name, or None.
+TestedBy = Annotated[str | None, BeforeValidator(clean_tested_by)]
 
 
 # Canonical Loom share-URL pattern. Used both to validate tester input on
@@ -738,6 +744,8 @@ class WorkflowActionRequest(BaseModel):
     override_deploy_check: bool = False
     override_deploy_reason: str | None = None
     human_tested: StrictBool = False
+    human_tested_by: TestedBy = None
+    human_tested_by_account_id: str | None = Field(default=None, max_length=128)
     # Manual assignee override for pass-to-uat / fail-to-*. When the form
     # sends `assignee_override_set=True`, the route skips its auto-pick
     # (prior assignee → top PR contributor → unassigned) and uses

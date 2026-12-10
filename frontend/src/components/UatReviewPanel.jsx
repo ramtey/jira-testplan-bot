@@ -8,8 +8,9 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { API_BASE_URL, useHumanTestedConfig, useJiraTicketUrl } from '../config'
+import { API_BASE_URL, useJiraTicketUrl } from '../config'
 import HumanTestedCheckbox from './HumanTestedCheckbox'
+import { useHumanTested } from '../hooks/useHumanTested'
 import { Alert, Btn, Chip, Coll, ErrNote, SectLbl } from './ui'
 import Icon from './Icon'
 import { DeployCheckAlert, DeployCheckPill } from './DeployCheck'
@@ -223,8 +224,12 @@ export default function UatReviewPanel({ ticketKey }) {
   const [nextStep, setNextStep] = useState(undefined)
   const [notes, setNotes] = useState('')
   const [rejecting, setRejecting] = useState(false)
-  const [humanTested, setHumanTested] = useState(false)
-  const { by: humanTestedBy, label: humanTestedLabel } = useHumanTestedConfig()
+  const humanTested = useHumanTested()
+  const humanTestedLabel = humanTested.label
+  const humanTestedChoice = useMemo(
+    () => (humanTested.checked ? { by: humanTested.by } : null),
+    [humanTested.checked, humanTested.by],
+  )
   // The sign-off deploy check (step uat): is each repo's fix on integ?
   const [deploy, setDeploy] = useState(null)
   const [deployLoading, setDeployLoading] = useState(false)
@@ -296,14 +301,14 @@ export default function UatReviewPanel({ ticketKey }) {
       nextStep: step,
       notes,
       ...(view.status === 'awaiting_review' ? {
-        humanTestedBy: humanTested ? humanTestedBy : null,
+        humanTested: humanTestedChoice,
         deployCheck: deploy,
         deployOverride: deployWarns && step === 'pass-to-uat'
           ? { actor: { name: 'You' }, reason: proceedReason.trim() || null }
           : null,
       } : {}),
     }) : ''),
-    [view, step, notes, deploy, deployWarns, proceedReason, humanTested, humanTestedBy],
+    [view, step, notes, deploy, deployWarns, proceedReason, humanTestedChoice],
   )
 
   if (error) return <ErrNote error={error} style={{ padding: 0, marginTop: 'var(--s-5)' }} />
@@ -350,7 +355,7 @@ export default function UatReviewPanel({ ticketKey }) {
   const awaiting = view.status === 'awaiting_review'
   const tracker = view.tracker || {}
   const pendingHumanTested = view.review?.human_tested && !tracker.human_tested_label_added
-  const approveBody = { next_step: step, notes, ...(humanTested ? { human_tested: true } : {}) }
+  const approveBody = { next_step: step, notes, ...humanTested.payload }
   const stale = !view.plan?.live
   const agentPasses = groups.passed.filter((c) => c.result?.actor?.kind === 'agent')
   const otherPasses = groups.passed.filter((c) => c.result?.actor?.kind !== 'agent')
@@ -476,7 +481,7 @@ export default function UatReviewPanel({ ticketKey }) {
             <Coll icon="message" title="Comment preview" preview="exactly what will be posted">
               <pre className="uat-preview">{preview}</pre>
             </Coll>
-            {!rejecting && <HumanTestedCheckbox checked={humanTested} onChange={setHumanTested} label={humanTestedLabel} />}
+            {!rejecting && <HumanTestedCheckbox state={humanTested} />}
             {confirmingDeploy && step === 'pass-to-uat' ? (
               <div className="uat-actions deploy-confirm">
                 <DeployCheckPill check={deploy} targetId="uat-deploy-check" />

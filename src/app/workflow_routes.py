@@ -795,6 +795,8 @@ async def run_workflow_action(
         attestation = browser_attestation(
             request, parsed_payload is not None and parsed_payload.human_tested,
             source="pass-to-uat",
+            by=parsed_payload.human_tested_by if parsed_payload else None,
+            by_account_id=parsed_payload.human_tested_by_account_id if parsed_payload else None,
         )
         await _enforce_pass_to_uat_walkthrough_gate(issue_key, parsed_payload, images)
         parsed_payload = await _enforce_pass_to_uat_deploy_check(issue_key, parsed_payload)

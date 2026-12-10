@@ -22,7 +22,8 @@ BROWSER = {"Origin": "http://localhost:5173", "Sec-Fetch-Mode": "cors"}
 
 @pytest.fixture(autouse=True)
 def local_operator(monkeypatch):
-    monkeypatch.setattr(settings, "human_tested_by", "Ram")
+    # A configured operator is only a form prefill; it must never leak into a note.
+    monkeypatch.setattr(settings, "human_tested_by", "Configured Operator")
     monkeypatch.setattr(settings, "frontend_origins", [BROWSER["Origin"]])
 
 
@@ -43,6 +44,8 @@ async def test_pass_form_requires_an_explicit_browser_opt_in(
     body = {"summary": "Checked save"}
     if opt_in is not None:
         body["human_tested"] = opt_in
+        body["human_tested_by"] = "Dana Tester"
+        body["human_tested_by_account_id"] = "acct-dana"
     response = await api.post("/issue/SK-42/workflow/pass-to-uat", headers=headers,
                               data={"payload": json.dumps(body)})
     assert response.status_code == status, response.text
@@ -51,14 +54,70 @@ async def test_pass_form_requires_an_explicit_browser_opt_in(
         key, attestation = add_label.await_args.args
         assert key == "SK-42"
         assert datetime.fromisoformat(attestation["at"]).utcoffset().total_seconds() == 0
-        assert attestation["by"] == "Ram"
-        assert jira.post_qa_pass_comment.await_args.args[2] == "Checked save\n\nHand-tested by Ram"
+        assert attestation["by"] == "Dana Tester"
+        assert attestation["by_account_id"] == "acct-dana"
+        assert attestation["source"] == "pass-to-uat"
+        assert attestation["origin"] == BROWSER["Origin"]
+        assert jira.post_qa_pass_comment.await_args.args[2] == "Checked save\n\nHand-tested by Dana Tester"
     else:
         add_label.assert_not_awaited()
         if status == 200:
             assert jira.post_qa_pass_comment.await_args.args[2] == "Checked save"
         else:
             jira.transition_issue.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sent", "named", "line"),
+    [({}, None, "Hand-tested"),
+     ({"human_tested_by": None}, None, "Hand-tested"),
+     ({"human_tested_by": "   "}, None, "Hand-tested"),
+     ({"human_tested_by": "  Sam   Lee\n\nQA Passed "}, "Sam Lee QA Passed", "Hand-tested by Sam Lee QA Passed")],
+)
+async def test_pass_form_names_whoever_checked_the_box(
+    api, monkeypatch, enable_sk_workflow, sent, named, line,
+):
+    """No name reads neutral; the configured operator is never filled in server-side."""
+    add_label = AsyncMock()
+    jira = _jira_stub(add_human_tested_label=add_label)
+    monkeypatch.setattr(workflow_routes, "JiraClient", lambda: jira)
+    monkeypatch.setattr(workflow_routes, "_enforce_pass_to_uat_walkthrough_gate", AsyncMock())
+    response = await api.post("/issue/SK-42/workflow/pass-to-uat", headers=BROWSER, data={
+        "payload": json.dumps({"summary": "Checked save", "human_tested": True, **sent})})
+    assert response.status_code == 200, response.text
+    assert add_label.await_args.args[1]["by"] == named
+    note = jira.post_qa_pass_comment.await_args.args[2]
+    assert note == f"Checked save\n\n{line}"
+    assert "Configured Operator" not in note
+
+
+@pytest.mark.asyncio
+async def test_pass_form_refuses_an_overlong_name(api, monkeypatch, enable_sk_workflow):
+    jira = _jira_stub(add_human_tested_label=AsyncMock())
+    monkeypatch.setattr(workflow_routes, "JiraClient", lambda: jira)
+    monkeypatch.setattr(workflow_routes, "_enforce_pass_to_uat_walkthrough_gate", AsyncMock())
+    response = await api.post("/issue/SK-42/workflow/pass-to-uat", headers=BROWSER, data={
+        "payload": json.dumps({"human_tested": True, "human_tested_by": "x" * 101})})
+    assert response.status_code == 400
+    jira.transition_issue.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_review_without_a_name_is_neutral(api, db, monkeypatch):
+    run = await _finished_run(db, monkeypatch)
+    jira = TrackerJira()
+    jira.add_human_tested_label = AsyncMock()
+    monkeypatch.setattr(uat_review, "JiraClient", lambda: jira)
+    monkeypatch.setattr(workflow_routes, "transition_and_assign", _transition([]))
+    done = await api.post(f"/uat-runs/{run.id}/approve", headers=BROWSER,
+                          json={"human_tested": True})
+    assert done.json()["tracker"]["human_tested_label_added"] is True
+    assert done.json()["review"]["human_tested"]["by"] is None
+    assert done.json()["review"]["human_tested"]["origin"] == BROWSER["Origin"]
+    lines = jira.comments[0][1].splitlines()
+    assert lines.count("Hand-tested") == 1
+    assert not any(line.startswith("Hand-tested by") for line in lines)
 
 
 @pytest.mark.asyncio
@@ -71,10 +130,10 @@ async def test_review_deploy_override_and_label_retry(api, db, monkeypatch):
     checked = {"status": "warning", "needs_confirmation": True, "lines": ["fix missing"]}
     monkeypatch.setattr(uat_review, "_deploy_check", AsyncMock(return_value=checked))
     monkeypatch.setattr(uat_review.deploy_check, "record_override", AsyncMock(return_value={
-        "actor": {"name": "Ram"}, "at": "2026-12-10T15:00:00+00:00",
+        "actor": {"name": "Dana Tester"}, "at": "2026-12-10T15:00:00+00:00",
     }))
     url = f"/uat-runs/{run.id}"
-    body = {"next_step": "pass-to-uat", "human_tested": True}
+    body = {"next_step": "pass-to-uat", "human_tested": True, "human_tested_by": "Dana Tester"}
     assert (await api.post(f"{url}/approve", json=body)).status_code == 403
     warning = await api.post(f"{url}/approve", json=body, headers=BROWSER)
     assert warning.status_code == 409
@@ -84,7 +143,7 @@ async def test_review_deploy_override_and_label_retry(api, db, monkeypatch):
 
     first = await api.post(f"{url}/approve", headers=BROWSER, json={**body, "proceed_anyway": True})
     assert first.json()["tracker"]["outcome"] == "human_tested_label_failed"
-    assert first.json()["review"]["human_tested"]["by"] == "Ram"
+    assert first.json()["review"]["human_tested"]["by"] == "Dana Tester"
     assert (await api.post(f"{url}/repost")).status_code == 409
     assert (await api.post(f"{url}/approve", json={})).status_code == 409
     assert jira.add_human_tested_label.await_count == 1
@@ -93,14 +152,14 @@ async def test_review_deploy_override_and_label_retry(api, db, monkeypatch):
     assert retry.json()["tracker"]["human_tested_label_added"] is True
     assert retry.json()["tracker"]["outcome"] == "posted"
     assert moves == [("SK-1", "pass-to-uat")]
-    assert all(text.splitlines().count("Hand-tested by Ram") == 1 for _, text in jira.comments)
+    assert all(text.splitlines().count("Hand-tested by Dana Tester") == 1 for _, text in jira.comments)
     assert all("Deploy check" in text for _, text in jira.comments)
     assert jira.add_human_tested_label.await_count == 2
 
     repost = await api.post(f"{url}/repost")
     assert repost.json()["tracker"]["outcome"] == "posted"
     assert jira.add_human_tested_label.await_count == 2
-    assert jira.comments[-1][1].splitlines().count("Hand-tested by Ram") == 1
+    assert jira.comments[-1][1].splitlines().count("Hand-tested by Dana Tester") == 1
 
 
 @pytest.mark.asyncio
@@ -141,7 +200,7 @@ async def test_automated_paths_never_add_a_label(api, db, monkeypatch, swarm):
 @pytest.mark.asyncio
 async def test_label_write_preserves_existing_labels(monkeypatch):
     labels = ["existing", "triage"]
-    attestation = {"by": "Ram", "at": "2026-12-10T15:00:00+00:00", "source": "pass-to-uat"}
+    attestation = {"by": "Dana Tester", "at": "2026-12-10T15:00:00+00:00", "source": "pass-to-uat"}
 
     def jira(request):
         assert request.method == "PUT"
@@ -160,3 +219,17 @@ async def test_label_write_preserves_existing_labels(monkeypatch):
                         lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(jira), **kw))
     await jira_client.JiraClient().add_human_tested_label("SK-42", attestation)
     assert labels == ["existing", "triage", "configured-hand-test"]
+
+
+def test_script_attestation_is_named_or_neutral():
+    """pass-ticket builds its record and note line with these two helpers."""
+    from src.app.human_signoff import append_attestation, record_attestation
+
+    named = record_attestation("pass-ticket", by=" Dana  Tester ")
+    assert named["by"] == "Dana Tester" and named["source"] == "pass-ticket"
+    assert append_attestation("QA Passed", named) == "QA Passed\n\nHand-tested by Dana Tester"
+    unnamed = record_attestation("pass-ticket")
+    assert unnamed["by"] is None
+    assert append_attestation("QA Passed", unnamed) == "QA Passed\n\nHand-tested"
+    assert append_attestation(None, unnamed) == "Hand-tested"
+    assert append_attestation("QA Passed\n\nHand-tested", unnamed) == "QA Passed\n\nHand-tested"

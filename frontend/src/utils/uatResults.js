@@ -101,6 +101,11 @@ export const groupCases = (view) => {
 
 const countOf = (byCode) => Object.values(byCode).reduce((n, cs) => n + cs.length, 0)
 
+export const handTestedLine = (by) => {
+  const name = typeof by === 'string' ? by.replace(/\s+/g, ' ').trim() : ''
+  return name ? `Hand-tested by ${name}` : 'Hand-tested'
+}
+
 // `opts` lets the panel preview a decision before it is made; once the run is
 // approved the backend passes the view alone and the recorded review is used.
 export const formatUatResultsAsJira = (view, opts = {}) => {
@@ -122,8 +127,10 @@ export const formatUatResultsAsJira = (view, opts = {}) => {
   )
   lines.push(`**Next step:** ${nextStepLabel(nextStep)}`)
   if (notes.trim()) lines.push(`**Reviewer notes:** ${notes.trim().replace(/\n+/g, ' ')}`)
-  const humanTestedBy = 'humanTestedBy' in opts ? opts.humanTestedBy : review.human_tested?.by
-  if (humanTestedBy) lines.push(`Hand-tested by ${humanTestedBy}`)
+  // `humanTested` is the pending choice ({ by }), or null for none; without it,
+  // the attestation recorded at approval. No name reads as plain "Hand-tested".
+  const humanTested = 'humanTested' in opts ? opts.humanTested : review.human_tested
+  if (humanTested) lines.push(handTestedLine(humanTested.by))
   // Said whenever the deploy check warned at approval, whatever the next step.
   const deploy = 'deployCheck' in opts ? opts.deployCheck : review.deploy_check
   const deployLine = deployCheckLine(deploy, 'deployOverride' in opts ? opts.deployOverride : deploy?.override)
