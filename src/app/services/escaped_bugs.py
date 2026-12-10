@@ -23,7 +23,7 @@ import asyncio
 import json
 import logging
 import re
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 import httpx
@@ -779,9 +779,36 @@ async def _weak_links(db, reader: JiraReader, gh: GitHubFiles, bugs: list[dict],
     return out
 
 
+class DegradedRun(RuntimeError):
+    """The run's headline numbers cannot be trusted; nothing was saved."""
+
+    def __init__(self, reasons: list[str]):
+        super().__init__("; ".join(reasons))
+        self.reasons = reasons
+
+
+def week_start(now: datetime | None = None) -> datetime:
+    """Monday 00:00 of the current ISO week, local time, as an aware datetime."""
+    now = (now or datetime.now()).astimezone()
+    return (now - timedelta(days=now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+async def ran_this_week(db, *, project: str, since: date, now: datetime | None = None) -> dict | None:
+    """The run saved this ISO week for this project and window, read from
+    Mongo (never from a file), else None."""
+    from ..repositories import escaped_bug_repository as repo
+
+    return await repo.run_since(db, project=project, since=_jql_date(since),
+                                saved_at_or_after=week_start(now).astimezone(timezone.utc))
+
+
 async def run(*, project: str, since: date, until: date | None = None, persist: bool = True,
-              report_path: str | None = None, db=None, **kw) -> dict:
-    """Collect, render, save. ``{"run", "links", "markdown"}``."""
+              report_path: str | None = None, report_dir: str | None = None, db=None,
+              refuse_degraded: bool = False, **kw) -> dict:
+    """Collect, render, save. ``{"run", "links", "markdown"}``.
+
+    ``report_dir`` names the report after the run id, so a later run the same
+    day never overwrites an earlier report."""
     from ..repositories import escaped_bug_repository as repo
     from .escaped_bugs_report import render
 
@@ -790,6 +817,10 @@ async def run(*, project: str, since: date, until: date | None = None, persist: 
 
         db = get_db()
     result = await collect(project=project, since=since, until=until, db=db, **kw)
+    if refuse_degraded:
+        why = eb.degraded_reasons(result["run"])
+        if why:
+            raise DegradedRun(why)
     previous = None
     try:
         previous = await repo.latest_run(db, project=project)
@@ -797,6 +828,11 @@ async def run(*, project: str, since: date, until: date | None = None, persist: 
             previous = await repo.previous_run(db, {**result["run"], "created_at": result["run"]["created_at"]})
     except Exception as e:  # noqa: BLE001
         result["run"]["notes"].append(f"previous run could not be read ({type(e).__name__}); no week-over-week line")
+    if report_dir and not report_path:
+        from pathlib import Path
+
+        report_path = str(Path(report_dir) / (f"escaped-bugs-{project.upper()}-since-{_jql_date(since)}"
+                                              f"-run-{result['run']['_id']}.md"))
     md = render(result["run"], result["links"], previous=previous)
     result["run"]["report_markdown"] = md
     if report_path:

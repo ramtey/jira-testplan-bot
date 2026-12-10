@@ -68,6 +68,14 @@ async def previous_run(db, run: dict) -> dict | None:
     )
 
 
+async def run_since(db, *, project: str, since: str, saved_at_or_after) -> dict | None:
+    """A saved run of this project and window start made at or after
+    `saved_at_or_after` (the weekly job's "already ran this week"), else None."""
+    return await db[RUNS].find_one(
+        {"project": project.upper(), "since": since, "created_at": {"$gte": saved_at_or_after}},
+        {"report_markdown": 0}, sort=[("created_at", DESCENDING)])
+
+
 async def links_for_run(db, run_id: str, *, ticket_key: str | None = None) -> list[dict]:
     q: dict[str, Any] = {"run_id": run_id}
     if ticket_key:

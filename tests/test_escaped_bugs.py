@@ -637,3 +637,40 @@ async def test_a_label_excludes_and_the_report_notes_when_last_run_counted_hando
     md = render(out["run"], out["links"], previous=old)
     assert "counted these tickets" in md and "-1 vs last run" in md
     assert "predates the handoff exclusion" in render({**out["run"], "excluded_tickets": None}, [])
+
+
+# --- The weekly job -------------------------------------------------------------
+
+
+def test_a_run_that_missed_inputs_is_not_fit_to_save():
+    ok = {"counts": {"tickets_signed_off": 250}, "unread": ["dev-panel PRs of SK-1 (file-overlap check)"],
+          "notes": ["GitHub call budget (300) ran out; some file-overlap (possible) links were not checked"]}
+    assert eb.degraded_reasons(ok) == []  # weak-tier gaps never move the headline numbers
+    assert eb.degraded_reasons({**ok, "counts": {"tickets_signed_off": 0}})
+    assert eb.degraded_reasons({**ok, "unread": ["Bug Lens analyses (ServerSelectionTimeoutError); Bug Lens signals missing"]})
+    assert eb.degraded_reasons({**ok, "unread": ["created date of SK-9"]})
+    assert eb.degraded_reasons({**ok, "notes": ["GitHub reads skipped: only 10 calls left on the shared token"]})
+    assert eb.degraded_reasons({**ok, "unread": ["full changelog of SK-4 (HTTPStatusError); used the first 100 entries"]})
+
+
+@pytest.mark.asyncio
+async def test_weekly_skips_when_a_run_was_saved_this_iso_week_and_refuses_a_degraded_run(db):
+    now = datetime(2026, 12, 10, 9, 30).astimezone()  # a Thursday
+    monday = svc.week_start(now)
+    assert monday.weekday() == 0 and (monday.hour, monday.minute) == (0, 0) and monday.date() == date(2026, 12, 7)
+    assert await svc.ran_this_week(db, project="SK", since=date(2026, 10, 1), now=now) is None
+    last_week = {"_id": "a", "project": "SK", "since": "2026-10-01", "created_at": datetime(2026, 12, 4, 17, 0)}
+    other_window = {"_id": "b", "project": "SK", "since": "2026-11-01", "created_at": datetime(2026, 12, 8, 17, 0)}
+    await escaped_bug_repository.save_run(db, last_week, [])
+    await escaped_bug_repository.save_run(db, other_window, [])
+    assert await svc.ran_this_week(db, project="SK", since=date(2026, 10, 1), now=now) is None
+    this_week = {"_id": "c", "project": "SK", "since": "2026-10-01", "created_at": datetime(2026, 12, 8, 17, 0)}
+    await escaped_bug_repository.save_run(db, this_week, [])
+    assert (await svc.ran_this_week(db, project="SK", since=date(2026, 10, 1), now=now))["_id"] == "c"
+
+    # Jira returned nothing: refuse, and save nothing.
+    reader = _FakeReader(tickets=[], bugs=[])
+    with pytest.raises(svc.DegradedRun):
+        await svc.run(project="SK", since=date(2026, 10, 1), db=db, reader=reader, use_model=False,
+                      use_github=False, refuse_degraded=True)
+    assert await db["escaped_bug_runs"].count_documents({"_id": {"$nin": ["a", "b", "c"]}}) == 0

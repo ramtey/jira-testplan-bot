@@ -213,6 +213,22 @@ testplan escaped-bugs --since 2026-10-01 --no-model --no-github --no-save   # qu
 - `ESCAPED_BUG_TEXT_FIELDS` adds team-specific bug fields (a bug-template
   rich-text field) to the bug text.
 
+**Weekly run.** `ops/launchd/install-escaped-bugs.sh` loads the
+`com.jira-testplan-bot.escaped-bugs` agent, which starts
+`escaped-bugs-weekly.sh` every hour. The script runs `escaped-bugs --weekly`
+only on a weekday between 08:00 and 17:59, and the CLI does nothing if a run of
+the same project and window start was already saved this ISO week (read from
+`escaped_bug_runs`, not a file). A fixed window keeps the weekly points
+comparable. Settings live in `~/.config/jira-testplan-bot/escaped-bugs.env`
+(`ESCAPED_BUGS_PROJECT`, `ESCAPED_BUGS_SINCE`, `ESCAPED_BUGS_OUT`); without it
+the agent exits quietly. Each run saves a new run and a report named after its
+run id. A run whose headline numbers missed inputs (Jira returned no signed-off
+tickets, the changelog, Bug Lens analyses or created dates were unreadable, or
+GitHub reads were skipped) is **not saved**: the script logs `ERROR`, notifies
+at most once a day, and retries the next hour. Log:
+`~/Library/Logs/jira-testplan-escaped-bugs.log`. Remove with
+`ops/launchd/uninstall-escaped-bugs.sh`.
+
 The same data is served at `GET /escaped-bugs/runs`, `/escaped-bugs/runs/latest`,
 `/escaped-bugs/runs/{id}/report.md` and `/escaped-bugs/tickets/{key}`;
 `POST /escaped-bugs/runs` starts a run in the background.

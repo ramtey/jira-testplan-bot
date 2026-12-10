@@ -44,25 +44,48 @@ def escaped_bugs(
     github: Annotated[bool, typer.Option("--github/--no-github", help="Read PR files/branches (shared token)")] = True,
     max_github_calls: Annotated[int, typer.Option("--max-github-calls")] = 300,
     save: Annotated[bool, typer.Option("--save/--no-save", help="Store the run in Mongo for trends")] = True,
+    weekly: Annotated[bool, typer.Option(
+        "--weekly", help="Scheduled mode: do nothing if a run of this window was already saved this ISO week "
+                         "(read from Mongo); refuse to save a run whose headline numbers missed inputs")] = False,
 ):
     """Escaped bugs per ticket: which bugs got past QA, whether the plan had a case, and when."""
     from ...app.services import escaped_bugs as svc
 
     start, end = _date(since), _date(until)
-    path = None
+    path = folder = None
     if out:
         p = Path(os.path.expanduser(out))
         if p.is_dir() or out.endswith("/"):
+            # Named after the run id once it exists, so reruns never overwrite.
             p.mkdir(parents=True, exist_ok=True)
-            stamp = datetime.now().strftime("%Y-%m-%d")
-            p = p / f"escaped-bugs-{project.upper()}-since-{since}-{stamp}.md"
+            folder = str(p)
         else:
             p.parent.mkdir(parents=True, exist_ok=True)
-        path = str(p)
+            path = str(p)
 
-    result = asyncio.run(svc.run(project=project, since=start, until=end, persist=save, report_path=path,
-                                 use_model=model, max_model_calls=max_model_calls, use_github=github,
-                                 max_github_calls=max_github_calls))
+    async def go():
+        # One event loop for both Mongo reads: the client binds to the loop that made it.
+        if weekly:
+            from ...app.db.mongo import get_db
+
+            done = await svc.ran_this_week(get_db(), project=project, since=start)
+            if done:
+                return done, None
+        return None, await svc.run(project=project, since=start, until=end, persist=save, report_path=path,
+                                   report_dir=folder, refuse_degraded=weekly,
+                                   use_model=model, max_model_calls=max_model_calls, use_github=github,
+                                   max_github_calls=max_github_calls)
+
+    try:
+        done, result = asyncio.run(go())
+    except svc.DegradedRun as e:
+        console.print(f"ERROR: escaped-bugs run NOT saved, its numbers would mislead: {e}")
+        raise typer.Exit(1)
+    if done:
+        console.print(f"SKIP: run {done['_id']} of {project.upper()} since {since} was already saved this "
+                      f"week ({done['created_at']:%Y-%m-%d %H:%M} UTC); nothing to do.")
+        return
+    path = path or result["run"].get("report_path")
     if path:
         Path(path).write_text(result["markdown"])
     s = result["run"]["summary"]

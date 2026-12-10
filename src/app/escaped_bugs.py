@@ -531,6 +531,35 @@ def handoff_reason(key: str, summary: str | None, labels: Iterable[str] | None, 
 
 
 # ---------------------------------------------------------------------------
+# Is a run fit to be saved as a data point?
+# ---------------------------------------------------------------------------
+
+# Unread items and notes that change the headline numbers (not the "possible"
+# tier, which is never counted, nor plan coverage, which says "undecided").
+_HEADLINE_UNREAD = ("full changelog of", "created date of", "Bug Lens analyses", "(Bug Lens blame)")
+_HEADLINE_NOTES = ("GitHub reads skipped", "GitHub rate limit could not be read")
+
+
+def degraded_reasons(run: dict) -> list[str]:
+    """Why this run's headline numbers cannot be trusted, or [] when they can.
+
+    A weekly data point that quietly missed half its inputs would read as a
+    real fall in escapes (the repo's recurring "transient failure stated as
+    fact" bug), so the scheduled job refuses to save such a run.
+    """
+    why: list[str] = []
+    if not (run.get("counts") or {}).get("tickets_signed_off"):
+        why.append("no signed-off tickets were found (Jira returned nothing for the window)")
+    for u in run.get("unread") or []:
+        if any(m in u for m in _HEADLINE_UNREAD):
+            why.append(f"could not read: {u}")
+    for n in run.get("notes") or []:
+        if any(m in n for m in _HEADLINE_NOTES):
+            why.append(n)
+    return why
+
+
+# ---------------------------------------------------------------------------
 # Headline numbers
 # ---------------------------------------------------------------------------
 
