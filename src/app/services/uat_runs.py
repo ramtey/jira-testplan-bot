@@ -164,12 +164,15 @@ def _build_for(target: dict, prs: list[dict]) -> dict:
     d = chosen[0]
     out.update(source="deploy_state", env=d.get("env"), deployed_commit=d.get("deployed_commit"))
     if d.get("error") or d.get("included") is None:
-        return {**out, "status": "unverifiable", "detail": d.get("error") or "comparison failed"}
+        return {**out, "status": "unverifiable",
+                "detail": d.get("error") or d.get("detail") or "comparison failed"}
     if d.get("included"):
-        return {**out, "status": "included"}
+        # A cherry-picked fix says how it was found.
+        return {**out, "status": "included", "detail": d.get("detail")}
+    why = f" ({d['detail']})" if d.get("detail") else ""
     return {**out, "status": "not_included",
             "detail": f"{d.get('env')} runs {d.get('tag') or d.get('deployed_commit')}, "
-                      f"which does not contain {(out['merge_commit'] or '')[:7]}"}
+                      f"which does not contain {(out['merge_commit'] or '')[:7]}{why}"}
 
 
 async def read_ticket_builds(ticket_key: str, *, jira: JiraClient | None = None) -> dict:

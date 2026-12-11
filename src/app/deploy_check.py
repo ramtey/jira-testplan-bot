@@ -130,7 +130,7 @@ def _where(copies: list[dict], family: str) -> str:
 def _unknown_reason(copies: list[dict]) -> str:
     reasons = []
     for d in copies:
-        why = d.get("error") or "the GitHub comparison failed"
+        why = d.get("error") or d.get("detail") or "the GitHub comparison failed"
         if why not in reasons:
             reasons.append(why)
     return "; ".join(reasons)
@@ -201,9 +201,16 @@ def _repo_entry(target: dict, build: dict | None, families: list[str], step: str
     out["envs"] = {f: {"state": s["state"],
                        "deployed": [{"env": d.get("env"), "tag": d.get("tag"),
                                      "deployed_commit": d.get("deployed_commit"),
-                                     "included": d.get("included"), "error": d.get("error")}
+                                     "included": d.get("included"), "error": d.get("error"),
+                                     "detail": d.get("detail")}
                                     for d in s["copies"]]}
                    for f, s in per.items()}
+
+    for f, s in per.items():
+        for d in s["copies"]:
+            if d.get("included") is True and d.get("detail"):
+                out["notes"].append(f"{name} fix {sha} is on {d.get('env') or f} under another commit "
+                                    f"({d['detail']})")
 
     def no_source(fams: list[str]) -> tuple[str, str]:
         where = " or ".join(fams)

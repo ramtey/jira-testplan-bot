@@ -16,7 +16,9 @@ configuration, not here (``DEPLOY_STATE_SOURCES``)::
 Each value is ``owner/repo/path`` to a file holding an image ``tag:`` that
 ends in the commit it was built from (``release-1.96.0-6f8dbf9``,
 ``SK-2687-some-branch-3445b24``). A PR is in the build when that commit
-contains the PR's merge commit (or, while open, its head).
+contains the PR's merge commit (or, while open, its head), or, when the build
+is on another line, holds the same change cherry-picked (``cherry_pick``).
+A declined PR is never read: it was never merged into anything.
 
 Every answer is one of three, and the third is never collapsed into the
 second: included, not included, could not check.
@@ -76,8 +78,10 @@ async def read_deploy_state(github_client, pull_requests: list[dict], sources: d
     file (``{"sha", "date"}``), when it could be read.
     """
     from .build_targets import ships_change
+    from .cherry_pick import find_in_build
 
     services = services or {}
+    cache: dict = {}
     if not sources or not pull_requests or github_client is None:
         return []
     by_repo: dict[str, list[dict]] = {}
@@ -119,6 +123,11 @@ async def read_deploy_state(github_client, pull_requests: list[dict], sources: d
 
         ships = []
         for pr in by_repo[repo]:
+            if (pr.get("status") or "").upper() == "DECLINED":
+                # Never merged, so never in a build, and never this ticket's
+                # change: SK-3031's declined prod backport (#244) made its
+                # merged fix (#243) read as missing on every environment.
+                continue
             changed = [f.get("filename") for f in pr.get("files_changed") or [] if isinstance(f, dict)]
             item = {"number": pr.get("number"), "url": pr.get("url"), "included": None, "detail": "",
                     "ships": ships_change(entry["context"], changed, entry["service"]) if changed else None}
@@ -134,6 +143,11 @@ async def read_deploy_state(github_client, pull_requests: list[dict], sources: d
                     item["detail"] = "GitHub compare failed"
                 elif cmp["status"] in ("identical", "ahead"):
                     item["included"] = True
+                elif cmp["status"] == "diverged" and (pr.get("status") or "").upper() == "MERGED":
+                    # The build is on another line (a release branch): the
+                    # fix may be in it under another commit (cherry-picked).
+                    item["included"], item["detail"] = await find_in_build(
+                        github_client, repo, pr, pr_commit, deployed, cache)
                 elif cmp["status"] == "behind" and (pr.get("status") or "").upper() != "MERGED":
                     # The build is an ancestor of the open PR's head: an older
                     # revision of this PR (or the base before it).

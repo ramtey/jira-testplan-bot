@@ -1353,6 +1353,52 @@ class GitHubClient:
                 "behind_by": data.get("behind_by", 0),
                 "merge_base": (data.get("merge_base_commit") or {}).get("sha")}
 
+    async def compare_detail(self, repo: str, base: str, head: str) -> dict | None:
+        """``base...head`` with the commits `head` has that `base` lacks (GitHub
+        lists up to 250) and the files they change since the merge base, each
+        with its patch: what ``cherry_pick`` reads to find a fix in a build on
+        another line. One call. None when GitHub did not answer.
+        """
+        if not self.token:
+            return None
+        try:
+            async with httpx.AsyncClient(timeout=60) as client:
+                r = await client.get(f"{self.base_url}/repos/{repo}/compare/{base}...{head}",
+                                     headers=self._headers())
+        except httpx.HTTPError as e:
+            logger.warning("Compare detail %s %s...%s failed: %s", repo, base[:7], head[:7], e)
+            return None
+        if r.status_code != 200:
+            logger.warning("Compare detail %s %s...%s returned %s", repo, base[:7], head[:7], r.status_code)
+            return None
+        data = r.json()
+        commits = [{"sha": c.get("sha"), "message": (c.get("commit") or {}).get("message") or ""}
+                   for c in data.get("commits") or []]
+        files = [{"filename": f.get("filename"), "patch": f.get("patch")} for f in data.get("files") or []]
+        ahead = data.get("ahead_by", 0) or 0
+        return {"status": data.get("status"), "ahead_by": ahead, "behind_by": data.get("behind_by", 0),
+                "commits": commits, "files": files,
+                "commits_complete": len(commits) >= ahead,
+                # GitHub stops listing files at 300.
+                "files_complete": len(files) < 300}
+
+    async def commit_diff(self, repo: str, sha: str) -> str | None:
+        """One commit's diff against its first parent, as ``git diff`` text.
+        None when GitHub did not answer (or the diff is too large to serve)."""
+        if not self.token or not sha:
+            return None
+        headers = {**self._headers(), "Accept": "application/vnd.github.diff"}
+        try:
+            async with httpx.AsyncClient(timeout=60) as client:
+                r = await client.get(f"{self.base_url}/repos/{repo}/commits/{sha}", headers=headers)
+        except httpx.HTTPError as e:
+            logger.warning("Commit diff %s %s failed: %s", repo, sha[:7], e)
+            return None
+        if r.status_code != 200:
+            logger.warning("Commit diff %s %s returned %s", repo, sha[:7], r.status_code)
+            return None
+        return r.text
+
     async def _find_test_files(self, client: httpx.AsyncClient, owner: str, repo: str) -> list[str]:
         """
         Find test files in the repository to learn testing patterns.

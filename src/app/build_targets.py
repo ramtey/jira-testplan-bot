@@ -727,11 +727,18 @@ def build_targets(pull_requests: list[dict] | None, repo_evidence: list[dict] | 
             # Only this ticket's PRs decide whether its change is deployed:
             # a set-aside PR (another ticket's, still open) is never in a
             # build and once made SK-3235's merged fix read as missing.
-            inc = [p.get("included") for p in d.get("prs") or []
-                   if not set_aside or _pr_id(p) in gate_ids]
+            # Only the gate's PRs, always: a PR the deploy read saw that is
+            # not among this ticket's PRs at all (SK-3031's declined backport
+            # #244) says nothing about whether its fix is deployed.
+            mine = [p for p in d.get("prs") or [] if _pr_id(p) in gate_ids]
+            inc = [p.get("included") for p in mine]
             deploy.append({"env": d.get("env"), "source": d.get("source"), "tag": d.get("tag"),
                            "deployed_commit": d.get("deployed_commit"), "error": d.get("error"),
                            "included": (None if not inc or None in inc else all(inc)),
+                           # Why, per PR, when the read says more than yes/no:
+                           # a cherry-pick found, or why it could not tell.
+                           "detail": "; ".join(f"#{p.get('number')}: {p['detail']}" for p in mine
+                                               if p.get("detail")) or None,
                            "role": d.get("role"), "hosts": d.get("hosts") or [],
                            "signals": d.get("signals") or [],
                            "service": d.get("service"), "kind": d.get("kind"),

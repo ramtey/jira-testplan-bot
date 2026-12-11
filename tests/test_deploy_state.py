@@ -38,8 +38,15 @@ OPEN = {"repository": "acme/api", "number": 96, "url": "u96", "status": "OPEN",
 
 
 class FakeGitHub:
-    def __init__(self, files, compares):
+    def __init__(self, files, compares, details=None, diffs=None):
         self.files, self.compares, self.compared = files, compares, []
+        self.details, self.diffs = details or {}, diffs or {}
+
+    async def compare_detail(self, repo, base, head):
+        return self.details.get((base, head))
+
+    async def commit_diff(self, repo, sha):
+        return self.diffs.get(sha)
 
     async def fetch_files_at_ref(self, repo, ref, paths):
         return {p: self.files[f"{repo}/{p}"] for p in paths if f"{repo}/{p}" in self.files}
@@ -63,6 +70,13 @@ async def test_included_not_included_and_merge_commit_used():
                "acme/deploys/api/staging/values.yaml": VALUES},
         compares={("squash92", "59b1180"): {"status": "ahead", "ahead_by": 3, "behind_by": 0},
                   ("squash92", "6f8dbf9"): {"status": "diverged", "ahead_by": 2, "behind_by": 5}},
+        # Staging's release line: both of its commits read, neither is the fix
+        # nor touches the fix's file, so the fix is really missing there.
+        details={("squash92", "6f8dbf9"): {
+            "status": "diverged", "ahead_by": 2, "commits_complete": True, "files_complete": True,
+            "commits": [{"sha": "r1", "message": "AP-1 bump"}, {"sha": "r2", "message": "AP-2 copy"}],
+            "files": [{"filename": "web/other.ts", "patch": "+x"}]}},
+        diffs={"squash92": "diff --git a/api/fix.py b/api/fix.py\n+++ b/api/fix.py\n+return safe_value(x)\n"},
     )
     state = await read_deploy_state(gh, [MERGED], SOURCES)
     by_env = {e["env"]: e for e in state}
