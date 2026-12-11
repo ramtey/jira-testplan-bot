@@ -467,6 +467,10 @@ class Settings(BaseSettings):
     # Where "Send to Swarm" posts: a Slack DM/channel id. Unset: the send
     # button is off and the handoff is copied by hand, then marked sent.
     swarm_slack_channel: str = ""
+    # n16: let scripts/swarm_autosend.py post a handoff that passes every gate
+    # (deploy check, case limit, Swarm not busy) through a headless agent with
+    # the Slack connector. Off: --dry-run only. Turn on after Ram's OK.
+    swarm_autosend_enabled: bool = False
     # Time zone shown beside UTC in the handoff's build line, e.g.
     # "America/Los_Angeles". Unset: UTC only.
     swarm_local_tz: str = ""
