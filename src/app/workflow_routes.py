@@ -971,6 +971,7 @@ async def run_workflow_action(
                 _record_results_message, issue_key, action,
                 comment_sink.get("comment_id"), comment_sink.get("video_url"),
                 deploy_note, attestation,
+                parsed_payload.reason if parsed_payload and action in _FAIL_ACTIONS else None,
             )
 
         # After the response, not inside it: the freshness check reads the
@@ -1021,7 +1022,8 @@ async def run_workflow_action(
 
 
 async def _record_results_message(issue_key: str, action: str, comment_id, video_url,
-                                  deploy_note: str | None, attestation: dict | None) -> None:
+                                  deploy_note: str | None, attestation: dict | None,
+                                  fail_text: str | None = None) -> None:
     if results_slack.mode() == "off":
         return
     try:
@@ -1031,7 +1033,7 @@ async def _record_results_message(issue_key: str, action: str, comment_id, video
         return
     await results_slack.safely(
         results_slack.on_workflow_signoff, db, issue_key, action, comment_id=comment_id,
-        video_url=video_url, deploy_note=deploy_note, attestation=attestation)
+        video_url=video_url, deploy_note=deploy_note, attestation=attestation, fail_text=fail_text)
 
 
 async def transition_and_assign(jira: JiraClient, issue_key: str, action: str) -> dict:

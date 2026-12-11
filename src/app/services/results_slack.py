@@ -36,10 +36,23 @@ channel id that is not a channel is refused.
 ``render`` is the one producer of the text; the ticket page shows what it
 returns, so the card is the message that is posted.
 
+The format is fixed (Ram, Dec 11), one shape for every sign-off route::
+
+    ✅ <KEY> <short title> — Passed → <Done | Ready for UAT | Ready for Release>
+    Results: <N> passed · <N> failed · <N> not run
+    Tested by: <Swarm | local runner | hand-tested>
+    Jira: <comment> · Video: <video or —> · Bugs: <SK-keys or none>
+
+A fail back adds ``Reason: <one line>`` under the first line, and reads
+``❌ ... — Failed → In Progress``. A later sign-off of an announced ticket is
+the same block with ``Update: `` in front. A sign-off past the deploy check
+adds one short ``⚠️`` line at the end. ``tests/test_results_slack.py`` holds
+golden strings for each shape: change them only with Ram's go.
+
 What the text never does (the SK-3325 / SK-3381 drafts, Dec 10): print
 ``0 passed · N not run`` when the bot has no case results (that is an unknown,
-said as "Case results not recorded in the bot"); leave out who tested (runner,
-Swarm, "Hand-tested by", or the person who signed off, by display name); or
+said as ``Results: not recorded``); name a person or an email in the Tested
+by line (it says only where the verdicts came from, or ``not recorded``); or
 carry an email address or a long deploy-check line into the channel.
 """
 
@@ -70,16 +83,25 @@ SOURCES = ("uat_review", "workflow", "pass_ticket")
 OPEN_STATES = ("draft", "post_failed")
 POSTED_STATES = ("posted", "posted_by_hand")
 
+PASS, FAIL = "✅", "❌"
+# outcome -> (mark, "Passed → <status>"). Every outcome the sign-off routes
+# produce maps onto Ram's two wordings, except the two that would be false
+# under them: the UI's and UAT review's "Fail back to To Do" (the ticket goes
+# to To Do, not In Progress) and a UAT approve with no move.
 OUTCOMES = {
-    "passed_uat": (":white_check_mark:", "passed to UAT"),
-    "passed_release": (":white_check_mark:", "passed to Ready for Release"),
-    "passed_done": (":white_check_mark:", "passed to Done"),
-    "passed": (":white_check_mark:", "passed"),
-    "failed_in_progress": (":x:", "failed back to In Progress"),
-    "failed_todo": (":x:", "failed back to To Do"),
-    "failed": (":x:", "failed back"),
-    "needs_info": (":hourglass_flowing_sand:", "needs info, stays in testing"),
+    "passed_uat": (PASS, "Passed → Ready for UAT"),
+    "passed_release": (PASS, "Passed → Ready for Release"),
+    "passed_done": (PASS, "Passed → Done"),
+    # Only stored entries older than pass-ticket's per-target outcomes;
+    # ``message_for`` resolves them from the sign-off id first.
+    "passed": (PASS, "Passed"),
+    "failed_in_progress": (FAIL, "Failed → In Progress"),
+    # pass-ticket's --target progress.
+    "failed": (FAIL, "Failed → In Progress"),
+    "failed_todo": (FAIL, "Failed → To Do"),
+    "needs_info": ("⏳", "Results posted → stays in testing"),
 }
+FAIL_OUTCOMES = ("failed_in_progress", "failed", "failed_todo")
 ACTION_OUTCOMES = {
     "pass-to-uat": "passed_uat",
     "fail-to-in-progress": "failed_in_progress",
@@ -95,7 +117,11 @@ _KEY = re.compile(r"\b[A-Z][A-Z0-9]+-\d+\b")
 # finished text as a last guard.
 _EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
 REASON_MAX = 80
-NOT_RECORDED = "Case results not recorded in the bot"
+FAIL_REASON_MAX = 120
+TITLE_MAX = 80
+NOT_RECORDED = "not recorded"
+# The only words the Tested by line may hold, in this order.
+TESTED_KINDS = ("Swarm", "local runner", "hand-tested")
 
 
 def mode() -> str:
@@ -158,36 +184,68 @@ def counts_recorded(c: dict | None) -> bool:
     return bool(c.get("passed") or c.get("failed") or c.get("skipped"))
 
 
-def _counts_words(c: dict, source: str | None = None) -> str:
+def results_line(c: dict | None) -> str:
+    """``Results: N passed · N failed · N not run``, all three always, zeros
+    included. Cases a UAT run skipped as already passed count as passed. No
+    verdict at all: ``Results: not recorded``, never a row of zeros."""
+    c = c or {}
     if not counts_recorded(c):
-        return NOT_RECORDED
-    parts = [f"{c.get('passed', 0)} passed", f"{c.get('failed', 0)} failed",
-             f"{c.get('not_run', 0)} not run"]
-    if c.get("skipped"):
-        parts.append(f"{c['skipped']} already passed")
-    out = " · ".join(parts)
-    if source == "signoff":
-        out += " (reported at sign-off)"
-    return out
+        return f"Results: {NOT_RECORDED}"
+    passed = int(c.get("passed") or 0) + int(c.get("skipped") or 0)
+    return (f"Results: {passed} passed · {int(c.get('failed') or 0)} failed · "
+            f"{int(c.get('not_run') or 0)} not run")
 
 
 def _is_hand(t: str) -> bool:
     return str(t).lower().startswith("hand-tested")
 
 
-def tested_line(testers: list[str] | None) -> str:
-    """Who tested: runners and people by name, then "Hand-tested by X". Never
-    left out: no record at all says so."""
-    testers = [str(t) for t in testers or [] if t]
-    if not testers:
-        return "Tested by: not recorded in the bot"
-    rest = [t for t in testers if not _is_hand(t)]
-    hand = [("H" + t[1:]) for t in testers if _is_hand(t)]
-    parts = []
-    if rest:
-        parts.append("Tested by: " + ", ".join(_esc(t) for t in rest))
-    parts.extend(_esc(t) for t in hand)
-    return " · ".join(parts)
+def _kinds_line(kinds) -> str:
+    found = [k for k in TESTED_KINDS if k in set(kinds or [])]
+    return "Tested by: " + (" + ".join(found) if found else NOT_RECORDED)
+
+
+def tested_kinds_from_testers(testers: list[str] | None, counts: dict | None = None,
+                              counts_source: str | None = None) -> list[str]:
+    """The kinds for an entry stored before ``tested_by`` existed, from its
+    ``testers`` labels. A person's name counts as hand-tested only when the
+    bot holds verdicts (their marks); with none it was the signer, named as a
+    guess (the Dec 10 drafts), so it says nothing about who tested."""
+    marks = counts_recorded(counts) and counts_source != "signoff"
+    out = []
+    for t in testers or []:
+        t = str(t or "")
+        if t in ("Swarm", "local runner"):
+            out.append(t)
+        elif _is_hand(t):
+            out.append("hand-tested")
+        elif t and t != "earlier checklist marks" and marks:
+            out.append("hand-tested")
+    return out
+
+
+def tested_line(f: dict) -> str:
+    """``Tested by:`` Swarm, local runner, hand-tested, or a combination
+    joined by ``+``. Never a name or an email; ``not recorded`` when no
+    verdict says where it came from."""
+    if "tested_by" in f:
+        return _kinds_line(f.get("tested_by"))
+    return _kinds_line(tested_kinds_from_testers(f.get("testers"), f.get("counts"),
+                                                 f.get("counts_source")))
+
+
+def _cut(text: str, limit: int) -> str:
+    """``text`` at most ``limit`` characters, cut at a word with "…"."""
+    if len(text) <= limit:
+        return text
+    cut = text[:limit - 1]
+    if " " in cut[limit // 2:]:
+        cut = cut[:cut.rfind(" ")]
+    return cut.rstrip(" ,;:-—–") + "…"
+
+
+def short_title(title: Any) -> str:
+    return _cut(re.sub(r"\s+", " ", str(title or "")).strip(), TITLE_MAX)
 
 
 def short_deploy_note(note: Any) -> str | None:
@@ -212,67 +270,100 @@ def short_deploy_note(note: Any) -> str | None:
         line = "Signed off past the deploy check (proceed anyway)"
     reason = _EMAIL.sub("", reason).strip(" :;,-")
     if reason:
-        if len(reason) > REASON_MAX:
-            cut = reason[:REASON_MAX - 1]
-            if " " in cut[REASON_MAX // 2:]:
-                cut = cut[:cut.rfind(" ")]
-            reason = cut.rstrip(" ,;:-—") + "…"
-        line += f": {reason}"
+        line += f": {_cut(reason, REASON_MAX)}"
     return line
+
+
+# Lines of a fail note that are not the issue: the verdict header and the
+# labelled fields around it.
+_NOT_REASON = re.compile(
+    r"^(?:qa failed\b|failed\b.*\bback\b|build(?:/env)?\s*:|env(?:ironment)?\s*:|steps?\s*:|"
+    r"expected\s*:|repro(?: rate)?\s*:|passed\s*:|evidence\s*:|related\s*:|not covered\s*:|"
+    r"attachments?\s*:|\d+\.\s)", re.I)
+_REASON_LABEL = re.compile(r"^(?:issue|reason|problem|bug|actual|summary|what failed)\s*:\s*(.+)$", re.I)
+
+
+def one_line_reason(text: Any, limit: int = FAIL_REASON_MAX) -> str | None:
+    """The fail back's one line, from the fail text a sign-off stored: an
+    ``Issue:`` / ``Reason:`` line when there is one, else the first line that
+    is not the verdict header or a labelled field; its first sentence, emails
+    removed, cut at a word to ``limit``. None when nothing usable is left."""
+    lines = []
+    for raw in str(text or "").splitlines():
+        line = re.sub(r"^[\s#>*_\-•]+", "", raw).replace("**", "").replace("__", "")
+        line = re.sub(r"^[^\w(\"'“]+", "", line).strip()  # leading emoji / marks
+        if line:
+            lines.append(line)
+    pick = None
+    for line in lines:
+        m = _REASON_LABEL.match(line)
+        if m:
+            pick = m.group(1)
+            break
+    if pick is None:
+        pick = next((l for l in lines if not _NOT_REASON.match(l)), None)
+    if not pick:
+        return None
+    pick = re.split(r"(?<=[.!?])\s+(?=[A-Z0-9\"“(])", pick.strip())[0]
+    pick = re.sub(r"\s+", " ", _EMAIL.sub("", pick)).strip(" :;,-—")
+    if len(re.findall(r"[A-Za-z]", pick)) < 3:
+        return None
+    return _cut(pick, limit)
+
+
+def flat_reason(text: Any, limit: int = FAIL_REASON_MAX) -> str | None:
+    """A reason someone gave (``--reason``) or ``one_line_reason`` found, as
+    one line: whitespace collapsed, emails removed, cut at a word. Never
+    re-parsed, so a given reason is printed as given."""
+    out = re.sub(r"\s+", " ", _EMAIL.sub("", str(text or ""))).strip(" :;,-—")
+    return _cut(out, limit) if out else None
 
 
 def scrub_emails(text: str) -> str:
     return _EMAIL.sub("(email removed)", text)
 
 
-def _links(f: dict) -> list[str]:
+def links_line(f: dict) -> str:
+    """``Jira: <comment> · Video: <video or —> · Bugs: <keys or none>``."""
     key = f["ticket_key"]
-    out = []
-    if f.get("comment_url"):
-        out.append(_link(f["comment_url"], "Jira results"))
+    jira = _link(f["comment_url"], "comment") if f.get("comment_url") else "—"
     v = f.get("video") or {}
     if v.get("url"):
-        out.append(_link(v["url"], "Walkthrough video"))
+        video = _link(v["url"], "video")
     elif v.get("attached"):
-        out.append(_link(f.get("comment_url") or jira_browse(key), "Walkthrough video (on the ticket)"))
-    bugs = [b for b in f.get("bugs") or [] if b]
-    if bugs:
-        out.append("Bugs: " + ", ".join(_link(jira_browse(b), b) for b in bugs))
-    return out
+        video = _link(f.get("comment_url") or jira_browse(key), "video")
+    else:
+        video = "—"
+    bugs = sorted({str(b) for b in f.get("bugs") or [] if b})
+    bug_text = ", ".join(_link(jira_browse(b), b) for b in bugs) if bugs else "none"
+    return f"Jira: {jira} · Video: {video} · Bugs: {bug_text}"
 
 
 def render(f: dict, *, update: bool = False, standalone: bool = False) -> str:
-    """The Slack message for one sign-off. ``update``: the short line a later
-    sign-off of a ticket already announced in the channel gets. ``standalone``
-    (an update that cannot be a thread reply): it names the ticket and title
-    itself, "Update to SK-x"."""
+    """The Slack message for one sign-off, in the one fixed format (see the
+    module docstring). ``update``: a later sign-off of a ticket already in
+    the channel; the same block with ``Update: `` in front, threaded or not
+    (``standalone`` is kept for callers and changes nothing: the block names
+    the ticket either way)."""
+    del standalone
     key = f["ticket_key"]
-    emoji, words = OUTCOMES.get(f.get("outcome"), (":grey_question:", f.get("outcome") or "signed off"))
-    key_link = f"*{_link(jira_browse(key), key)}*"
-    counts = _counts_words(f.get("counts") or {}, f.get("counts_source"))
-    links = _links(f)
-    deploy = short_deploy_note(f.get("deploy_note"))
-    if update and standalone:
-        title = f" {_esc(f['title'])}" if f.get("title") else ""
-        line = f":arrows_counterclockwise: Update to {key_link}{title}: {emoji} *{words}* · {counts}"
-        if links:
-            line += " · " + " · ".join(links)
-        if deploy:
-            line += f" · :warning: {_link_keys(deploy)}"
-        return scrub_emails(line)
+    outcome = f.get("outcome")
+    mark, words = OUTCOMES.get(outcome, ("❔", str(outcome or "Signed off")))
+    title = short_title(f.get("title"))
+    head = f"{mark} {_link(jira_browse(key), key)}"
+    if title:
+        head += f" {_esc(title)}"
+    head += f" — {words}"
     if update:
-        line = f":arrows_counterclockwise: Update: {key_link} {emoji} *{words}* · {counts}"
-        if links:
-            line += " · " + " · ".join(links)
-        if deploy:
-            line += f" · :warning: {_link_keys(deploy)}"
-        return scrub_emails(line)
-    title = f" {_esc(f['title'])}" if f.get("title") else ""
-    lines = [f"{emoji} {key_link}{title}: *{words}*", counts, tested_line(f.get("testers"))]
-    if links:
-        lines.append(" · ".join(links))
+        head = "Update: " + head
+    lines = [head]
+    if outcome in FAIL_OUTCOMES:
+        reason = flat_reason(f.get("reason"))
+        lines.append(f"Reason: {_esc(reason) if reason else NOT_RECORDED}")
+    lines += [results_line(f.get("counts")), tested_line(f), links_line(f)]
+    deploy = short_deploy_note(f.get("deploy_note"))
     if deploy:
-        lines.append(f":warning: {_link_keys(deploy)}")
+        lines.append(f"⚠️ {_link_keys(deploy)}")
     return scrub_emails("\n".join(lines))
 
 
@@ -334,6 +425,31 @@ def testers_for(results, attestation: dict | None, signer: str | None = None) ->
         seen.append(signer)
     order = {"Swarm": 0, "local runner": 1}
     return sorted(seen, key=lambda t: 3 if _is_hand(t) else order.get(t, 2))
+
+
+def tested_kinds(results, attestation: dict | None) -> list[str]:
+    """Where the verdicts (passes and fails) came from, as the Tested by line
+    says it: Swarm, the local runner, a person's marks or N2's hand-testing
+    flag (hand-tested). Old checklist marks with no actor, a router's line and
+    the signer's name say nothing about who tested and add nothing."""
+    from .uat_runs import is_swarm
+
+    out = set()
+    for r in results:
+        if getattr(r, "status", None) not in ("passed", "failed"):
+            continue
+        actor = getattr(r, "actor", None) or {}
+        source = (getattr(r, "source", None) or "").lower()
+        if actor.get("kind") == "agent":
+            if is_swarm(r):
+                out.add("Swarm")
+            elif source != "router":
+                out.add("local runner")
+        elif actor.get("kind") == "human":
+            out.add("hand-tested")
+    if attestation:
+        out.add("hand-tested")
+    return [k for k in TESTED_KINDS if k in out]
 
 
 # Display names looked up in Jira by email, per process. Only a name found is
@@ -424,16 +540,19 @@ async def facts_from_uat_run(db, run) -> dict:
         logger.warning("results message for run %s: filed bugs not read", run.id)
     key = run.ticket_key.upper()
     signer = await signer_name(db)
+    outcome = uat_outcome(review.get("next_step"))
+    verdicts = [*(r for cid, r in latest.items() if cid not in skipped),
+                *(_SkipResult(c["skipped"]) for c in view["cases"] if c.get("skipped"))]
     return {
         "ticket_key": key,
         "title": await ticket_title(db, key),
         "source": "uat_review",
         "signoff_id": f"uat_run:{run.id}",
-        "outcome": uat_outcome(review.get("next_step")),
+        "outcome": outcome,
+        "reason": uat_fail_reason(review, latest) if outcome in FAIL_OUTCOMES else None,
         "counts": view["counts"],
-        "testers": testers_for([*(r for cid, r in latest.items() if cid not in skipped),
-                                *(_SkipResult(c["skipped"]) for c in view["cases"] if c.get("skipped"))],
-                               review.get("human_tested"), signer),
+        "testers": testers_for(verdicts, review.get("human_tested"), signer),
+        "tested_by": tested_kinds(verdicts, review.get("human_tested")),
         "signed_by": signer,
         "counts_source": "bot",
         "comment_url": comment_url(key, tracker.get("comment_id")),
@@ -443,6 +562,22 @@ async def facts_from_uat_run(db, run) -> dict:
         "run_id": run.id,
         "plan_id": run.plan_id,
     }
+
+
+def uat_fail_reason(review: dict, latest: dict) -> str | None:
+    """A UAT fail back's one line: the reviewer's notes, else the first
+    failed case and what its first check said."""
+    reason = one_line_reason(review.get("notes"))
+    if reason:
+        return reason
+    for cid, r in latest.items():
+        if getattr(r, "status", None) != "failed":
+            continue
+        said = next((e.get("text") for e in (getattr(r, "evidence", None) or [])
+                     if isinstance(e, dict) and e.get("text")), None)
+        name = getattr(r, "case_title", None) or f"Case {cid}"
+        return one_line_reason(f"{name} failed: {said}" if said else f"{name} failed")
+    return None
 
 
 def deploy_line(check: dict, override: dict) -> str:
@@ -512,9 +647,10 @@ async def facts_from_checklist(db, key: str, *, source: str, outcome: str, signo
                                comment_id: Any = None, video_url: str | None = None,
                                video_attached: bool = False, deploy_note: str | None = None,
                                attestation: dict | None = None, bugs: list[str] | None = None,
-                               reported_counts: dict | None = None) -> dict:
+                               reported_counts: dict | None = None, reason: str | None = None) -> dict:
     """``reported_counts``: case counts the sign-off itself gave (pass-ticket's
-    ``--cases-passed``), used when the bot's checklist holds no verdicts."""
+    ``--cases-passed``), used when the bot's checklist holds no verdicts.
+    ``reason``: a fail back's one line, already chosen by the caller."""
     key = key.upper()
     counts, effective, plan_id = await checklist_counts(db, key)
     counts_source = "bot"
@@ -529,10 +665,12 @@ async def facts_from_checklist(db, key: str, *, source: str, outcome: str, signo
         "source": source,
         "signoff_id": signoff_id,
         "outcome": outcome,
+        "reason": flat_reason(reason) if outcome in FAIL_OUTCOMES else None,
         "counts": counts,
         "counts_source": counts_source,
         "signed_by": signer,
         "testers": testers_for(effective, attestation, signer),
+        "tested_by": tested_kinds(effective, attestation),
         "comment_url": comment_url(key, comment_id),
         "video": video,
         "bugs": sorted(set(bugs or [])),
@@ -735,9 +873,10 @@ async def message_for(db, entry: dict) -> dict:
         signer = await signer_name(db)
         if signer:
             facts = {**facts, "testers": [signer], "signed_by": signer}
-    if facts.get("outcome") == "passed" and str(entry.get("signoff_id") or "").startswith("pass_ticket:done:"):
-        # Stored before pass-ticket's Done target had its own outcome.
-        facts = {**facts, "outcome": "passed_done"}
+    m = re.match(r"pass_ticket:(\w+):", str(entry.get("signoff_id") or ""))
+    if facts.get("outcome") == "passed" and m and m.group(1) in PASS_TICKET_OUTCOMES:
+        # Stored before pass-ticket's targets had their own outcomes.
+        facts = {**facts, "outcome": PASS_TICKET_OUTCOMES[m.group(1)]}
     return {"text": render(facts, update=update, standalone=standalone),
             "update": update, "thread_ts": thread_ts}
 
@@ -881,13 +1020,16 @@ async def on_uat_posted(db, run, *, poster: SlackPoster | None = None) -> dict |
 
 async def on_workflow_signoff(db, key: str, action: str, *, comment_id: Any, video_url: str | None,
                               deploy_note: str | None, attestation: dict | None,
+                              fail_text: str | None = None,
                               poster: SlackPoster | None = None) -> dict | None:
+    """``fail_text``: the Fail back form's reason, as posted to Jira."""
     if mode() == "off" or action not in ACTION_OUTCOMES:
         return None
     sid = f"workflow:{action}:{comment_id or utcnow().strftime('%Y%m%dT%H%M%S%f')}"
     facts = await facts_from_checklist(db, key, source="workflow", outcome=ACTION_OUTCOMES[action],
                                        signoff_id=sid, comment_id=comment_id, video_url=video_url,
-                                       deploy_note=deploy_note, attestation=attestation)
+                                       deploy_note=deploy_note, attestation=attestation,
+                                       reason=one_line_reason(fail_text))
     return await record(db, facts, poster=poster)
 
 
@@ -897,8 +1039,10 @@ PASS_TICKET_OUTCOMES = {"uat": "passed_uat", "release": "passed_release", "done"
 
 async def on_pass_ticket(db, key: str, target: str, *, comment_id: Any, video_attached: bool,
                          deploy_note: str | None, attestation: dict | None,
-                         reported_counts: dict | None = None,
+                         reported_counts: dict | None = None, reason: str | None = None,
                          poster: SlackPoster | None = None) -> dict | None:
+    """``reason``: a fail back's one line (``--reason``, or the line
+    ``one_line_reason`` took from the fail note)."""
     if mode() == "off":
         return None
     outcome = PASS_TICKET_OUTCOMES.get(target) or ("failed" if "progress" in target else "passed")
@@ -906,5 +1050,5 @@ async def on_pass_ticket(db, key: str, target: str, *, comment_id: Any, video_at
     facts = await facts_from_checklist(db, key, source="pass_ticket", outcome=outcome, signoff_id=sid,
                                        comment_id=comment_id, video_attached=video_attached,
                                        deploy_note=deploy_note, attestation=attestation,
-                                       reported_counts=reported_counts)
+                                       reported_counts=reported_counts, reason=reason)
     return await record(db, facts, poster=poster)
