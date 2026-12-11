@@ -46,6 +46,10 @@ class RunRequest(BaseModel):
     use_github: bool = True
     max_model_calls: int = 60
     max_github_calls: int = 300
+    # Override settings.escaped_bug_qa_statuses / _signoff_statuses for this
+    # run (another team's workflow). Empty or omitted keeps the settings.
+    qa_statuses: list[str] | None = None
+    signoff_statuses: list[str] | None = None
 
 
 @router.get("/runs")
@@ -108,7 +112,9 @@ async def start_run(req: RunRequest):
         try:
             await escaped_bugs.run(project=project, since=req.since, until=req.until,
                                    use_model=req.use_model, use_github=req.use_github,
-                                   max_model_calls=req.max_model_calls, max_github_calls=req.max_github_calls)
+                                   max_model_calls=req.max_model_calls, max_github_calls=req.max_github_calls,
+                                   qa_statuses=req.qa_statuses or None,
+                                   signoff_statuses=req.signoff_statuses or None)
         except Exception:
             logger.exception("escaped-bug run for %s failed", project)
             raise

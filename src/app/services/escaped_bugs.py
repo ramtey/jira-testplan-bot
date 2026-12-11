@@ -485,8 +485,12 @@ def _jql_date(d: date | str) -> str:
 async def collect(*, project: str, since: date, until: date | None = None, db=None,
                   reader: JiraReader | None = None, use_model: bool = True, max_model_calls: int = 60,
                   use_github: bool = True, max_github_calls: int = 300, llm=None,
-                  gh: GitHubFiles | None = None) -> dict:
-    """Compute one run. Returns ``{"run": doc, "links": [...]}``; saves nothing."""
+                  gh: GitHubFiles | None = None, qa_statuses: list[str] | None = None,
+                  signoff_statuses: list[str] | None = None) -> dict:
+    """Compute one run. Returns ``{"run": doc, "links": [...]}``; saves nothing.
+
+    ``qa_statuses`` / ``signoff_statuses`` override the settings for this run
+    only (another team's workflow: Books' ZIP leaves QA from Testing to UAT)."""
     project = project.upper()
     reader = reader or JiraReader()
     started = datetime.now(timezone.utc)
@@ -496,8 +500,8 @@ async def collect(*, project: str, since: date, until: date | None = None, db=No
     until_dt = datetime.combine(until, datetime.max.time(), tzinfo=timezone.utc) if until else None
 
     # 1. Tickets that left QA in the window, with their sign-offs.
-    from_st = settings.escaped_bug_qa_statuses
-    to_st = settings.escaped_bug_signoff_statuses
+    from_st = list(qa_statuses or settings.escaped_bug_qa_statuses)
+    to_st = list(signoff_statuses or settings.escaped_bug_signoff_statuses)
     window = f'AFTER "{_jql_date(since)}"' + (f' BEFORE "{_jql_date(until)}"' if until else "")
     froms = " OR ".join(f'status CHANGED FROM "{s}" {window}' for s in from_st)
     issues = await reader.search(f"project = {project} AND ({froms}) ORDER BY key ASC",
@@ -536,6 +540,10 @@ async def collect(*, project: str, since: date, until: date | None = None, db=No
             excluded[key] = {**tickets.pop(key), "reason": why, "bugs_set_aside": [], "other_links": 0}
     ticket_keys = set(tickets)
     all_keys = ticket_keys | set(excluded)
+    if not tickets and not excluded:
+        # Never a silent zero: a team whose workflow names its statuses
+        # differently gets 0 here, which reads exactly like "nothing shipped".
+        notes.append(zero_signoffs_hint(project, from_st, to_st, len(issues)))
 
     # 2. Bugs filed since the window opened.
     types = ", ".join(f'"{t}"' for t in settings.escaped_bug_issue_types)
@@ -582,13 +590,13 @@ async def collect(*, project: str, since: date, until: date | None = None, db=No
             if tkey in excluded:
                 # Counted as set aside only when it would have been an escape:
                 # a confident link, filed after the handoff's first sign-off.
-                link = _make_link(bug, excluded[tkey], signals)
+                link = _make_link(bug, excluded[tkey], signals, to_st)
                 if link is not None and link["confidence"] in (eb.HIGH, eb.MEDIUM):
                     excluded[tkey]["bugs_set_aside"].append(
                         {"bug_key": bug["key"], "bug_summary": bug["summary"], "confidence": link["confidence"]})
                     set_aside_bugs.add(bug["key"])
                 continue
-            link = _make_link(bug, tickets[tkey], signals)
+            link = _make_link(bug, tickets[tkey], signals, to_st)
             if link is None:
                 before_signoff += 1
                 continue
@@ -598,7 +606,7 @@ async def collect(*, project: str, since: date, until: date | None = None, db=No
     strong_bugs = {link["bug_key"] for link in links} | set_aside_bugs
     weak_candidates = [b for b in bugs if b["key"] not in strong_bugs and b["created"] is not None]
     if gh is not None and weak_candidates:
-        links += await _weak_links(db, reader, gh, weak_candidates, tickets, unread)
+        links += await _weak_links(db, reader, gh, weak_candidates, tickets, unread, to_st)
         if gh.exhausted:
             notes.append(f"GitHub call budget ({gh.budget}) ran out; some file-overlap (possible) links "
                          "were not checked")
@@ -659,7 +667,20 @@ async def collect(*, project: str, since: date, until: date | None = None, db=No
     return {"run": run, "links": links}
 
 
-def _make_link(bug: dict, ticket: dict, signals: list[dict]) -> dict | None:
+def zero_signoffs_hint(project: str, qa_statuses: list[str], signoff_statuses: list[str],
+                       left_qa_status: int | None = None) -> str:
+    """What a run that found no signed-off ticket should say instead of "0"."""
+    seen = ("" if left_qa_status is None else
+            f" ({left_qa_status} ticket(s) left {', '.join(qa_statuses)} in the window, none of them to a sign-off status)"
+            if left_qa_status else f" (no ticket left {', '.join(qa_statuses)} in the window)")
+    return (f"0 signed-off tickets: no {project} ticket moved from {' / '.join(qa_statuses)} to "
+            f"{' / '.join(signoff_statuses)} in the window{seen}. If {project}'s workflow names these statuses "
+            "differently, rerun with --qa-status and --signoff-status (repeatable), e.g. "
+            "--qa-status Testing --signoff-status UAT --signoff-status Done (API: qa_statuses, signoff_statuses).")
+
+
+def _make_link(bug: dict, ticket: dict, signals: list[dict],
+               signoff_statuses: list[str] | None = None) -> dict | None:
     """A link, or None when the bug was filed before the ticket's first
     sign-off (QA found it, or it predates the work: not an escape)."""
     first = ticket["signoffs"][0]["at"]
@@ -667,7 +688,7 @@ def _make_link(bug: dict, ticket: dict, signals: list[dict]) -> dict | None:
         return None
     off = eb.last_signoff_before(ticket["signoffs"], bug["created"])
     status = eb.status_at(ticket["changes"], bug["created"])
-    post_qa = {s.lower() for s in settings.escaped_bug_signoff_statuses}
+    post_qa = {s.lower() for s in (signoff_statuses or settings.escaped_bug_signoff_statuses)}
     last_post = next((c["to"] for c in reversed(ticket["changes"])
                       if c["at"] <= bug["created"] and c["to"].lower() in post_qa), None)
     env, env_why = eb.found_in(f"{bug['summary']}\n{bug.get('text') or ''}", status, last_post)
@@ -713,7 +734,7 @@ async def _own_prs(db, reader: JiraReader, ticket: dict, unread: list[str]) -> l
 
 
 async def _weak_links(db, reader: JiraReader, gh: GitHubFiles, bugs: list[dict], tickets: dict,
-                      unread: list[str]) -> list[dict]:
+                      unread: list[str], signoff_statuses: list[str] | None = None) -> list[dict]:
     """Low ("possible") links: the bug's fix PR and the ticket's PR change the
     same files in the same repo, the ticket signed off before the bug was
     filed and at most ``escaped_bug_weak_window_days`` before."""
@@ -772,12 +793,19 @@ async def _weak_links(db, reader: JiraReader, gh: GitHubFiles, bugs: list[dict],
                                       f"#{tpr['number']} both change {shown}")}
                     rank = (len(both), first.timestamp())
                     if best is None or rank > best[0]:
-                        link = _make_link(bug, t, [sig])
+                        link = _make_link(bug, t, [sig], signoff_statuses)
                         if link:
                             best = (rank, link)
         if best is not None:
             out.append(best[1])
     return out
+
+
+def _statuses(run: dict) -> tuple[list[str], list[str]] | None:
+    p = run.get("params") or {}
+    if "qa_statuses" not in p:
+        return None
+    return list(p["qa_statuses"]), list(p.get("signoff_statuses") or [])
 
 
 class DegradedRun(RuntimeError):
@@ -829,6 +857,13 @@ async def run(*, project: str, since: date, until: date | None = None, persist: 
             previous = await repo.previous_run(db, {**result["run"], "created_at": result["run"]["created_at"]})
     except Exception as e:  # noqa: BLE001
         result["run"]["notes"].append(f"previous run could not be read ({type(e).__name__}); no week-over-week line")
+    if previous and _statuses(previous) not in (None, _statuses(result["run"])):
+        # A different definition of "signed off" is a different measure: a
+        # delta against it would read as a change in escapes.
+        result["run"]["notes"].append(
+            f"no comparison with run {previous.get('_id')}: it counted a different move out of QA "
+            f"({' / '.join(_statuses(previous)[0])} to {' / '.join(_statuses(previous)[1])})")
+        previous = None
     if report_dir and not report_path:
         from pathlib import Path
 

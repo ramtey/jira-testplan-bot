@@ -674,3 +674,162 @@ async def test_weekly_skips_when_a_run_was_saved_this_iso_week_and_refuses_a_deg
         await svc.run(project="SK", since=date(2026, 10, 1), db=db, reader=reader, use_model=False,
                       use_github=False, refuse_degraded=True)
     assert await db["escaped_bug_runs"].count_documents({"_id": {"$nin": ["a", "b", "c"]}}) == 0
+
+
+# --- Another team's workflow (Books' ZIP) and denials (ZIP-5138) ---------------
+
+
+ZIP_KEYS = {"ZIP-4918", "ZIP-1"}
+
+
+def test_not_introduced_by_the_tickets_prs_is_a_denial():
+    # ZIP-5138, verbatim: counted as a HIGH-confidence escape of ZIP-4918 before.
+    text = "Pre-existing gap, not introduced by ZIP-4918's PRs"
+    assert eb.key_mentions(text, ZIP_KEYS)["ZIP-4918"][0] == eb.NEGATED
+
+
+@pytest.mark.parametrize("text", [
+    "Not introduced in ZIP-1; the same screen fails on the 2.15 build.",
+    "This wasn't introduced by ZIP-1.",
+    "Not caused by ZIP-1's PRs, which only touched the header.",
+    "The bug predates ZIP-1.",
+    "It pre-dates the ZIP-1 change.",
+    "The overflow existed before ZIP-1 shipped.",
+    "Found while testing ZIP-1. It existed before that work.",
+    "Found while testing ZIP-1. Never introduced by that change, it predates it.",
+])
+def test_other_denial_phrasings_rule_the_ticket_out(text):
+    assert eb.key_mentions(text, ZIP_KEYS)["ZIP-1"][0] == eb.NEGATED
+
+
+@pytest.mark.parametrize("text", [
+    "Introduced by ZIP-1's PRs.",
+    "Regression introduced in ZIP-1.",
+    "Caused by ZIP-1's PR #12, which removed the null check.",
+    "Came in with ZIP-1.",
+    "Not new: it has been there since the SDK upgrade (ZIP-1, PR #149).",
+    "This is a regression from ZIP-1.",
+])
+def test_real_causes_stay_causal(text):
+    assert eb.key_mentions(text, ZIP_KEYS)["ZIP-1"][0] == eb.CAUSAL
+
+
+@pytest.mark.parametrize("text", [
+    # SK-3402's comment, verbatim: the build that predates the ticket passed, so it blames the ticket.
+    "Prod 1.3.13 (build 72) predates SK-1 and passed 3/3 1.3.14 build 77 has the bug.",
+    "The old build predates SK-1; the crash starts with the first build that has it.",
+    "That build predates SK-1 and is clean.",
+])
+def test_predates_with_something_else_as_subject_is_not_a_denial(text):
+    assert _kind(text) != eb.NEGATED
+
+
+def _zip_ticket(key, signoff_at, signoff_to="UAT"):
+    return {"key": key, "id": key, "fields": {"summary": f"Ticket {key}", "issuetype": {"name": "Story"},
+                                              "status": {"name": signoff_to}},
+            "changelog": {"total": 2, "histories": [
+                _history("2026-10-01T09:00:00.000+0000", "Ready To Test", "Testing"),
+                _history(signoff_at, "Testing", signoff_to)]}}
+
+
+ZIP_FLOW = {"qa_statuses": ["Testing"], "signoff_statuses": ["UAT", "Done", "Closed"]}
+
+
+@pytest.mark.asyncio
+async def test_status_overrides_count_another_teams_sign_offs_and_a_zero_is_never_silent(db):
+    reader = _FakeReader(
+        tickets=[_zip_ticket("ZIP-1", "2026-10-03T12:00:00.000+0000"),
+                 _zip_ticket("ZIP-2", "2026-10-04T12:00:00.000+0000", "Done")],
+        bugs=[_bug_issue("ZIP-9", "2026-10-07T12:00:00.000+0000", "Totals off by a cent",
+                         "Regression from ZIP-1.")])
+    # SK's statuses: no ZIP ticket ever left "In Testing", and the run says why it found none.
+    out = await svc.collect(project="ZIP", since=date(2026, 10, 1), db=db, reader=reader,
+                            use_model=False, use_github=False)
+    assert out["run"]["summary"]["signed_off_tickets"] == 0
+    hint = next(n for n in out["run"]["notes"] if n.startswith("0 signed-off tickets"))
+    assert "In Testing" in hint and "Ready for UAT" in hint and "--qa-status" in hint and "--signoff-status" in hint
+    assert "or the QA / sign-off statuses" in eb.degraded_reasons(out["run"])[0]
+
+    out = await svc.collect(project="ZIP", since=date(2026, 10, 1), db=db, reader=reader,
+                            use_model=False, use_github=False, **ZIP_FLOW)
+    run = out["run"]
+    assert run["params"]["qa_statuses"] == ["Testing"] and run["params"]["signoff_statuses"] == ["UAT", "Done", "Closed"]
+    assert run["summary"]["signed_off_tickets"] == 2 and run["summary"]["escaped_bugs"] == 1
+    assert not any(n.startswith("0 signed-off tickets") for n in run["notes"])
+    link = out["links"][0]
+    assert (link["ticket_key"], link["signoff_to"], link["found_in"]) == ("ZIP-1", "UAT", "UAT")
+    assert "(moved from Testing to UAT, Done, Closed)" in render(run, out["links"])
+    # The settings were not touched: the next run without overrides is SK's again.
+    assert settings.escaped_bug_qa_statuses == ["In Testing"]
+
+
+@pytest.mark.asyncio
+async def test_no_week_over_week_delta_against_a_run_with_other_statuses(db):
+    reader = _FakeReader(tickets=[_zip_ticket("ZIP-1", "2026-10-03T12:00:00.000+0000")], bugs=[])
+    first = await svc.run(project="ZIP", since=date(2026, 10, 1), db=db, reader=reader, use_model=False,
+                          use_github=False, **ZIP_FLOW)
+    same = await svc.run(project="ZIP", since=date(2026, 10, 1), db=db, reader=reader, use_model=False,
+                         use_github=False, **ZIP_FLOW)
+    assert "same as last run" in same["markdown"]
+    assert not any("no comparison" in n for n in same["run"]["notes"])
+    other = await svc.run(project="ZIP", since=date(2026, 10, 1), db=db, reader=reader, use_model=False,
+                          use_github=False, persist=False)
+    assert "last run" not in other["markdown"]
+    assert any(f"no comparison with run {same['run']['_id']}" in n for n in other["run"]["notes"])
+    assert first["run"]["params"]["qa_statuses"] == ["Testing"]
+
+
+@pytest.mark.asyncio
+async def test_the_api_passes_status_overrides_through(db, monkeypatch):
+    from src.app import escaped_bugs_routes, main
+    from src.app.services import escaped_bugs as service
+
+    seen = {}
+
+    async def fake_run(**kw):
+        seen.update(kw)
+
+    monkeypatch.setattr(service, "run", fake_run)
+    api = httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test")
+    r = await api.post("/escaped-bugs/runs", json={"project": "zip", "since": "2026-10-01", **ZIP_FLOW})
+    assert r.status_code == 202
+    await escaped_bug_routes_task(escaped_bugs_routes, "ZIP")
+    assert seen["qa_statuses"] == ["Testing"] and seen["signoff_statuses"] == ["UAT", "Done", "Closed"]
+    r = await api.post("/escaped-bugs/runs", json={"project": "sk", "since": "2026-10-01"})
+    await escaped_bug_routes_task(escaped_bugs_routes, "SK")
+    assert seen["qa_statuses"] is None and seen["signoff_statuses"] is None
+
+
+async def escaped_bug_routes_task(routes, project):
+    await routes._running.pop(project)
+
+
+def test_the_cli_passes_status_overrides_through(monkeypatch, tmp_path):
+    from typer.testing import CliRunner
+
+    from src.cli.main import app
+    from src.app.services import escaped_bugs as service
+
+    seen = {}
+
+    async def fake_run(**kw):
+        seen.update(kw)
+        run = {"_id": "r1", "params": {"qa_statuses": kw["qa_statuses"] or ["In Testing"],
+                                       "signoff_statuses": kw["signoff_statuses"] or ["Ready for UAT"]},
+               "summary": {"signed_off_tickets": 0, "escaped_bugs": 0, "escaped_bugs_per_ticket": None,
+                           "escape_rate_pct": None, "had_case_pct": None, "missed_pct": None, "not_run_pct": None,
+                           "gap_pct": None, "no_plan_pct": None, "median_days_to_escape": None},
+               "counts": {"excluded_handoff_tickets": 0, "bugs_set_aside": 0}, "excluded_tickets": [],
+               "notes": [service.zero_signoffs_hint("ZIP", ["In Testing"], ["Ready for UAT"], 0)]}
+        return {"run": run, "links": [], "markdown": "# x"}
+
+    monkeypatch.setattr(service, "run", fake_run)
+    res = CliRunner().invoke(app, ["escaped-bugs", "--since", "2026-10-01", "--project", "ZIP", "--no-save",
+                                   "--qa-status", "Testing", "--signoff-status", "UAT", "--signoff-status", "Done"],
+                             terminal_width=300)
+    assert res.exit_code == 0, res.output
+    assert seen["qa_statuses"] == ["Testing"] and seen["signoff_statuses"] == ["UAT", "Done"]
+    assert "signed off = moved from Testing to UAT / Done" in res.output
+    assert "0 signed-off tickets: no ZIP ticket moved from In Testing" in res.output
+    CliRunner().invoke(app, ["escaped-bugs", "--since", "2026-10-01", "--no-save"])
+    assert seen["qa_statuses"] is None and seen["signoff_statuses"] is None

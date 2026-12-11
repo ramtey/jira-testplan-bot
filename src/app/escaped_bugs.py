@@ -141,6 +141,7 @@ _STATUS_ENV = {
     "waiting on release": "staging",
     "done": "prod",
     "closed": "prod",
+    "uat": "UAT",
 }
 
 
@@ -191,13 +192,23 @@ _KEY_RE = re.compile(r"(?<![A-Za-z0-9_-])([A-Z][A-Z0-9]{0,9}-\d+)(?![\d_]|-[A-Za
 # order; the first that matches wins. Bugs here are often written with care
 # ("Found while testing SK-3039. Not caused by that change."), so a key on its
 # own says little, and a denial next to it says a lot.
+# "Predates" / "existed before" deny a ticket only when the *bug* is what came
+# first: "Prod 1.3.13 (build 72) predates SK-1323 and passed; 1.3.14 has the
+# bug" (SK-3402) blames SK-1323.
+_BUG_SUBJECT = (r"\b(?:it|this|(?:(?:the|this|that) )?(?:bug|issue|problem|gap|defect|behaviou?r|crash|error|"
+                r"glitch|overflow))")
+_BUG_PREDATES = (_BUG_SUBJECT + r" (?:(?:also|already|likely|probably) )?"
+                 r"(?:pre-?dates?|pre-?dated|exist(?:s|ed) (?:before|prior to))")
+_BUG_PREDATES_ALREADY = _BUG_SUBJECT + r" (?:has )?exist(?:s|ed) already\b"
 NEGATED, CAUSAL, FOLLOW_UP, FOUND_DURING, BARE = "negated", "causal", "follow_up", "found_during", "bare"
 _MENTION_RULES = (
     (NEGATED, re.compile(
         r"not caused by|(?:isn'?t|is not|not) a regression|isn'?t a reg|\bnot new\b|pre-?existing|"
         r"\balready (?:there|present|happen\w*|broken)\b|(?<!not )\bexisting\b|"
         r"reproduces on \S+ \S+,? before|did(?:n'?t| not) (?:touch|change|cause)|\bunrelated\b|"
-        r"not (?:related|from|due) to|not (?:from )?(?:this|that) change|\bunchanged\b|independent of", re.I)),
+        r"not (?:related|from|due) to|not (?:from )?(?:this|that) change|\bunchanged\b|independent of|"
+        r"(?:\bnot|n't|\bnever) (?:been |be )?(?:introduced|caused|brought in)\b|"
+        + _BUG_PREDATES + r"|" + _BUG_PREDATES_ALREADY, re.I)),
     (CAUSAL, re.compile(
         r"\bcause[sd]?\b|\bintroduced\b|\bregressed\b|\b(?:is|was|a) regression\b|"
         r"\bregression (?:from|by|since|caused|introduced|in [A-Z])|\bbroke(?:n)? (?:by|in|since|with|after)\b|"
@@ -214,7 +225,10 @@ _MENTION_RULES = (
 # "Already there before the keyboard-arrows work in SK-1" denies SK-1 even in a
 # sentence that also says "regression"; "it has been there since the AI SDK
 # upgrade (SK-2)" names SK-2 as the cause even after "Not new:".
-_NEAR_NEGATED = re.compile(r"(?:not caused by|\bbefore|not from|unrelated to)\b[^.;:]{0,40}$", re.I)
+_NEAR_NEGATED = re.compile(
+    r"(?:not caused by|\bbefore|not from|unrelated to|"
+    r"(?:\bnot|n't|\bnever) (?:been |be )?(?:introduced|caused|brought in) (?:by|in|with)|"
+    + _BUG_PREDATES + r")\b[^.;:]{0,40}$", re.I)
 _NEAR_CAUSAL = re.compile(
     r"(?:(?<!changed )\bsince|\bintroduced (?:by|in|with)|\bcame in with|\bcaused by|\bstarted (?:when|with|after)|"
     r"\bregression (?:from|in)|\bbroken by|\bbroke in|\bfrom the (?:change|fix) (?:in|for))\b[^.;:]{0,45}$", re.I)
@@ -549,7 +563,8 @@ def degraded_reasons(run: dict) -> list[str]:
     """
     why: list[str] = []
     if not (run.get("counts") or {}).get("tickets_signed_off"):
-        why.append("no signed-off tickets were found (Jira returned nothing for the window)")
+        why.append("no signed-off tickets were found for the window (Jira returned nothing, or the QA / "
+                   "sign-off statuses do not match this project's workflow)")
     for u in run.get("unread") or []:
         if any(m in u for m in _HEADLINE_UNREAD):
             why.append(f"could not read: {u}")

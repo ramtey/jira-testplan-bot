@@ -8,6 +8,12 @@ with it. No Jira, Slack or GitHub writes.
 
     .venv/bin/python -m src.cli.main escaped-bugs --since 2026-10-01 --project SK \\
         --out ~/uat-walkthroughs/n4-escaped-bugs/
+
+Another team's workflow: name its QA and sign-off statuses (repeatable), e.g.
+Books' ZIP (Ready To Test -> Testing -> UAT -> Done):
+
+    ... escaped-bugs --since 2026-10-01 --project ZIP --qa-status Testing \\
+        --signoff-status UAT --signoff-status Done --signoff-status Closed
 """
 
 from __future__ import annotations
@@ -44,6 +50,13 @@ def escaped_bugs(
     github: Annotated[bool, typer.Option("--github/--no-github", help="Read PR files/branches (shared token)")] = True,
     max_github_calls: Annotated[int, typer.Option("--max-github-calls")] = 300,
     save: Annotated[bool, typer.Option("--save/--no-save", help="Store the run in Mongo for trends")] = True,
+    qa_status: Annotated[Optional[list[str]], typer.Option(
+        "--qa-status", help="A QA status a ticket leaves when signed off (repeatable). "
+                            "Default: settings.escaped_bug_qa_statuses (SK: In Testing)")] = None,
+    signoff_status: Annotated[Optional[list[str]], typer.Option(
+        "--signoff-status", help="A status that counts as signed off (repeatable). Default: "
+                                 "settings.escaped_bug_signoff_statuses (SK: Ready for UAT, Ready for Release, "
+                                 "Waiting on Release, Done, Closed)")] = None,
     weekly: Annotated[bool, typer.Option(
         "--weekly", help="Scheduled mode: do nothing if a run of this window was already saved this ISO week "
                          "(read from Mongo); refuse to save a run whose headline numbers missed inputs")] = False,
@@ -74,7 +87,8 @@ def escaped_bugs(
         return None, await svc.run(project=project, since=start, until=end, persist=save, report_path=path,
                                    report_dir=folder, refuse_degraded=weekly,
                                    use_model=model, max_model_calls=max_model_calls, use_github=github,
-                                   max_github_calls=max_github_calls)
+                                   max_github_calls=max_github_calls,
+                                   qa_statuses=qa_status or None, signoff_statuses=signoff_status or None)
 
     try:
         done, result = asyncio.run(go())
@@ -89,7 +103,10 @@ def escaped_bugs(
     if path:
         Path(path).write_text(result["markdown"])
     s = result["run"]["summary"]
+    params = result["run"]["params"]
     console.print(f"[bold]Run {result['run']['_id']}[/bold] {project.upper()} since {since}")
+    console.print(f"  signed off = moved from {' / '.join(params['qa_statuses'])} to "
+                  f"{' / '.join(params['signoff_statuses'])}")
     console.print(f"  signed-off tickets {s['signed_off_tickets']} · escaped bugs {s['escaped_bugs']} · "
                   f"per ticket {s['escaped_bugs_per_ticket']} · escape rate {s['escape_rate_pct']}%")
     console.print(f"  had a case {s['had_case_pct']}% (missed {s['missed_pct']}%, not run {s['not_run_pct']}%) · "
@@ -98,4 +115,10 @@ def escaped_bugs(
     console.print(f"  handoff tickets excluded {c['excluded_handoff_tickets']} "
                   f"({c['bugs_set_aside']} bug(s) set aside): "
                   + (", ".join(t["key"] for t in result["run"]["excluded_tickets"]) or "none"))
+    if not s["signed_off_tickets"]:
+        hint = next((n for n in result["run"]["notes"] if n.startswith("0 signed-off tickets")), None)
+        hint = hint or (f"0 signed-off tickets once {c['excluded_handoff_tickets']} handoff ticket(s) were excluded"
+                        if c["excluded_handoff_tickets"] else
+                        "0 signed-off tickets; check --qa-status / --signoff-status")
+        console.print(f"[yellow]  {hint}[/yellow]")
     console.print(f"  saved: {'yes' if save else 'no'} · report: {path or '(not written; pass --out)'}")
