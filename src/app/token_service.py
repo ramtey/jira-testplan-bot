@@ -72,6 +72,11 @@ def _figma_probe_fingerprint() -> str:
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
+def _figma_token_fingerprint() -> str:
+    """A rate limit belongs to the token, whatever file the probe reads."""
+    return hashlib.sha256(f"{settings.figma_token}".encode()).hexdigest()[:16]
+
+
 def _read_figma_probe_cache() -> "TokenStatus | None":
     """The last real probe's verdict while it is still fresh, else None."""
     try:
@@ -120,6 +125,7 @@ def _write_figma_probe_cache(status: "TokenStatus") -> None:
             ttl = max(ttl, wait)
     record = {
         "fingerprint": _figma_probe_fingerprint(),
+        "token_fingerprint": _figma_token_fingerprint(),
         "checked_at": now,
         "expires_at": now + ttl,
         "retry_until": retry_until,
@@ -150,7 +156,13 @@ def figma_reads_blocked_for() -> int | None:
         cached = json.loads(FIGMA_PROBE_CACHE_PATH.read_text())
     except Exception:
         return None
-    if cached.get("fingerprint") != _figma_probe_fingerprint():
+    # Match on the token alone: changing FIGMA_HEALTHCHECK_FILE_KEY changes
+    # the probe question, not the token's rate limit. Records written before
+    # token_fingerprint existed fall back to the full fingerprint.
+    if "token_fingerprint" in cached:
+        if cached["token_fingerprint"] != _figma_token_fingerprint():
+            return None
+    elif cached.get("fingerprint") != _figma_probe_fingerprint():
         return None
     if cached.get("error_type") != TokenErrorType.RATE_LIMITED.value:
         return None
@@ -175,6 +187,7 @@ def record_figma_rate_limit(wait: int | None) -> None:
     brief = wait is not None and wait <= _FIGMA_THROTTLE_TOLERANCE_S
     record = {
         "fingerprint": _figma_probe_fingerprint(),
+        "token_fingerprint": _figma_token_fingerprint(),
         "checked_at": now,
         "expires_at": now + hold,
         "retry_until": now + hold,

@@ -245,6 +245,27 @@ class TestAFailureIsNeverNoDesign:
         assert result.reason == "rate_limited"
 
     @pytest.mark.asyncio
+    async def test_the_block_survives_a_change_of_probe_file(self, figma, monkeypatch):
+        # 2026-12-11: unsetting FIGMA_HEALTHCHECK_FILE_KEY changed the probe
+        # fingerprint and voided a still-running 4.3-day block.
+        script, calls, _ = figma
+        script["/nodes"] = _resp(429, headers={"retry-after": "372304"})
+        await FigmaClient().fetch_design(NODE_URL)
+        monkeypatch.setattr(fc.settings, "figma_healthcheck_file_key", "SOMEKEY", raising=False)
+        result = await FigmaClient().fetch_design(NODE_URL.replace("4023-1549", "7-7"))
+        assert len(calls) == 1 and result.reason == "rate_limited"
+
+    @pytest.mark.asyncio
+    async def test_a_new_token_is_not_blocked_by_the_old_ones_limit(self, figma, monkeypatch):
+        script, calls, _ = figma
+        script["/nodes"] = _resp(429, headers={"retry-after": "372304"})
+        await FigmaClient().fetch_design(NODE_URL)
+        monkeypatch.setattr(fc.settings, "figma_token", "new-token", raising=False)
+        script["/nodes"] = _resp(200, json_body=NODES_BODY)
+        result = await FigmaClient().fetch_design(NODE_URL)
+        assert len(calls) == 2 and result.context is not None
+
+    @pytest.mark.asyncio
     async def test_a_design_fetch_429_shows_on_the_health_check_without_probing(self, figma):
         script, calls, _ = figma
         script["/nodes"] = _resp(429, headers={"retry-after": "372304"})
