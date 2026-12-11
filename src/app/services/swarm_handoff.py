@@ -517,8 +517,8 @@ async def send(db, key: str, *, confirm: bool, sender: SlackSender | None = None
     if hits:
         raise _err(409, "pii_found", f"the PII scan found {len(hits)} hit(s); nothing was sent")
     guard_annotations(h)
-    busy = await qa_router.swarm_busy(db, except_key=doc["ticket_key"])
-    if busy and busy["state"] == "sent":
+    busy = await qa_router.swarm_busy(db, except_key=doc["ticket_key"], own_built_at=h.get("built_at"))
+    if busy:
         raise _err(409, "swarm_busy", f"Swarm is busy with {busy['ticket_key']} ({busy['state_words']})")
     channel = settings.swarm_slack_channel
     if not channel:

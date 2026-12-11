@@ -34,9 +34,10 @@ SWARM_LOGINS covers, that names no product in SWARM_MISSING_LOGINS. More
 than SWARM_MAX_CASES eligible cases also sends the full run to the local
 runner (both).
 
-**Swarm busy**: another ticket's handoff awaiting approval, blocked on its
-build, or sent and awaiting results, within SWARM_RESULT_WAIT_HOURS (pilot
-rule: one ticket at a time).
+**Swarm busy**: another ticket's handoff being sent or sent and awaiting
+results, within SWARM_RESULT_WAIT_HOURS, or awaiting approval, within
+SWARM_PENDING_HOLD_HOURS (pilot rule: one ticket at a time). A blocked or
+build_failed handoff never holds the slot (`slot_windows`).
 
 A small model (TEST_ROUTE_MODEL) is asked only about cases the rules cannot
 place: a case with no surface, or a web case with no repo and no product named
@@ -57,7 +58,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from motor.motor_asyncio import AsyncIOMotorDatabase
@@ -74,8 +75,18 @@ COLLECTION = "test_routes"
 LOCAL, SWARM, BOTH = "local", "swarm", "both"
 ROUTE_LABELS = {LOCAL: "Local runner", SWARM: "Swarm", BOTH: "Swarm + local runner"}
 
-# Handoff states that hold Swarm's one slot.
-BUSY_STATES = ("pending_approval", "blocked", "sending", "sent")
+
+def slot_windows() -> dict[str, int]:
+    """The one rule for what holds Swarm's one slot, in hours per handoff state
+    (n23): a handoff being sent or sent and awaiting results holds it for
+    ``SWARM_RESULT_WAIT_HOURS`` from that state; one awaiting approval for at
+    most ``SWARM_PENDING_HOLD_HOURS`` from when it was built. A ``blocked`` or
+    ``build_failed`` handoff was never sent and never holds it (SK-3325's
+    blocked handoff routed SK-3261 local for a day). The router, the Send
+    button and auto-send all ask `swarm_busy`, so they cannot disagree."""
+    sent = settings.swarm_result_wait_hours
+    return {"pending_approval": settings.swarm_pending_hold_hours, "sending": sent, "sent": sent}
+
 
 WEB, MOBILE, API, CLI, MANUAL, UNKNOWN = "web", "mobile", "api", "cli", "manual", "unknown"
 _SURFACE_PLATFORM = {"web_ui": WEB, "mobile": MOBILE, "backend_http": API, "cli": CLI,
@@ -384,21 +395,55 @@ def decide(placement: dict[str, dict], *, open_ids: list[str], excluded: dict[st
 # ---------------------------------------------------------------------------
 
 
-async def swarm_busy(db: AsyncIOMotorDatabase, *, except_key: str | None = None) -> dict | None:
-    """The other ticket holding Swarm's one slot, or None."""
-    since = utcnow() - timedelta(hours=settings.swarm_result_wait_hours)
-    query = {"handoff.state": {"$in": list(BUSY_STATES)}, "handoff.state_at": {"$gte": since}}
+def _utc(at: datetime) -> datetime:
+    return at if at.tzinfo else at.replace(tzinfo=timezone.utc)
+
+
+def _slot_start(h: dict) -> datetime:
+    """When a handoff's hold began. An unapproved one counts from its build, so
+    a failed send (sending -> pending_approval) does not restart the 4h; a
+    rebuild (recheck) does, as it is a new handoff awaiting approval."""
+    at = h.get("built_at") if h["state"] == "pending_approval" else None
+    return _utc(at or h["state_at"])
+
+
+async def swarm_busy(db: AsyncIOMotorDatabase, *, except_key: str | None = None,
+                     own_built_at: datetime | None = None) -> dict | None:
+    """The other ticket holding Swarm's one slot under `slot_windows`, or None.
+
+    ``own_built_at``: when the asking ticket's own unsent handoff was built (the
+    Send button and auto-send pass it). Another unsent handoff built later does
+    not hold the slot against it: the earlier one wins, so two unsent handoffs
+    never block each other. A pending handoff the annotation guard blocks can
+    never be sent, so like ``blocked`` it holds nothing."""
+    from .swarm_handoff import annotation_block_reason
+
+    now = utcnow()
+    windows = slot_windows()
+    query: dict[str, Any] = {"handoff.state": {"$in": list(windows)},
+                             "handoff.state_at": {"$gte": now - timedelta(hours=max(windows.values()))}}
     if except_key:
         query["ticket_key"] = {"$ne": except_key.upper()}
-    doc = await db[COLLECTION].find_one(query, sort=[("handoff.state_at", -1)])
-    if doc is None:
+    best = None
+    async for doc in db[COLLECTION].find(query):
+        h = doc["handoff"]
+        since = _slot_start(h)
+        until = since + timedelta(hours=windows[h["state"]])
+        if until <= now:
+            continue
+        if h["state"] == "pending_approval" and (
+                annotation_block_reason(h) or (own_built_at is not None and since > _utc(own_built_at))):
+            continue
+        if best is None or until > best[0]:
+            best = (until, since, doc)
+    if best is None:
         return None
-    h = doc["handoff"]
-    words = {"pending_approval": "awaiting Ram's approval", "blocked": "blocked on its build",
-             "sending": "being sent", "sent": "sent, awaiting results"}[h["state"]]
-    at = h.get("state_at")
-    when = at.strftime("%Y-%m-%d %H:%M UTC") if hasattr(at, "strftime") else str(at)
-    return {"ticket_key": doc["ticket_key"], "state": h["state"], "state_words": f"{words} since {when}"}
+    until, since, doc = best
+    state = doc["handoff"]["state"]
+    words = {"pending_approval": "awaiting Ram's approval", "sending": "being sent",
+             "sent": "sent, awaiting results"}[state]
+    return {"ticket_key": doc["ticket_key"], "state": state, "until": until,
+            "state_words": f"{words} since {since:%Y-%m-%d %H:%M} UTC; holds the slot until {until:%Y-%m-%d %H:%M} UTC"}
 
 
 async def open_cases(db, run_row, plan) -> tuple[list[dict], list[str], dict[str, str]]:

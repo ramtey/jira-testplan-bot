@@ -464,6 +464,10 @@ class Settings(BaseSettings):
     # A sent handoff counts as "Swarm busy" until results are marked received
     # or this many hours pass.
     swarm_result_wait_hours: int = 48
+    # A handoff awaiting Ram's approval holds Swarm's slot this many hours at
+    # most, so an unapproved one never blocks routing for days. Blocked and
+    # build_failed handoffs never hold it (n23; qa_router.slot_windows).
+    swarm_pending_hold_hours: int = 4
     # Where "Send to Swarm" posts: a Slack DM/channel id. Unset: the send
     # button is off and the handoff is copied by hand, then marked sent.
     swarm_slack_channel: str = ""

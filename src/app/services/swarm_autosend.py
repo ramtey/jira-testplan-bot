@@ -12,7 +12,8 @@ Gates, all required:
 * the deploy check passes: the stored gate is ``confirmed`` and a fresh read
   of the ticket's builds still confirms it;
 * at most ``SWARM_MAX_CASES`` (10) cases;
-* Swarm is not busy: no other handoff is sent and awaiting results, and the
+* Swarm is not busy: no other handoff holds its slot (``qa_router.slot_windows``,
+  the router's rule), and the
   DM's newest message carries no ⏳ without a ✅ (Swarm reacts ⏳ when it picks a
   run up and ✅ when it is done), nor does Swarm's newest message say ⏳.
 
@@ -174,11 +175,11 @@ async def prepare(db, key: str, *, slack_read: dict | None, read_builds=None) ->
     n = len(js.get("cases") or [])
     limit = settings.swarm_max_cases
     gates.append(_gate("case_limit", 0 < n <= limit, f"{n} case(s), limit {limit}"))
-    busy = await qa_router.swarm_busy(db, except_key=doc["ticket_key"])
-    sent_elsewhere = bool(busy and busy["state"] == "sent")
-    gates.append(_gate("swarm_slot", not sent_elsewhere,
-                       f"Swarm is busy with {busy['ticket_key']} ({busy['state_words']})" if sent_elsewhere
-                       else "no other handoff is awaiting Swarm's results"))
+    busy = await qa_router.swarm_busy(db, except_key=doc["ticket_key"],
+                                      own_built_at=h.get("built_at") if h.get("state") == "pending_approval" else None)
+    gates.append(_gate("swarm_slot", busy is None,
+                       f"Swarm is busy with {busy['ticket_key']} ({busy['state_words']})" if busy
+                       else "no other handoff holds Swarm's slot"))
     gates.append(slack_marker_busy(slack_read))
     messages, problem = messages_for(h) if js else ([], "no handoff JSON")
     gates.append(_gate("fits_slack", problem is None,
