@@ -16,8 +16,11 @@ set -euo pipefail
 #   3  the store answered: nothing is posted, generated or generating for this ticket
 #   4  the store could NOT be asked (bot down, 503, bad response) — fall back to
 #      the Jira comment and SAY that you did. This is never "no plan".
-#   5  PLAN PENDING: a plan is generated but not yet posted, or still generating.
-#      Wait and re-run. Never regenerate, never report "no plan".
+#   5  PLAN PENDING: a plan is generated but not yet posted, still generating, or
+#      held by the watcher for a related ticket ("held for related ticket SK-2
+#      until <time>"; it is planned with that ticket, or alone at that time or
+#      when the ticket reaches testing). Wait and re-run. Never regenerate,
+#      never report "no plan".
 
 BOT_URL="${TEST_PLAN_BOT_URL:-http://localhost:8000}"
 KEY="${1:-}"
@@ -49,6 +52,9 @@ if [[ "$COUNT" == "0" ]]; then
   PENDING=$(printf '%s' "$BODY" | jq -r '.pending.message // empty')
   if [[ -n "$PENDING" ]]; then
     echo "PLAN PENDING for $KEY: $PENDING." >&2
+    if [[ "$(printf '%s' "$BODY" | jq -r '.pending.state // empty')" == "held" ]]; then
+      echo "             The watcher is holding it on purpose, to plan it with that ticket." >&2
+    fi
     echo "             Wait a few minutes and re-run. Do not regenerate; this is not \"no plan\"." >&2
     exit 5
   fi

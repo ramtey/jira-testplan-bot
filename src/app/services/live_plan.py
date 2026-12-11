@@ -22,7 +22,9 @@ Two in one slot are a stale mark: the newer post counts, as it always did.
 ``pending`` answers the other half of SK-3416: 39 s before group plan 901
 posted, ``fetch-plan.sh`` said "NO LIVE PLAN" and a lead ordered two needless
 regenerations. A plan that is generated but not yet posted, or a generation
-still running, is "pending, wait", never "no plan".
+still running, is "pending, wait", never "no plan". So is a ticket the
+watcher is holding back for a related ticket (SK-3261, 2026-12-11: held on
+two sweeps, then reported "no plan posted, generated or generating").
 """
 
 from __future__ import annotations
@@ -39,7 +41,7 @@ from ..db import crud
 from ..db.base import utcnow
 from ..db.models.plan import GeneratedPlan
 from ..db.models.run import Run, RunStatus
-from ..repositories import plan_repository
+from ..repositories import plan_repository, related_hold_repository
 
 logger = logging.getLogger(__name__)
 
@@ -175,8 +177,9 @@ async def pending_plan(db: AsyncIOMotorDatabase, ticket_key: str, *,
     With nothing counted: the newest plan generated for any run covering the
     ticket and not posted, else a generation in flight (a watcher lease held
     on the ticket, or a run started and not finished within
-    ``GENERATION_WINDOW``). With a group plan counted: only an own plan,
-    generated after the group plan was posted, would change what counts.
+    ``GENERATION_WINDOW``), else a watcher hold for a related ticket that has
+    not expired (``state: held``). With a group plan counted: only an own
+    plan, generated after the group plan was posted, would change what counts.
     """
     key = ticket_key.upper()
     now = utcnow()
@@ -206,6 +209,41 @@ async def pending_plan(db: AsyncIOMotorDatabase, ticket_key: str, *,
             }
     if outranking is not None:
         return None
+    flight = await generation_in_flight(db, key, now=now)
+    if flight is not None:
+        return flight
+    hold = await related_hold_repository.get_active(db, ticket_key=key, now=now)
+    if hold is not None:
+        waiting = ", ".join(hold.get("waiting_for") or []) or "a related ticket"
+        until = _aware(hold.get("expires_at"))
+        return {
+            "state": "held",
+            "waiting_for": list(hold.get("waiting_for") or []),
+            "since": _aware(hold.get("since")).isoformat() if hold.get("since") else None,
+            "until": until.isoformat() if until else None,
+            "message": f"held for related ticket {waiting} until {_clock(until)}",
+        }
+    return None
+
+
+def _clock(value: datetime | None) -> str:
+    """A deadline as the people reading it would say it: server-local time."""
+    value = _aware(value)
+    if value is None:
+        return "an unknown time"
+    return value.astimezone().strftime("%Y-%m-%d %H:%M %Z").strip()
+
+
+async def generation_in_flight(db: AsyncIOMotorDatabase, ticket_key: str, *,
+                               now: datetime | None = None) -> dict | None:
+    """A plan generation running for ``ticket_key`` right now, or None.
+
+    A live watcher lease on the ticket, or a test-plan run started within
+    ``GENERATION_WINDOW`` that has no plan yet. Read by ``pending_plan`` and
+    by the watcher before it plans a ticket outside the queue.
+    """
+    key = ticket_key.upper()
+    now = now or utcnow()
     claim = await db[WATCHER_PLAN_CLAIMS].find_one({"_id": key})
     if claim and claim.get("owner") and _aware(claim.get("expires_at")) and _aware(claim["expires_at"]) > now:
         return {

@@ -128,6 +128,15 @@ def _render_auto_post(result: queue_watcher.AutoPostSweepResult, *, quiet: bool)
     # on, and a refusal is the only trace of why a ticket never ran.
     for key, route in result.routes.items():
         print(f"test route {key}: {route}")
+    # Plans for tickets that reached testing with none (a watcher hold they
+    # left mid-wait, or a queue they crossed unplanned): an unattended Opus
+    # call or a failure, so printed even when quiet. A skip repeats every
+    # sweep until the ticket ages out of the lookback, so only when not quiet.
+    for o in result.planned:
+        if quiet and o.action == "skipped":
+            continue
+        why = " — ".join(x for x in (o.reason, o.detail) if x)
+        print(f"in-testing plan {o.action} {o.ticket_key}" + (f": {why}" if why else ""))
     for key in result.uat_queued:
         print(f"uat run queued {key}")
     for key, why in result.uat_errors.items():

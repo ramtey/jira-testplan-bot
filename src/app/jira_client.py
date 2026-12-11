@@ -3563,6 +3563,45 @@ class JiraClient:
         r.raise_for_status()
         return [i.get("key", "") for i in (r.json().get("issues") or []) if i.get("key")]
 
+    async def left_status_recently(
+        self, issue_key: str, status_name: str, *, within_hours: int
+    ) -> bool:
+        """Whether `issue_key` moved out of `status_name` in the last `within_hours`.
+
+        `CHANGED FROM ... AFTER`, never `WAS ... DURING`: DURING rounds a
+        relative bound (see `search_keys_entered_status`). Raises on a failed
+        search, so a caller cannot read "could not ask" as "no".
+        """
+        if not re.match(r"^[A-Z][A-Z0-9_]*-\d+$", issue_key.upper()):
+            raise ValueError(f"Invalid Jira issue key: {issue_key}")
+        escaped = status_name.replace("\\", "\\\\").replace('"', '\\"')
+        payload = {
+            "jql": (
+                f'key = {issue_key.upper()} '
+                f'AND status CHANGED FROM "{escaped}" AFTER -{max(1, int(within_hours))}h'
+            ),
+            "fields": ["summary"],
+            "maxResults": 1,
+        }
+        url = f"{self.base_url}/rest/api/3/search/jql"
+        headers = {**self._headers(), "Content-Type": "application/json"}
+        try:
+            async with retrying_client(timeout=20) as client:
+                r = await client.post(url, headers=headers, json=payload)
+        except (httpx.ConnectError, httpx.TimeoutException) as exc:
+            raise JiraConnectionError(f"Failed to reach Jira: {exc}") from exc
+        if r.status_code == 401:
+            error_message, error_type = self._parse_auth_error(r)
+            raise JiraAuthError(error_message, status_code=401, error_type=error_type)
+        if r.status_code == 403:
+            raise JiraAuthError(
+                "Jira access forbidden. Check permissions for searching issues.",
+                status_code=403,
+                error_type="insufficient_permissions",
+            )
+        r.raise_for_status()
+        return any(i.get("key") for i in (r.json().get("issues") or []))
+
     async def _fetch_issue_base_data(self, issue_key: str) -> tuple[dict, str]:
         """
         Single Jira `/rest/api/3/issue/{key}` GET. Shared by get_issue (full,

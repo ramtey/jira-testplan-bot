@@ -43,6 +43,10 @@ BODIES = {
     "SK-4": (200, {"live_plans": [_plan(903), _plan(904)], "counted_plan_id": None, "counted_role": None,
                    "ambiguous_plan_ids": [903, 904], "pending": None}),
     "SK-5": (503, {"detail": "store unavailable"}),
+    # SK-3261: held by the watcher for a related ticket. Was exit 3, "no plan".
+    "SK-6": (200, {"live_plans": [], "counted_plan_id": None, "counted_role": None, "ambiguous_plan_ids": [],
+                   "pending": {"state": "held", "waiting_for": ["SK-7"], "until": "2026-12-11T21:19:00+00:00",
+                               "message": "held for related ticket SK-7 until 2026-12-11 13:19 PST"}}),
 }
 
 
@@ -104,6 +108,15 @@ def test_exit_codes(bot_url, key, code, says):
     r = _fetch(bot_url, key)
     assert r.returncode == code, (r.stdout, r.stderr)
     assert says in r.stderr
+
+
+@needs_tools
+def test_a_held_ticket_is_pending_with_its_reason_not_no_plan(bot_url):
+    r = _fetch(bot_url, "SK-6")
+    assert r.returncode == 5, (r.stdout, r.stderr)
+    assert "PLAN PENDING for SK-6: held for related ticket SK-7 until 2026-12-11 13:19 PST." in r.stderr
+    assert "holding it on purpose" in r.stderr
+    assert "NO LIVE PLAN" not in r.stderr
 
 
 @needs_tools

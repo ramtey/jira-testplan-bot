@@ -69,11 +69,12 @@ from ..models import GenerateTestPlanRequest, TicketInput
 from ..repositories import (
     plan_repository,
     ticket_hold_repository,
+    related_hold_repository,
     ticket_lease_repository,
     watcher_heartbeat_repository,
 )
 from ..source_grounding import PR_STATE_MERGED, classify_pr_state
-from . import auto_post, integ_waits, plan_service, related_tickets
+from . import auto_post, integ_waits, live_plan, plan_service, related_tickets
 
 logger = logging.getLogger(__name__)
 
@@ -101,8 +102,13 @@ SKIP_CAP_REACHED = "cycle_cap_reached"
 SKIP_GITHUB_UNREADABLE = "github_unreadable"
 # Held for a sibling its merged PR names that has not reached the queue yet,
 # so the two are planned together (`_hold_for_pending_siblings`). Bounded by
-# WATCH_GROUP_WAIT_MINUTES; nothing is recorded, so the next sweep re-checks.
+# WATCH_GROUP_WAIT_MINUTES. Recorded (`related_hold_repository`) since
+# 2026-12-11: SK-3261 left the queue mid-hold for In Testing and, with nothing
+# recorded, no sweep looked at it again. `_plan_stranded` plans such tickets.
 SKIP_AWAITING_RELATED = "awaiting_related"
+# Hold records outlive their hold as evidence for the In Testing sweep; this
+# drops the ones nothing will act on (longer than any auto-post lookback).
+RELATED_HOLD_PURGE_DAYS = 7
 
 
 @dataclass
@@ -359,51 +365,11 @@ async def sweep_once(
             )
             continue
 
-        # Screening reads the database, so it fails when the database is
-        # briefly unreachable. Catching it per ticket rather than letting it
-        # escape is the difference between losing one ticket and losing the
-        # sweep: on 2026-09-15 four consecutive sweeps died here on an Atlas
-        # ServerSelectionTimeoutError raised for SK-2342, and SK-2246 — queued
-        # behind it and perfectly healthy — was never even looked at.
-        try:
-            skip = await _screen(ticket_key)
-        except Exception as e:
-            result.outcomes.append(
-                TicketOutcome(ticket_key, "failed", "screen_failed", str(e))
-            )
-            logger.exception("watcher: screening failed for %s", ticket_key)
-            continue
-        if skip:
-            result.outcomes.append(TicketOutcome(ticket_key, "skipped", skip))
-            continue
-
-        try:
-            issue = await jira.get_issue(ticket_key)
-        except Exception as e:
-            result.outcomes.append(
-                TicketOutcome(ticket_key, "failed", "fetch_failed", str(e))
-            )
-            logger.exception("watcher: fetch failed for %s", ticket_key)
-            continue
-
-        serialized = plan_service.serialize_issue(issue)
-        payload = plan_service.prompt_payload(serialized)
-
-        if settings.watch_require_merged_pr and not _has_merged_pr(payload):
-            result.outcomes.append(
-                TicketOutcome(ticket_key, "skipped", SKIP_NO_MERGED_PR)
-            )
-            continue
-
-        # Checked here, not left to the generator, so an epic sitting in the
-        # queue is never pulled into a group and fails the whole group's run.
-        if payload.get("issue_type") in NON_TESTABLE_ISSUE_TYPES:
-            result.outcomes.append(
-                TicketOutcome(ticket_key, "skipped", SKIP_NON_TESTABLE)
-            )
-            continue
-
-        candidates.append(_Candidate(ticket_key, payload, serialized))
+        got = await _candidate_for(ticket_key, jira=jira)
+        if isinstance(got, TicketOutcome):
+            result.outcomes.append(got)
+        else:
+            candidates.append(got)
 
     by_key = {c.key.upper(): c for c in candidates}
     if grouping:
@@ -415,7 +381,7 @@ async def sweep_once(
         )
         groups = await _hold_for_pending_siblings(
             groups, by_key, queue=queue, projects=projects,
-            status_name=status_name, jira=jira, result=result,
+            status_name=status_name, jira=jira, result=result, dry_run=dry_run,
         )
     else:
         groups = [related_tickets.TicketGroup([c.key.upper()]) for c in candidates]
@@ -436,6 +402,46 @@ async def sweep_once(
     if not dry_run:
         alert_no_pr_tickets(result)
     return result
+
+
+async def _candidate_for(ticket_key: str, *, jira: JiraClient) -> _Candidate | TicketOutcome:
+    """Every per-ticket guard, cheapest first: the ticket to plan, or why not.
+
+    Shared by the queue sweep and the In Testing sweep's stranded tickets
+    (`_plan_stranded`), so a ticket planned from either passed the same checks.
+    """
+    # Screening reads the database, so it fails when the database is
+    # briefly unreachable. Catching it per ticket rather than letting it
+    # escape is the difference between losing one ticket and losing the
+    # sweep: on 2026-09-15 four consecutive sweeps died here on an Atlas
+    # ServerSelectionTimeoutError raised for SK-2342, and SK-2246 — queued
+    # behind it and perfectly healthy — was never even looked at.
+    try:
+        skip = await _screen(ticket_key)
+    except Exception as e:
+        logger.exception("watcher: screening failed for %s", ticket_key)
+        return TicketOutcome(ticket_key, "failed", "screen_failed", str(e))
+    if skip:
+        return TicketOutcome(ticket_key, "skipped", skip)
+
+    try:
+        issue = await jira.get_issue(ticket_key)
+    except Exception as e:
+        logger.exception("watcher: fetch failed for %s", ticket_key)
+        return TicketOutcome(ticket_key, "failed", "fetch_failed", str(e))
+
+    serialized = plan_service.serialize_issue(issue)
+    payload = plan_service.prompt_payload(serialized)
+
+    if settings.watch_require_merged_pr and not _has_merged_pr(payload):
+        return TicketOutcome(ticket_key, "skipped", SKIP_NO_MERGED_PR)
+
+    # Checked here, not left to the generator, so an epic sitting in the
+    # queue is never pulled into a group and fails the whole group's run.
+    if payload.get("issue_type") in NON_TESTABLE_ISSUE_TYPES:
+        return TicketOutcome(ticket_key, "skipped", SKIP_NON_TESTABLE)
+
+    return _Candidate(ticket_key, payload, serialized)
 
 
 async def _plan_group(
@@ -484,8 +490,12 @@ async def _plan_group(
 
             started = not dry_run
             if group.is_group:
-                return await _generate_group(group, members, result, dry_run=dry_run)
-            return await _generate_one(members[0], result, dry_run=dry_run, group=group)
+                made = await _generate_group(group, members, result, dry_run=dry_run)
+            else:
+                made = await _generate_one(members[0], result, dry_run=dry_run, group=group)
+            if made and not dry_run:
+                await _release_holds(keys)
+            return made
     except asyncio.CancelledError:
         # A request may still be in flight. Leave recovery to expiry.
         keep_lease = started
@@ -662,6 +672,7 @@ async def _hold_for_pending_siblings(
     status_name: str,
     jira: JiraClient,
     result: SweepResult,
+    dry_run: bool = False,
 ) -> list[related_tickets.TicketGroup]:
     """Hold back groups whose merged PR names a ticket that is still on its way.
 
@@ -675,10 +686,20 @@ async def _hold_for_pending_siblings(
 
     Never waits on an error: a sibling whose status cannot be read, or a
     queue-entry time that cannot be read, plans now, as before this existed.
+
+    Each hold is recorded (`related_hold_repository`) and the record cleared
+    when the group is planned or stops waiting, so a ticket that leaves the
+    queue mid-hold is still known to be held: `live_plan` reports it as
+    pending, and the In Testing sweep plans it (`_plan_stranded`). A sibling
+    that did exactly that (held, then moved to testing unplanned) is waited
+    for too: the In Testing sweep later in this same cycle plans the two
+    together, where planning this group now would leave it a plan of its own.
     """
     wait = settings.watch_group_wait_minutes
     if wait <= 0:
         return groups
+    if not dry_run:
+        await _purge_stale_holds()
     in_queue = {k.upper() for k in queue}
     recent: set[str] | None = None
     kept: list[related_tickets.TicketGroup] = []
@@ -688,6 +709,7 @@ async def _hold_for_pending_siblings(
             siblings |= related_tickets.mentioned_keys(k, by_key[k].view, projects)
         siblings -= in_queue
         pending: list[str] = []
+        waiting_for: list[str] = []
         for sib in sorted(siblings):
             try:
                 if await plan_repository.has_successful_test_plan(get_db(), ticket_key=sib):
@@ -699,13 +721,22 @@ async def _hold_for_pending_siblings(
                 continue
             if _is_on_its_way(name, category, status_name):
                 pending.append(f"{sib} ({name})")
+                waiting_for.append(sib)
+            elif await _is_stranded_hold(sib, name):
+                pending.append(f"{sib} ({name}; held, then moved on before it was planned: "
+                               f"the {name} sweep plans the two together)")
+                waiting_for.append(sib)
         if not pending:
             kept.append(group)
+            if not dry_run:
+                await _release_holds(group.keys)
             continue
         if recent is None:
             recent = await _recently_queued(projects, status_name, wait, jira=jira)
         if not any(k in recent for k in group.keys):
             kept.append(group)
+            if not dry_run:
+                await _release_holds(group.keys)
             continue
         detail = (
             f"waiting for {', '.join(pending)}, named by the same merged PR, so they are "
@@ -713,7 +744,52 @@ async def _hold_for_pending_siblings(
         )
         for k in group.keys:
             result.outcomes.append(TicketOutcome(by_key[k].key, "skipped", SKIP_AWAITING_RELATED, detail))
+        if not dry_run:
+            await _record_hold(group.keys, waiting_for, wait)
     return kept
+
+
+async def _record_hold(keys: list[str], waiting_for: list[str], wait: int) -> None:
+    """Record a hold on every member. Never raises: the hold itself stands,
+    and an unrecorded one is the pre-2026-12-11 behaviour, logged."""
+    for key in keys:
+        try:
+            await related_hold_repository.record(
+                get_db(), ticket_key=key, waiting_for=waiting_for, group_keys=list(keys),
+                wait_minutes=wait,
+            )
+        except Exception:
+            logger.warning("watcher: could not record the hold on %s; if it leaves the queue "
+                           "before it is planned, only the In Testing sweep's own check finds it",
+                           key, exc_info=True)
+
+
+async def _release_holds(keys) -> None:
+    """Clear the hold records of `keys` (planned, or no longer waiting). Never raises."""
+    try:
+        await related_hold_repository.clear(get_db(), ticket_keys=list(keys))
+    except Exception:
+        logger.warning("watcher: could not clear the hold records of %s", list(keys), exc_info=True)
+
+
+async def _purge_stale_holds() -> None:
+    try:
+        await related_hold_repository.purge_older_than(get_db(), days=RELATED_HOLD_PURGE_DAYS)
+    except Exception:
+        logger.warning("watcher: could not purge old hold records", exc_info=True)
+
+
+async def _is_stranded_hold(key: str, status: str | None) -> bool:
+    """A ticket the watcher held that has since moved into testing without a
+    plan: `_plan_stranded` plans it on this cycle's In Testing sweep."""
+    testing = (settings.auto_post_status or "").strip().lower()
+    if not testing or (status or "").strip().lower() != testing:
+        return False
+    try:
+        return await related_hold_repository.get(get_db(), ticket_key=key) is not None
+    except Exception:
+        logger.warning("watcher: could not read the hold record of %s", key, exc_info=True)
+        return False
 
 
 def _is_on_its_way(name: str | None, category: str | None, queue_status: str) -> bool:
@@ -853,6 +929,9 @@ class AutoPostSweepResult:
     uat_errors: dict[str, str] = field(default_factory=dict)
     # Routes decided this sweep (qa_router): key -> "route (rule: reason)".
     routes: dict[str, str] = field(default_factory=dict)
+    # Tickets that reached testing with no plan and that the watcher should
+    # have planned (`_plan_stranded`): what generating them did, or why not.
+    planned: list[TicketOutcome] = field(default_factory=list)
 
 
 async def sweep_auto_post(
@@ -867,6 +946,10 @@ async def sweep_auto_post(
     entered one within `auto_post_lookback_hours` are considered — see
     `JiraClient.search_keys_entered_status`. UAT runs queue only for
     `auto_post_status`: a ticket still in the queue is not being tested yet.
+
+    A ticket in `auto_post_status` with no plan to post, that the watcher
+    held for a related ticket or that went through the queue without a plan
+    ever being attempted, gets one here (`_plan_stranded`), then posted.
     """
     result = AutoPostSweepResult()
     statuses = auto_post.posting_statuses()
@@ -902,15 +985,27 @@ async def sweep_auto_post(
     # changed between the two searches.
     seen: set[str] = set()
     result.scanned = len(found)
+    stranded_budget = settings.watch_max_per_cycle
     for key, status_name in found:
         if key in seen:
             continue
         seen.add(key)
-        result.outcomes.append(
-            await auto_post.auto_post_own_plan(
-                jira, key, dry_run=dry_run, trigger=auto_post.TRIGGER_SWEEP
-            )
+        outcome = await auto_post.auto_post_own_plan(
+            jira, key, dry_run=dry_run, trigger=auto_post.TRIGGER_SWEEP
         )
+        if (outcome.action == auto_post.SKIPPED and outcome.reason == auto_post.SKIP_NO_OWN_PLAN
+                and status_name == testing):
+            if stranded_budget > 0:
+                planned, posted = await _plan_stranded(
+                    jira, key, projects=projects, dry_run=dry_run
+                )
+                result.planned.extend(planned)
+                if any(o.action == "generated" for o in planned):
+                    stranded_budget -= 1
+                outcome = posted or outcome
+            else:
+                result.planned.append(TicketOutcome(key, "skipped", SKIP_CAP_REACHED))
+        result.outcomes.append(outcome)
         db = integ_waits.current_db()
         if not dry_run and status_name == testing and db is not None:
             # When a person can start testing: the start of any integ wait.
@@ -920,6 +1015,126 @@ async def sweep_auto_post(
         if settings.uat_auto_queue and not dry_run and status_name == testing:
             await _queue_uat_run(key, status_name, result)
     return result
+
+
+async def _plan_stranded(
+    jira: JiraClient, key: str, *, projects: list[str], dry_run: bool
+) -> tuple[list[TicketOutcome], auto_post.AutoPostOutcome | None]:
+    """Plan a ticket that reached testing with no plan, if the watcher owed it one.
+
+    Owed means either the watcher held it for a related ticket (a hold record,
+    expired or not: SK-3261 was held at 12:19 and 12:26 and moved to In
+    Testing at 12:31, leaving the queue and every later sweep behind), or it
+    left the queue within the auto-post lookback with no generation of any
+    kind ever attempted. Anything else with no plan (a person chose not to
+    plan it, a failed attempt still cooling down) is left alone: this spends
+    an Opus call with nobody watching, so it needs positive evidence.
+
+    The plan is made the way the queue sweep makes one: the same guards
+    (`_candidate_for`), the same lease and re-screen (`_plan_group`, so a
+    concurrent watcher or a second sweep cannot generate it twice), and a
+    generation already in flight anywhere (`live_plan.generation_in_flight`)
+    is waited for. A sibling named by its PR that has since reached the queue
+    or testing unplanned is planned with it, by `related_tickets`' rules; one
+    still on its way is not waited for, because a tester is waiting now. The
+    new plan is then posted through `auto_post_own_plan`, with its refusals.
+
+    Returns the generation outcomes and the post's outcome (None when nothing
+    was generated). Never raises.
+    """
+    try:
+        why = await _stranded_reason(jira, key)
+    except Exception as e:
+        logger.warning("watcher: could not tell whether %s was owed a plan", key, exc_info=True)
+        return [TicketOutcome(key, "failed", "stranded_check_failed", f"{type(e).__name__}: {e}")], None
+    if why is None:
+        return [], None
+    try:
+        flight = await live_plan.generation_in_flight(get_db(), key)
+    except Exception as e:
+        logger.warning("watcher: could not check %s for a generation in flight", key, exc_info=True)
+        return [TicketOutcome(key, "failed", "stranded_check_failed", f"{type(e).__name__}: {e}")], None
+    if flight is not None:
+        return [TicketOutcome(key, "skipped", SKIP_PLAN_IN_PROGRESS, flight["message"])], None
+
+    got = await _candidate_for(key, jira=jira)
+    if isinstance(got, TicketOutcome):
+        if got.reason == SKIP_ALREADY_PLANNED and not dry_run:
+            await _release_holds([key])
+        got.detail = "; ".join(x for x in (got.detail, why) if x)
+        return [got], None
+    members = {key: got}
+    if settings.watch_group_related:
+        members.update(await _stranded_siblings(got, jira=jira, projects=projects))
+    group = related_tickets.TicketGroup([key])
+    if len(members) > 1:
+        groups = related_tickets.group_related(
+            list(members),
+            {k: c.view for k, c in members.items()},
+            signals=related_tickets.parse_signals(settings.watch_group_signals),
+            max_size=max(1, settings.watch_group_max_tickets),
+        )
+        group = next(g for g in groups if key in g.keys)
+
+    sweep = SweepResult()
+    made = await _plan_group(group, [members[k] for k in group.keys], sweep, dry_run=dry_run)
+    for o in sweep.outcomes:
+        o.detail = "; ".join(x for x in (o.detail, why) if x)
+    if not made or dry_run:
+        return sweep.outcomes, None
+    return sweep.outcomes, await auto_post.auto_post_own_plan(
+        jira, key, trigger=auto_post.TRIGGER_SWEEP
+    )
+
+
+async def _stranded_reason(jira: JiraClient, key: str) -> str | None:
+    """Why the watcher owes `key` a plan, or None. Raises when it cannot tell."""
+    db = get_db()
+    hold = await related_hold_repository.get(db, ticket_key=key)
+    if hold is not None:
+        waiting = ", ".join(hold.get("waiting_for") or []) or "a related ticket"
+        return (f"the watcher held it for {waiting} and it moved to "
+                f"{settings.auto_post_status} before it was planned")
+    queue = (settings.watch_status or "").strip()
+    if not queue:
+        return None
+    if await plan_repository.find_last_test_plan_attempt_at(db, ticket_key=key) is not None:
+        return None
+    hours = watch_schedule.lookback_hours(settings.auto_post_lookback_hours)
+    if await jira.left_status_recently(key, queue, within_hours=hours):
+        return f"it left {queue} within {hours} h with no plan ever attempted"
+    return None
+
+
+async def _stranded_siblings(
+    c: _Candidate, *, jira: JiraClient, projects: list[str]
+) -> dict[str, _Candidate]:
+    """Tickets its PR names (or its hold waited for) that are in the queue or
+    testing with no plan and pass every guard: planned with it. Never raises."""
+    keys = related_tickets.mentioned_keys(c.key, c.view, projects)
+    try:
+        hold = await related_hold_repository.get(get_db(), ticket_key=c.key)
+    except Exception:
+        hold = None
+    if hold:
+        keys |= {str(k).upper() for k in (hold.get("waiting_for") or []) + (hold.get("group_keys") or [])}
+    keys.discard(c.key.upper())
+    here = {s.lower() for s in (settings.watch_status, *auto_post.posting_statuses()) if s}
+    found: dict[str, _Candidate] = {}
+    for sib in sorted(keys):
+        try:
+            if await plan_repository.has_successful_test_plan(get_db(), ticket_key=sib):
+                continue
+            name, category = await jira.get_issue_status_detail(sib)
+        except Exception:
+            logger.warning("watcher: could not read %s, related to %s", sib, c.key, exc_info=True)
+            continue
+        if (category or "").lower() == "done" or (name or "").strip().lower() not in here:
+            continue
+        got = await _candidate_for(sib, jira=jira)
+        if isinstance(got, _Candidate):
+            found[sib] = got
+    return found
 
 
 async def _queue_uat_run(key: str, status_name: str, result: AutoPostSweepResult) -> None:
@@ -967,9 +1182,11 @@ async def record_heartbeat(
             get_db(),
             interval_seconds=interval_seconds,
             queue_error="; ".join(errors) or None,
-            generated=len(result.generated),
+            generated=len(result.generated)
+            + sum(1 for o in posted.planned if o.action == "generated"),
             posted=sum(1 for o in posted.outcomes if o.action == auto_post.POSTED),
             failed=len(result.failed)
+            + sum(1 for o in posted.planned if o.action == "failed")
             + sum(1 for o in posted.outcomes if o.action == auto_post.FAILED),
         )
     except Exception:
