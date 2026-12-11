@@ -119,7 +119,7 @@ def find(els: list[dict], *, text: str | None = None, of_kind: str | None = None
     return None
 
 
-def home(els: list[dict]) -> dict | None:
+def at_home(els: list[dict]) -> dict | None:
     """The signed-in home: any configured marker, as an accessibility id or a label."""
     for m in HOME_MARKERS:
         hit = find(els, uid=m) or find(els, text=m)
@@ -209,7 +209,7 @@ def main() -> None:
     subprocess.run(["xcrun", "simctl", "launch", udid, bundle], capture_output=True, text=True, timeout=60)
 
     def home_or_login(els):
-        if home(els):
+        if at_home(els):
             return "home"
         if login_button(els):
             return "login"
@@ -269,7 +269,7 @@ def main() -> None:
         if d:
             tap(udid, d)
             return None
-        return home(e)
+        return at_home(e)
 
     els, home = wait_for(udid, landed, 60, step=2)
     if not home:

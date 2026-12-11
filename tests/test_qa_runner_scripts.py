@@ -228,3 +228,32 @@ def test_install_names_a_missing_key(tmp_path):
     r = subprocess.run(["bash", str(AGENT / "install.sh")], capture_output=True, text=True, timeout=60, env=env)
     assert r.returncode != 0 and "QA_RUNNER_JIRA_SITE" in r.stderr
     assert not (tmp_path / "agents/qa-runner.md").exists()
+
+
+def _fake_sim(tmp_path: Path, udid: str, screen: list[dict]) -> dict:
+    """PATH with stand-in `xcrun` and `idb` that show one fixed screen."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "xcrun").write_text(f"#!/bin/sh\necho '    iPhone ({udid}) (Booted)'\n")
+    (tmp_path / "screen.json").write_text(json.dumps(screen))
+    (bin_dir / "idb").write_text(f"#!/bin/sh\n[ \"$1 $2\" = 'ui describe-all' ] && cat '{tmp_path}/screen.json'\nexit 0\n")
+    for f in bin_dir.iterdir():
+        f.chmod(0o755)
+    return {"PATH": f"{bin_dir}:{os.environ['PATH']}", "HOME": str(tmp_path)}
+
+
+@pytest.mark.parametrize("screen, code, says", [
+    ([{"type": "Button", "AXLabel": "side menu", "frame": {}}], 0, "ok: already signed in"),
+    ([{"type": "Button", "AXUniqueId": "home_root", "frame": {}}], 0, "ok: already signed in"),
+    ([{"type": "Button", "AXLabel": "Create Account", "frame": {}}, {"type": "Button", "AXLabel": "", "frame": {}}],
+     5, "needs sign-in"),
+])
+def test_sim_signin_probe_reads_the_configured_markers(tmp_path, screen, code, says):
+    udid = "00000000-0000-0000-0000-000000000001"
+    env = {**_fake_sim(tmp_path, udid, screen), "QA_RUNNER_IOS_HOME_MARKERS": "home_root,side menu",
+           "QA_RUNNER_IOS_LOGIN_ANCHOR": "Create Account"}
+    import sys
+    r = subprocess.run([sys.executable, "-I", str(SCRIPTS / "sim_signin.py"), "probe", udid, "com.example.app"],
+                       capture_output=True, text=True, timeout=60, env=env)
+    assert (r.returncode, r.stderr) == (code, "")
+    assert says in r.stdout
