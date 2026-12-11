@@ -37,6 +37,8 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import TextContent, Tool
 
+from .redact import redact
+
 app = Server("testplan-uat")
 
 _SECRET_HEADERS = {"authorization", "cookie", "set-cookie", "x-api-key", "proxy-authorization"}
@@ -71,7 +73,8 @@ def _append(evidence_dir: str, entry: dict) -> None:
     path = spool_path(evidence_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a") as f:
-        f.write(json.dumps(entry) + "\n")
+        # Evidence on disk never holds a credential (signed URLs, tokens).
+        f.write(json.dumps(redact(entry)) + "\n")
         f.flush()
         os.fsync(f.fileno())
 
@@ -336,6 +339,8 @@ async def _record(env: dict, args: dict) -> dict:
     payload = {k: args.get(k) for k in ("case_id", "status", "not_run", "flaky", "attempts",
                                         "started_at", "finished_at", "observed_environment", "observed_build", "failure_group") if args.get(k) is not None}
     payload["evidence"] = args.get("evidence") or []
+    # Redact before the spool and the send, so both carry the same masked text.
+    payload = redact(payload)
     payload["client_id"] = str(uuid.uuid4())
     entry = {"type": "result", "client_id": payload["client_id"], "payload": payload, "at": _now()}
     _append(env["evidence"], entry)
@@ -424,9 +429,9 @@ async def _http(env: dict, args: dict) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     n = len(list(out_dir.glob("*.json"))) + 1
     ref = out_dir / f"{n:03d}-{label}.json"
-    ref.write_text(json.dumps({"at": started, "request": {"method": method, "url": url,
-                                                          "headers": _redact(headers), "body": body},
-                               "response": response}, indent=1))
+    ref.write_text(json.dumps(redact({"at": started, "request": {"method": method, "url": url,
+                                                                 "headers": _redact(headers), "body": body},
+                                      "response": response}), indent=1))
     return {"ref": str(ref), **response}
 
 

@@ -1,0 +1,8 @@
+# gitleaks settings: the default rules, plus files whose "secrets" are
+# synthetic by design.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Synthetic redaction test vectors (signed URLs, tokens, a fake JWT) that the redactor must mask"
+paths = ['''tests/fixtures/evidence_redaction_cases\.json''']

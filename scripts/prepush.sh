@@ -38,6 +38,13 @@ git archive "$revision" | tar -xf - -C "$scratch/checkout"
 cd "$scratch/checkout"
 
 echo "Pre-push checks for ${revision:0:12}"
+# The qa-runner scripts run unattended under launchd; lint every one.
+if command -v shellcheck >/dev/null; then
+    find agents -name '*.sh' -print0 | xargs -0 shellcheck -x -P SCRIPTDIR
+else
+    echo 'shellcheck is not installed (brew install shellcheck); the qa-runner scripts were not linted.' >&2
+    exit 1
+fi
 # The snapshot excludes local .env and untracked fixtures. Keep any exported
 # settings and user config out of the test processes as well.
 env -i PATH="$PATH" HOME="$scratch/home" TZ=UTC "$python" -m pytest -q

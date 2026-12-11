@@ -16,6 +16,9 @@ jobs:
         with:
           enable-cache: true
       - run: uv sync --frozen
+      # The qa-runner scripts (agents/qa-runner) run unattended; shellcheck,
+      # bash, jq and node come with the runner image.
+      - run: find agents -name '*.sh' -print0 | xargs -0 shellcheck -x -P SCRIPTDIR
       - run: uv run pytest -q
 
   frontend:
