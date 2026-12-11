@@ -13,7 +13,12 @@ by profile name::
                 "agent": "qa-runner", "cwd": "/abs/path/to/mobile-app",
                 "settings": "/abs/path/to/allowlist.json",
                 "context": {"simulator_udid": "..."},
-                "http_allowed_hosts": ["api.integ.example.com"]}}
+                "http_allowed_hosts": ["api.integ.example.com"],
+                "http_allowed_methods": ["GET", "HEAD"]}}
+
+``http_allowed_methods`` is optional; unset means any method. A read-only
+profile lists GET and HEAD, and ``http_request`` refuses anything else before
+sending it.
 
 A case's ``surface`` decides which profile runs it; the repos it exercises
 (``build_targets.targets_for_case``) decide whether it can run yet.

@@ -33,6 +33,7 @@ from ...uat_mcp import server as uat_mcp
 console = Console()
 
 MCP_NAME = "testplan-uat"
+HTTP_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
 
 
 def _api() -> str:
@@ -95,6 +96,10 @@ def build_prompt(run: dict, leg: str, profile: dict) -> str:
     ]
     for k, v in (profile.get("context") or {}).items():
         lines.append(f"{k}: {v}")
+    if profile.get("http_allowed_methods"):
+        methods = ", ".join(m.upper() for m in profile["http_allowed_methods"])
+        lines.append(f"http_allowed_methods: {methods} (read-only leg: a case that needs any other "
+                     "method is not_run permission_denied, and nothing else may write to the environment)")
     lines += [
         "",
         f"Your run, cases and build answers come from the {MCP_NAME} tools, not from the tracker:",
@@ -141,6 +146,13 @@ def _check_profile(name: str, profile: dict) -> str | None:
         return f"profile {name}: cwd {profile['cwd']} does not exist"
     if not Path(os.path.expanduser(profile["settings"])).is_file():
         return f"profile {name}: settings {profile['settings']} does not exist"
+    methods = profile.get("http_allowed_methods")
+    if methods is not None:
+        bad = [m for m in methods if not isinstance(m, str) or m.upper() not in HTTP_METHODS]
+        if bad or not methods:
+            # An empty list would mean "any method" downstream: the opposite of
+            # what someone writing the key meant.
+            return f"profile {name}: http_allowed_methods must list methods from {', '.join(sorted(HTTP_METHODS))}"
     return None
 
 
@@ -151,7 +163,8 @@ def run_leg(run: dict, leg: str, profile: dict, *, wall_clock_min: int, budget_u
     evidence.mkdir(parents=True, exist_ok=True)
     env_vars = {"TESTPLAN_API_URL": _api(), "UAT_RUN_ID": str(run["run_id"]), "UAT_LEG": leg,
                 "UAT_EVIDENCE_DIR": str(evidence),
-                "UAT_HTTP_ALLOWED_HOSTS": ",".join(profile.get("http_allowed_hosts") or [])}
+                "UAT_HTTP_ALLOWED_HOSTS": ",".join(profile.get("http_allowed_hosts") or []),
+                "UAT_HTTP_ALLOWED_METHODS": ",".join(m.upper() for m in profile.get("http_allowed_methods") or [])}
     mcp_config = evidence / f"mcp-{leg}.json"
     mcp_config.write_text(json.dumps({"mcpServers": {MCP_NAME: {
         "command": _mcp_command(), "args": [], "env": env_vars}}}, indent=1))

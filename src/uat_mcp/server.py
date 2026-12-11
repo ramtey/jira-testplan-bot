@@ -15,6 +15,9 @@ Environment:
     UAT_RUN_ID, UAT_LEG     the run and leg this process serves
     UAT_EVIDENCE_DIR        absolute evidence directory for the run
     UAT_HTTP_ALLOWED_HOSTS  comma-separated hosts http_request may call
+    UAT_HTTP_ALLOWED_METHODS  comma-separated methods it may use (unset: any).
+                            A read-only leg sets GET,HEAD: anything else is
+                            refused before a request is sent.
 """
 
 from __future__ import annotations
@@ -47,6 +50,7 @@ def _env() -> dict:
         "leg": os.environ.get("UAT_LEG", ""),
         "evidence": os.environ.get("UAT_EVIDENCE_DIR", ""),
         "hosts": {h.strip().lower() for h in os.environ.get("UAT_HTTP_ALLOWED_HOSTS", "").split(",") if h.strip()},
+        "methods": {m.strip().upper() for m in os.environ.get("UAT_HTTP_ALLOWED_METHODS", "").split(",") if m.strip()},
     }
 
 
@@ -264,7 +268,7 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent]:
         return _text({"error": "not_configured", "message": problem})
     args = arguments or {}
     if name == "get_uat_run":
-        return _text(compact(await _get_run(env), hosts=env["hosts"]))
+        return _text(compact(await _get_run(env), hosts=env["hosts"], methods=env.get("methods") or frozenset()))
     if name == "get_case":
         return _text(await _get_case(env, args.get("case_id") or ""))
     if name == "record_case_result":
@@ -290,7 +294,8 @@ async def _get_run(env: dict) -> dict:
     return r.json()
 
 
-def compact(run: dict, hosts: set[str] | frozenset[str] = frozenset()) -> dict:
+def compact(run: dict, hosts: set[str] | frozenset[str] = frozenset(),
+            methods: set[str] | frozenset[str] = frozenset()) -> dict:
     """The run without each case's full content, which get_case returns.
 
     The full view of a 49-case plan is ~137k characters: past what one tool
@@ -304,6 +309,9 @@ def compact(run: dict, hosts: set[str] | frozenset[str] = frozenset()) -> dict:
     # The hosts http_request will call. On the first real run the runner did
     # not know one was allowed and wrote off every request-level case.
     out["http_allowed_hosts"] = sorted(hosts)
+    # Empty means any method. A read-only leg (GET, HEAD) says so up front, so
+    # the runner records a write-only case as not run instead of trying it.
+    out["http_allowed_methods"] = sorted(methods)
     out["builds"] = [{k: b.get(k) for k in ("repo", "status", "env", "detail")} for b in run.get("builds") or []]
     out["cases"] = [{
         "id": c["id"], "section": c.get("section"), "title": c.get("title"), "surface": c.get("surface"),
@@ -388,6 +396,13 @@ async def _http(env: dict, args: dict) -> dict:
                 "message": f"{host} is not in this leg's http_allowed_hosts. Record the case as not_run "
                            f"permission_denied naming the host; do not try another route."}
     method = (args.get("method") or "GET").upper()
+    allowed_methods = env.get("methods") or set()
+    if allowed_methods and method not in allowed_methods:
+        return {"error": "method_not_allowed",
+                "message": f"{method} is not allowed on this leg (http_allowed_methods: "
+                           f"{', '.join(sorted(allowed_methods))}): it may only read. Nothing was sent. "
+                           f"Record the case as not_run permission_denied naming the method and host; "
+                           f"do not try another route."}
     headers = {str(k): str(v) for k, v in (args.get("headers") or {}).items()}
     body = args.get("body")
     kwargs: dict[str, Any] = {"headers": headers}
