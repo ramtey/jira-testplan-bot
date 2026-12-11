@@ -210,7 +210,8 @@ def run_leg(run: dict, leg: str, profile: dict, *, wall_clock_min: int, budget_u
 
 
 def _preflight_device(profile: dict) -> str | None:
-    """Boot the profile's simulator if it names one. A problem, or None."""
+    """Boot the profile's simulator if it names one and prove the runner can
+    drive it. A problem, or None."""
     udid = (profile.get("context") or {}).get("simulator_udid")
     if not udid:
         return None
@@ -225,7 +226,43 @@ def _preflight_device(profile: dict) -> str | None:
         return f"simulator {udid} did not finish booting within 5 min"
     if r.returncode != 0:
         return f"simulator {udid} did not boot: {(r.stderr or r.stdout).strip()[-200:]}"
-    return None
+    return _preflight_driver(udid)
+
+
+# The runner drives the simulator through idb (the ios-simulator MCP shells out
+# to it), so "booted" is not "usable". launchd ends each dispatcher tick by
+# killing its process group, idb_companion included, while idb's own state file
+# (/tmp/idb/state) keeps the dead companion's socket. The next runner's every
+# ui call then fails with "Failed to connect to companion ... No such file",
+# which cost 147 cases across 16 runs between 2026-11-20 and 2026-12-11, at
+# ~$1.50 a leg, before this check existed.
+IDB_PROBE = ["ui", "describe-all"]
+
+
+def _idb(args: list[str], udid: str | None = None, timeout: int = 60) -> subprocess.CompletedProcess:
+    cmd = ["idb", *args] + (["--udid", udid] if udid else [])
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+
+
+def _preflight_driver(udid: str) -> str | None:
+    """Make the call the runner will make. On failure, let idb prune companions
+    it can no longer reach (`list-targets` does) and try once more: the next
+    call then starts a fresh companion. A problem, or None."""
+    if not shutil.which("idb"):
+        return f"idb is not on PATH, so the runner cannot drive simulator {udid}"
+    try:
+        r = _idb(IDB_PROBE, udid)
+        if r.returncode == 0:
+            return None
+        _idb(["list-targets"])
+        r = _idb(IDB_PROBE, udid)
+    except subprocess.TimeoutExpired:
+        return f"simulator {udid} is booted but idb did not answer within a minute"
+    if r.returncode == 0:
+        console.print(f"  [dim]idb companion for {udid} was stale; restarted[/dim]")
+        return None
+    return (f"simulator {udid} is booted but idb cannot drive it: "
+            f"{(r.stderr or r.stdout).strip()[-200:]}")
 
 
 def run_pending_legs(run: dict, profiles: dict, legs: list[str] | None = None) -> dict:

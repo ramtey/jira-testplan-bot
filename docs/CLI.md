@@ -144,10 +144,17 @@ the Jira fetch costs a few hundred ms, and only what survives both reaches
 the LLM. `--dry-run` runs every guard and stops short of generating, so the
 skips it reports are the ones a real sweep would produce.
 
-One watcher process is assumed; the dedupe is a read rather than a claim, so
-two would race. A claim column (following
-`jira_tickets.auto_bug_analysis_dispatched_at`) is the fix before this is
-deployed anywhere shared.
+Two watchers can run at once. Before generating, a sweep takes an expiring
+Mongo lease per ticket (`watcher_plan_claims`, 65 min; the work itself is
+capped at 60) and repeats the DB dedupe under it, so the second watcher skips
+the ticket as `plan_in_progress`, or `already_has_plan` once the first has
+saved. A failed generation leaves the lease ownerless as a retry deadline
+(`WATCH_RETRY_COOLDOWN_HOURS`); a crashed worker's lease is reclaimed when
+it expires. Auto-posting and UAT queueing take their own leases around their
+writes, and Bug Lens dispatch is a one-time claim on `jira_tickets`.
+Proved with two OS processes sweeping the same five tickets against one
+mongod: each ticket planned exactly once (`tests/test_watcher_claims.py` runs
+the same race in-process; set `WATCHER_TEST_MONGO_PORT` to use a real mongod).
 
 #### Running it unattended (macOS)
 
