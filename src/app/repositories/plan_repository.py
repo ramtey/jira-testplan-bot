@@ -30,8 +30,12 @@ async def _run_ids_for_ticket(
     ticket_key: str,
     *,
     successful_only: bool = True,
+    single_ticket_only: bool = False,
 ) -> list[int]:
     """Ids of runs whose `ticket_keys` array contains `ticket_key`.
+
+    `single_ticket_only` keeps the ticket's own runs and drops the group
+    (batch) runs that also cover it.
 
     An array-membership match is the one place Mongo is a straight improvement
     here: `{"ticket_keys": key}` matches an element directly, where Postgres
@@ -42,6 +46,9 @@ async def _run_ids_for_ticket(
         filter_.update(_SUCCESSFUL_TEST_PLAN_RUN)
     else:
         filter_["run_type"] = {"$in": [t.value for t in _TEST_PLAN_RUN_TYPES]}
+    if single_ticket_only:
+        # `ticket_keys.1` exists exactly when the array has a second element.
+        filter_["ticket_keys.1"] = {"$exists": False}
     cursor = db[Run.__collection__].find(filter_, {"_id": 1})
     return [d["_id"] for d in await cursor.to_list(length=None)]
 
@@ -87,10 +94,15 @@ async def find_latest_plan_for_ticket(
     *,
     ticket_key: str,
     exclude_run_id: int | None = None,
+    own_only: bool = False,
 ) -> GeneratedPlan | None:
     """Return the most recent successful test-plan GeneratedPlan whose run touched
-    `ticket_key`, or None. Used to chain regenerations via previous_plan_id."""
-    run_ids = await _run_ids_for_ticket(db, ticket_key)
+    `ticket_key`, or None.
+
+    `own_only` skips group (batch) plans covering the ticket. The version
+    chain needs it: a group plan is not v1 of a member's or host's own plan
+    (SK-3416's own plan 902 was saved as v2 of group plan 901)."""
+    run_ids = await _run_ids_for_ticket(db, ticket_key, single_ticket_only=own_only)
     if exclude_run_id is not None:
         run_ids = [r for r in run_ids if r != exclude_run_id]
     if not run_ids:

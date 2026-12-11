@@ -51,7 +51,7 @@ async def replay(key: str, *, out: Path | None, load: float | None, slack: Recor
     found = await uat_runs._live_run_plan(db, key)
     if found is None:
         return {"key": key, "route": "-", "rule": "-", "reason": "no plan of its own live", "decided_by": "-"}
-    run_row, plan = found
+    run_row, plan = found[:2]
     ticket = await uat_runs.read_ticket_builds(key) if qa_router.swarm_configured() else None
     decision, cases = await qa_router.plan_route(db, key, run_row, plan, ticket=ticket, load=load)
     row = {"key": key, "plan": plan.id, "route": decision.route, "rule": decision.rule,

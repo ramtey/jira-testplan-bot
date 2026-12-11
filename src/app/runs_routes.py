@@ -14,6 +14,7 @@ from .config import settings
 from .db.mongo import get_db
 from .repositories import auto_post_repository, jira_ticket_repository, plan_repository
 from .services import progress_key as progress_key_service
+from .services import live_plan as live_plan_service
 
 logger = logging.getLogger(__name__)
 
@@ -98,35 +99,46 @@ async def live_plan(ticket_key: str):
     is a rendering: a large plan's comment is only an index, and pairing cases
     with ids by reading the comment is what marked the wrong case on SK-2325.
 
-    `live_plans` is empty when nothing has been posted, and holds two entries
-    when the ticket has both its own plan and a batch plan covering it; which
-    one to run is the tester's call. A store failure is a 503, never an empty
-    list, so "no plan" and "could not look" cannot be confused.
+    `counted_plan_id` is the plan whose results count for this ticket, by the
+    one rule every reader uses (``services/live_plan``): its own live plan,
+    else a group plan it hosts, else one it is a member of. `live_plans` lists
+    every live plan covering the ticket, the counted one first, each with its
+    `role` and `counted`; the others are context. `counted_plan_id` is null
+    when nothing is live or when `ambiguous_plan_ids` names two plans of the
+    same kind — only then is it a person's call.
+
+    `pending` is set when nothing is counted yet but a plan is generated and
+    not posted, or still generating: "wait", never "no plan" (SK-3416, where
+    a lookup 39 s before group plan 901 posted caused two regenerations). A
+    store failure is a 503, never an empty list, so "no plan" and "could not
+    look" cannot be confused.
     """
     key = ticket_key.upper()
     try:
         db = get_db()
-        live = await plan_repository.list_live_plans_for_ticket(db, ticket_key=key)
+        res = await live_plan_service.resolve(db, key, with_pending=True)
     except Exception:
         logger.exception("live_plan failed for %s", key)
         raise HTTPException(status_code=503, detail="Plan store unavailable")
 
+    counted_id = res.counted.plan.id if res.counted else None
     return {
         "ticket_key": key,
+        "counted_plan_id": counted_id,
+        "counted_role": res.counted.role if res.counted else None,
+        "ambiguous_plan_ids": [lp.plan.id for lp in res.ambiguous],
+        "pending": res.pending,
         "live_plans": [
             {
-                "plan_id": plan.id,
-                "version": plan.version,
-                "ticket_keys": list(run.ticket_keys or []),
-                "batch": len(run.ticket_keys or []) > 1,
-                "jira_comment_id": plan.jira_comment_id,
-                "posted_at": plan.posted_at.isoformat() if plan.posted_at else None,
+                **live_plan_service.describe(lp),
+                "counted": lp.plan.id == counted_id,
+                "jira_comment_id": lp.plan.jira_comment_id,
                 "progress_key": progress_key_service.build_progress_key(
-                    list(run.ticket_keys or []), plan.body
+                    list(lp.run.ticket_keys or []), lp.plan.body
                 ),
-                "cases": progress_key_service.cases_by_id(plan.body),
+                "cases": progress_key_service.cases_by_id(lp.plan.body),
             }
-            for run, plan in live
+            for lp in res.live
         ],
     }
 

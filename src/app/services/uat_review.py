@@ -97,7 +97,7 @@ async def _plan_live(db, run: UatRun) -> dict:
     found = await _live_run_plan(db, run.ticket_key)
     if found is None:
         return {"live": False, "live_plan_id": None, "live_plan_version": None}
-    _row, plan = found
+    plan = found.plan
     return {"live": plan.id == run.plan_id, "live_plan_id": plan.id,
             "live_plan_version": plan.version}
 

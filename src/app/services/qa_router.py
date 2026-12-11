@@ -510,7 +510,7 @@ async def route_ticket(db: AsyncIOMotorDatabase, ticket_key: str, *, ticket_stat
     found = await uat_runs._live_run_plan(db, key)
     if found is None:
         await uat_runs._refuse_without_live_plan(db, key)
-    run_row, plan = found
+    run_row, plan = found[:2]
     doc_id = f"{key}:{plan.id}"
     doc = await db[COLLECTION].find_one({"_id": doc_id})
     new = False

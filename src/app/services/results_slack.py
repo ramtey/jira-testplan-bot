@@ -595,15 +595,19 @@ def deploy_line(check: dict, override: dict) -> str:
 async def checklist_counts(db, key: str) -> tuple[dict, list, int | None]:
     """``(counts, effective results, plan_id)`` from the ticket's live plan
     checklist: what the Pass to UAT / Fail back buttons and the pass-ticket
-    script sign off on. No live plan: all zeros."""
+    script sign off on. No live plan: all zeros.
+
+    The plan is ``live_plan.resolve_live_plan``'s counted one, so a group
+    member with no plan of its own counts the group plan's marks (SK-3417's
+    sign-off counted zeros while the group plan carried its results)."""
     from . import progress_key as pk
-    from .uat_runs import _live_run_plan
+    from .live_plan import resolve_live_plan
     from ..repositories import test_plan_progress_repository
 
-    found = await _live_run_plan(db, key)
+    found = await resolve_live_plan(db, key)
     if found is None:
         return {"passed": 0, "failed": 0, "not_run": 0, "skipped": 0}, [], None
-    run_row, plan = found
+    run_row, plan = found.run, found.plan
     progress_key = pk.build_progress_key(list(run_row.ticket_keys or []), plan.body)
     states = await test_plan_progress_repository.states_for_key(db, progress_key=progress_key)
     out = {"passed": 0, "failed": 0, "not_run": 0, "skipped": 0}

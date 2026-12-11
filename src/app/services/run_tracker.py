@@ -180,7 +180,9 @@ async def complete_with_plan(
 
         # Chain regenerations on single-ticket runs: link to the prior plan
         # and bump version. Multi-ticket runs are intentionally left flat —
-        # "previous" is ambiguous when several tickets fan in.
+        # "previous" is ambiguous when several tickets fan in — and a group
+        # plan is never an earlier version of a ticket's own plan, so the
+        # chain reads the ticket's own plans only.
         previous_plan_id: int | None = None
         version = 1
         if run.ticket_keys and len(run.ticket_keys) == 1:
@@ -188,6 +190,7 @@ async def complete_with_plan(
                 db,
                 ticket_key=run.ticket_keys[0],
                 exclude_run_id=ctx.run_id,
+                own_only=True,
             )
             if prior is not None:
                 previous_plan_id = prior.id

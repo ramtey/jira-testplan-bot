@@ -313,18 +313,19 @@ async def map_bug_lens(entries: list[dict], ticket_keys: set[str], project: str,
 async def plan_for_ticket(db, key: str):
     """``(run, plan, source)`` for the plan the ticket was tested from, or None.
 
-    The live plan first (what the tester worked from); else the last one
-    posted to Jira; else the latest one generated.
+    The counted live plan first (``live_plan.resolve_live_plan``: what the
+    tester worked from, a group plan for a member with none of its own); else
+    the last one posted to Jira; else the latest one generated.
     """
     from ..db import crud
     from ..db.models.plan import GeneratedPlan
     from ..db.models.run import Run
     from ..repositories import plan_repository
-    from .uat_runs import _live_run_plan
+    from .live_plan import resolve_live_plan
 
-    found = await _live_run_plan(db, key)
+    found = await resolve_live_plan(db, key)
     if found is not None:
-        return found[0], found[1], "live"
+        return found.run, found.plan, "live"
     run_ids = await plan_repository._run_ids_for_ticket(db, key)
     if not run_ids:
         return None

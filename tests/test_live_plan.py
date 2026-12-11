@@ -126,6 +126,11 @@ def _client(monkeypatch, fake):
     monkeypatch.setattr(
         runs_routes.plan_repository, "list_live_plans_for_ticket", fake
     )
+
+    async def nothing_pending(*_a, **_k):
+        return None
+
+    monkeypatch.setattr(runs_routes.live_plan_service, "pending_plan", nothing_pending)
     return TestClient(main.app)
 
 
@@ -143,7 +148,8 @@ def test_a_ticket_with_nothing_posted_has_no_live_plans(monkeypatch):
 
     r = _client(monkeypatch, none).get("/tickets/sk-2325/live-plan")
     assert r.status_code == 200
-    assert r.json() == {"ticket_key": "SK-2325", "live_plans": []}
+    assert r.json() == {"ticket_key": "SK-2325", "counted_plan_id": None, "counted_role": None,
+                        "ambiguous_plan_ids": [], "pending": None, "live_plans": []}
 
 
 def test_the_live_plan_carries_its_key_and_every_case_by_id(monkeypatch):
