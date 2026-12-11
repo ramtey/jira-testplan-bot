@@ -72,7 +72,8 @@ elif [[ -L "$DEST_MD" || ( -f "$DEST_MD" && $FORCE -eq 0 && "$(grep -cF -- "$MAR
   exit 1
 else
   mkdir -p "$AGENTS"
-  cp "$RENDERED" "$DEST_MD.tmp.$$" && mv "$DEST_MD.tmp.$$" "$DEST_MD"
+  # mktemp files are 600; the agent prompt is an ordinary 644 file.
+  cp "$RENDERED" "$DEST_MD.tmp.$$" && chmod 644 "$DEST_MD.tmp.$$" && mv "$DEST_MD.tmp.$$" "$DEST_MD"
   echo "prompt: rendered to $DEST_MD"
 fi
 
