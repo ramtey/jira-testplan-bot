@@ -56,7 +56,7 @@ class TestItProbesTheEndpointTheAppUses:
         monkeypatch.setattr(ts.settings, "figma_healthcheck_file_key", "REALKEY123", raising=False)
         install(_resp(200, json_body={"name": "Buyer Home Estimate"}))
         status = await TokenHealthService().validate_figma_token()
-        assert seen["url"].endswith("/v1/files/REALKEY123")
+        assert seen["url"].endswith("/v1/files/REALKEY123?depth=1")
         assert status.is_valid
         assert status.details["file_name"] == "Buyer Home Estimate"
 
@@ -73,7 +73,7 @@ class TestItSaysWhatItCouldNotCheck:
         status = await TokenHealthService().validate_figma_token()
         assert status.is_valid
         assert status.details["quota_checked"] is False
-        assert "FIGMA_HEALTHCHECK_FILE_KEY" in status.error_message
+        assert "429 on any plan's design fetch is reported here" in status.error_message
 
     @pytest.mark.asyncio
     async def test_a_missing_configured_file_is_a_blind_check_not_a_pass(

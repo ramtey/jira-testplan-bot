@@ -70,7 +70,13 @@ class Run(DocumentBase):
     error_code: str | None = None
 
     had_pr_diff: bool = False
+    # had_figma: design context actually reached the prompt (own or parent
+    # link). figma_linked: a design was linked at all. figma_missing_reason:
+    # linked but not included — rate_limited, no_access, no_token, ...
+    # Runs before 2026-12-11 carry only had_figma, and it was always False.
     had_figma: bool = False
+    figma_linked: bool = False
+    figma_missing_reason: str | None = None
     had_parent: bool = False
     linked_ticket_count: int = 0
     pr_count: int = 0

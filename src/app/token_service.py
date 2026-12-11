@@ -30,9 +30,16 @@ from .model_capabilities import TOKEN_VALIDATION_MODEL
 logger = logging.getLogger(__name__)
 
 
-#: A syntactically valid Figma file key that cannot exist. Reading it proves
-#: the token authenticates and carries file scope without spending quota:
-#: Figma charges /v1/files by what it returns, and a miss returns nothing.
+#: A syntactically valid Figma file key that cannot exist. The probe asks for
+#: its /meta, which proves the token authenticates without touching the file
+#: budget plans need.
+#:
+#: Figma's rate-limit docs (developers.figma.com/docs/rest-api/rate-limits,
+#: read 2026-12-11) put GET /v1/files/:key and /v1/files/:key/nodes in Tier 1,
+#: which a View or Collab seat gets "up to 20/month" of (their own examples say
+#: 6, and "may be lower"). GET /v1/files/:key/meta is Tier 3, 10/min on those
+#: seats. The docs do not say whether a 404 counts against a tier, so the probe
+#: stays off Tier 1 entirely rather than bet the month's design reads on it.
 _FIGMA_PROBE_MISS_KEY = "000000000000000000000000"
 
 #: Below this, a Figma 429 is a burst throttle that clears itself and is not
@@ -129,6 +136,60 @@ def _write_figma_probe_cache(status: "TokenStatus") -> None:
         logger.warning("could not persist the Figma probe result to %s; the "
                        "next check will probe again", FIGMA_PROBE_CACHE_PATH,
                        exc_info=True)
+
+
+def figma_reads_blocked_for() -> int | None:
+    """Seconds left on a known Figma rate limit, or None when reads may go.
+
+    Read by the design fetch before it spends a request: a call made inside
+    Figma's Retry-After window is a guaranteed 429 that may extend the block.
+    The verdict comes from whichever process saw the 429 last — the health
+    probe or a plan's design fetch — through the shared probe cache file.
+    """
+    try:
+        cached = json.loads(FIGMA_PROBE_CACHE_PATH.read_text())
+    except Exception:
+        return None
+    if cached.get("fingerprint") != _figma_probe_fingerprint():
+        return None
+    if cached.get("error_type") != TokenErrorType.RATE_LIMITED.value:
+        return None
+    until = cached.get("retry_until") or cached.get("expires_at")
+    try:
+        left = int(float(until) - time.time())
+    except (TypeError, ValueError):
+        return None
+    return left if left > 0 else None
+
+
+def record_figma_rate_limit(wait: int | None) -> None:
+    """A plan's design fetch got a 429: share it with every process.
+
+    Written into the probe cache so the health pill reports the real file
+    budget (which the zero-quota probe cannot see) and so the next design
+    fetch waits instead of spending another request. Held for Figma's
+    Retry-After, or figma_probe_min_hours when Figma did not say.
+    """
+    now = time.time()
+    hold = wait if wait and wait > 0 else max(settings.figma_probe_min_hours, 0) * 3600
+    brief = wait is not None and wait <= _FIGMA_THROTTLE_TOLERANCE_S
+    record = {
+        "fingerprint": _figma_probe_fingerprint(),
+        "checked_at": now,
+        "expires_at": now + hold,
+        "retry_until": now + hold,
+        "is_valid": brief,
+        "error_type": TokenErrorType.RATE_LIMITED.value,
+        "error_message": _figma_rate_limited_message(wait),
+        "help_url": None,
+        "details": {"retry_after_seconds": wait, "source": "design_fetch"},
+    }
+    try:
+        FIGMA_PROBE_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        FIGMA_PROBE_CACHE_PATH.write_text(json.dumps(record, indent=2))
+    except Exception:
+        logger.warning("could not persist a Figma 429 to %s; the next design "
+                       "fetch will try again", FIGMA_PROBE_CACHE_PATH, exc_info=True)
 
 
 def _retry_after_seconds(response) -> int | None:
@@ -713,9 +774,24 @@ class TokenHealthService:
         # file reads are dead. On 2026-09-16 /v1/me gave its usual 403-scope
         # "token is fine" while every /v1/files call had been 429 for days and
         # design context was missing from every plan carrying a Figma link.
+        #
+        # With no FIGMA_HEALTHCHECK_FILE_KEY (the default) the probe reads the
+        # /meta of a file that cannot exist: Tier 3, never the monthly Tier 1
+        # budget. The quota itself is then reported by the design fetch, which
+        # records every 429 it sees into the same cache (record_figma_rate_limit).
+        # A configured real key reads that file in full — one Tier 1 read per
+        # probe, from the same small budget plans need.
         probe_key = settings.figma_healthcheck_file_key
         checks_quota = bool(probe_key)
-        url = f"https://api.figma.com/v1/files/{probe_key or _FIGMA_PROBE_MISS_KEY}"
+        if probe_key:
+            logger.warning(
+                "Figma health probe is reading a real file (FIGMA_HEALTHCHECK_FILE_KEY): "
+                "this spends the Tier 1 file-read budget plans need. Unset it unless "
+                "the token is on a Full or Dev seat."
+            )
+            url = f"https://api.figma.com/v1/files/{probe_key}?depth=1"
+        else:
+            url = f"https://api.figma.com/v1/files/{_FIGMA_PROBE_MISS_KEY}/meta"
 
         try:
             async with httpx.AsyncClient(timeout=self.timeout) as client:
@@ -760,10 +836,9 @@ class TokenHealthService:
                         is_required=False,
                         error_type=TokenErrorType.VALID,
                         error_message=(
-                            "Token authenticates and is scoped for file reads. Quota "
-                            "was NOT checked: set FIGMA_HEALTHCHECK_FILE_KEY to a real "
-                            "file key to catch a spent file-read budget, which this "
-                            "check cannot see without one."
+                            "Token authenticates. This check spends no file-read "
+                            "quota, so it cannot see a spent budget by itself; a "
+                            "429 on any plan's design fetch is reported here."
                         ),
                         last_checked=last_checked,
                         details={"quota_checked": False},
@@ -808,9 +883,10 @@ class TokenHealthService:
                             is_required=False,
                             error_type=TokenErrorType.VALID,
                             error_message=(
-                                "Token is live and scoped for file access. Figma "
-                                "rejected a scope this app does not use — design "
-                                "context is unaffected."
+                                "Token is live. Figma rejected a scope on the probe "
+                                "(file_metadata:read) — design reads are unaffected; "
+                                "the design cache falls back to its TTL to decide "
+                                "freshness."
                             ),
                             last_checked=last_checked,
                         )

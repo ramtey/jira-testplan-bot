@@ -92,9 +92,35 @@ Defaults come from [`src/app/config.py`](../src/app/config.py).
 | `SURFACE_CLASSIFIER_ENABLED` | `false` | Verification-surface anchoring (deliverable classifier + surface critic) |
 | `COPY_ONLY_RULE_ENABLED` | `true` | Caps plan size when a diff only changes user-visible strings |
 | `JIRA_STORY_POINTS_FIELD` | `customfield_10004` | Which Jira custom field holds story points |
-| `FIGMA_TOKEN` | — | Enables design-spec context |
+| `FIGMA_TOKEN` | — | Enables design-spec context. On a View/Collab seat Figma allows only ~6-20 file reads a **month** — see below |
+| `FIGMA_HEALTHCHECK_FILE_KEY` | — | **Leave unset.** A real key makes every health probe spend one of those monthly file reads. Unset, the probe costs no file-read quota and design-fetch 429s still surface on the health pill |
+| `FIGMA_PROBE_MIN_HOURS` | `6` | Minimum hours between Figma health probes (all callers share one answer) |
+| `FIGMA_CACHE_TTL_HOURS` | `168` | Hours a cached design is reused with no Figma request; then a Tier 3 `/meta` version check decides whether to re-read |
 | `SLACK_USER_TOKEN` | — | Resolves Slack links found in ticket context |
 | `MONGODB_DB` | — | Database name; the URI's default database is used when unset |
+
+### Figma quota
+
+Figma's REST rate limits ([docs](https://developers.figma.com/docs/rest-api/rate-limits/),
+read 2026-12-11) put `GET /v1/files/:key`, `/v1/files/:key/nodes` and
+`/v1/images/:key` in **Tier 1**: "up to 20/month" for View and Collab seats
+(Figma's own examples say 6). `/v1/files/:key/meta`, `/components` and `/v1/me`
+are Tier 3 (10/min). The docs do not say whether a 404 counts.
+
+So the bot:
+
+- reads only the linked frame (`/nodes?ids=<id>&depth=3`) when the URL has a
+  `node-id`, else the file at `depth=2`;
+- caches each design in Mongo (`figma_design_cache`, keyed by file key + node
+  ids) and reuses it for regenerations and sibling tickets — never caching an
+  error;
+- after `FIGMA_CACHE_TTL_HOURS`, checks `/meta` (Tier 3) for a new file
+  version before spending a Tier 1 read;
+- stops calling Figma after a 429 until `Retry-After` passes, and shows that
+  on the health pill;
+- records on every run whether a design was linked (`figma_linked`), whether
+  it reached the prompt (`had_figma`), and if not, why
+  (`figma_missing_reason`: `rate_limited`, `no_access`, `no_token`, …).
 
 Queue-watcher settings (`WATCH_*`) are documented with the watcher in
 [CLI.md](CLI.md#qa-queue-watcher).

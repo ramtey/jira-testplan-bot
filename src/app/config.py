@@ -227,6 +227,11 @@ class Settings(BaseSettings):
     # the quota spent. Every caller (UI, watcher, CLI) shares one cached
     # answer; a 429 is kept until its Retry-After passes, whichever is longer.
     figma_probe_min_hours: float = 6.0
+    # Hours a cached Figma design is served with no request at all. Past it,
+    # one Tier 3 /meta call decides: same file version → keep serving; new
+    # version → one Tier 1 read. View/Collab seats get ~6-20 Tier 1 reads a
+    # MONTH, so this is deliberately long.
+    figma_cache_ttl_hours: float = 168.0
     # An "owner/repo" the GitHub health check reads, to prove the token can
     # still see the code plans are written from. /user answers 200 for a token
     # that has lost every org repo (2026-10-12) and from a machine the org's

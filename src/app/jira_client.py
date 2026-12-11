@@ -17,7 +17,7 @@ from .config import settings
 from .description_analyzer import analyze_description, extract_acceptance_criteria
 from .figma_client import FigmaClient
 from .github_client import GitHubClient
-from .models import Attachment, BounceEvent, ChildIssue, Commit, DevelopmentInfo, DescriptionAnalysis, EpicChildSummary, FileChange, JiraComment, JiraIssue, LinkedIssue, LinkedIssues, ParentIssue, PRComment, PullRequest, RepositoryContext
+from .models import Attachment, BounceEvent, FigmaContext, ChildIssue, Commit, DevelopmentInfo, DescriptionAnalysis, EpicChildSummary, FileChange, JiraComment, JiraIssue, LinkedIssue, LinkedIssues, ParentIssue, PRComment, PullRequest, RepositoryContext
 
 logger = logging.getLogger(__name__)
 
@@ -2384,6 +2384,39 @@ class JiraClient:
 
         return pull_requests
 
+    async def _read_figma(
+        self, description: str | None, where: str
+    ) -> tuple[FigmaContext | None, dict | None]:
+        """(context, status) for the design a description links.
+
+        ``status`` is None when no design is linked. Otherwise it records
+        whether the design reached us and, when it did not, why — so a plan
+        and its run can tell "no design" from "a design we could not read".
+        A missing token is a reason like any other, not silence.
+        """
+        figma_url = self._extract_figma_url(description) if description else None
+        if not figma_url:
+            return None, None
+        if not settings.figma_token:
+            return None, {"linked": True, "included": False, "reason": "no_token",
+                          "source": None, "where": where}
+        try:
+            result = await FigmaClient().fetch_design(figma_url)
+        except Exception as e:
+            logger.warning(f"Failed to fetch Figma context ({where}): {e}")
+            return None, {"linked": True, "included": False, "reason": "error",
+                          "source": None, "where": where}
+        status = {
+            "linked": True,
+            "included": result.context is not None,
+            "reason": result.reason,
+            "source": result.source,
+            "where": where,
+        }
+        if result.stale_reason:
+            status["stale_reason"] = result.stale_reason
+        return result.context, status
+
     def _extract_figma_url(self, description: str) -> str | None:
         """
         Extract Figma URL from ticket description.
@@ -2660,21 +2693,17 @@ class JiraClient:
                     fields.get("attachment", [])
                 )
 
-                # Extract Figma URL from parent description and fetch context
-                figma_context = None
-                if description_str and settings.figma_token:
-                    figma_url = self._extract_figma_url(description_str)
-                    if figma_url:
-                        try:
-                            figma_client = FigmaClient()
-                            figma_context = await figma_client.fetch_file_context(figma_url)
-                            if figma_context:
-                                logger.info(
-                                    f"Fetched Figma context from parent {issue_key}: "
-                                    f"{figma_context.file_name}"
-                                )
-                        except Exception as e:
-                            logger.warning(f"Failed to fetch parent Figma context: {e}")
+                # Extract Figma URL from parent description and fetch context.
+                # A failure used to be swallowed here with no flag at all, so a
+                # parent's unreadable design looked exactly like no design.
+                figma_context, figma_status = await self._read_figma(
+                    description_str, "parent"
+                )
+                if figma_context:
+                    logger.info(
+                        f"Fetched Figma context from parent {issue_key}: "
+                        f"{figma_context.file_name}"
+                    )
 
                 return ParentIssue(
                     key=data["key"],
@@ -2684,6 +2713,7 @@ class JiraClient:
                     labels=fields.get("labels", []),
                     attachments=parent_attachments if parent_attachments else None,
                     figma_context=figma_context,
+                    figma_status=figma_status,
                 )
 
         except httpx.HTTPStatusError as e:
@@ -3717,20 +3747,10 @@ class JiraClient:
             designs. Only the second one means the plan cannot check visual
             fidelity — and only the tester can be told that.
             """
-            if not (description_str and settings.figma_token):
-                return None, False
-            figma_url = self._extract_figma_url(description_str)
-            if not figma_url:
-                return None, False
-            try:
-                figma_client = FigmaClient()
-                context = await figma_client.fetch_file_context(figma_url)
-            except Exception as e:
-                logger.warning(f"Failed to fetch Figma context: {e}")
-                return None, True
             # A linked design that came back empty is still a design we could
-            # not read — 404, 429, or a file the token cannot see.
-            return context, context is None
+            # not read — 404, 429, a file the token cannot see, or no token.
+            context, status = await self._read_figma(description_str, "ticket")
+            return context, status
 
         async def _fetch_comments():
             """(comments, unavailable). Same shape as the Figma fetch above.
@@ -3766,7 +3786,23 @@ class JiraClient:
             self._get_children(issue_key),
         )
         development_info, dev_status_unavailable = dev_status
-        figma_context, figma_unavailable = figma_context
+        figma_context, figma_status = figma_context
+        own_status = figma_status
+        parent_status = parent_issue.figma_status if parent_issue else None
+        # The ticket's own link wins; a parent's design stands in when the
+        # ticket links none.
+        if not figma_status and parent_status:
+            figma_status = dict(parent_status)
+        elif figma_status and parent_status and parent_status.get("included") \
+                and not figma_status.get("included"):
+            figma_status = {**figma_status, "included": True,
+                            "source": parent_status.get("source"),
+                            "included_from": "parent"}
+        # The prompt's "design unavailable" warning: the ticket's own linked
+        # design is unreadable (even if the parent's was read — it is a
+        # different design), or, with no own link, the parent's is.
+        lead = own_status or parent_status
+        figma_unavailable = bool(lead and lead.get("linked") and not lead.get("included"))
         comments_data, comments_unavailable = comments_data
 
         # Merge Figma context into development_info (matches the pre-parallel
@@ -3883,6 +3919,7 @@ class JiraClient:
             development_info=development_info,
             dev_status_unavailable=dev_status_unavailable,
             figma_unavailable=figma_unavailable,
+            figma_status=figma_status,
             comments_unavailable=comments_unavailable,
             attachments=attachments if attachments else None,
             comments=filtered_comments if filtered_comments else None,

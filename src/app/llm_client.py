@@ -4305,6 +4305,10 @@ TICKET INFORMATION
             prompt += "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
             file_name = _safe_get(figma_context, 'file_name', 'Unknown')
             prompt += f"\n**Design File:** {file_name}\n"
+            node_name = _safe_get(figma_context, 'node_name', None)
+            if node_name:
+                # Only the frame the ticket links was read, not the whole file.
+                prompt += f"**Linked Frame:** {node_name} (the screens below are inside it)\n"
 
             # Add frames/screens (limit to 30)
             frames = _safe_get(figma_context, "frames", [])

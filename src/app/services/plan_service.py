@@ -275,6 +275,7 @@ def serialize_issue(issue) -> dict:
         "development_info": development_info_dict,
         "dev_status_unavailable": getattr(issue, "dev_status_unavailable", False),
         "figma_unavailable": getattr(issue, "figma_unavailable", False),
+        "figma_status": getattr(issue, "figma_status", None),
         "comments_unavailable": getattr(issue, "comments_unavailable", False),
         "attachments": attachments_list,
         "comments": comments_list,
@@ -308,6 +309,7 @@ def prompt_payload(serialized: dict) -> dict:
         "development_info": serialized.get("development_info"),
         "dev_status_unavailable": bool(serialized.get("dev_status_unavailable")),
         "figma_unavailable": bool(serialized.get("figma_unavailable")),
+        "figma_status": serialized.get("figma_status") or None,
         "comments_unavailable": bool(serialized.get("comments_unavailable")),
         "image_urls": [a["url"] for a in attachments if a.get("url")] or None,
         "comments": serialized.get("comments") or None,
@@ -830,6 +832,23 @@ async def generate_single(
                 parent_key=parent_key_clean,
             )
 
+    # A design the ticket linked and we could not read. Recorded on the plan so
+    # the tester sees it, and carried into development_info so the generator
+    # writes "compare against the design — unavailable, ask for it" instead of
+    # quietly omitting every visual check. figma_context already lives in
+    # development_info, so its absence belongs there too. Done before the run
+    # is recorded: it used to run after start_run, so not one run ever stored
+    # provenance.figma_unavailable.
+    if request.figma_unavailable:
+        provenance["figma_unavailable"] = True
+        dev_for_prompt = dict(request.development_info or {})
+        dev_for_prompt["figma_unavailable"] = True
+        request = request.model_copy(update={"development_info": dev_for_prompt})
+        logger.warning(
+            "figma unavailable for %s; the plan will say so rather than skip "
+            "visual checks silently", request.ticket_key,
+        )
+
     flags = derive_context_flags(request)
     run_ctx = await run_tracker.start_run(
         run_type=RunType.test_plan,
@@ -876,21 +895,6 @@ async def generate_single(
     if parent_key_clean:
         seed_regressions = await _load_seed_regressions(
             request.ticket_key, parent_key_clean
-        )
-
-    # A design the ticket linked and we could not read. Recorded on the plan so
-    # the tester sees it, and carried into development_info so the generator
-    # writes "compare against the design — unavailable, ask for it" instead of
-    # quietly omitting every visual check. figma_context already lives in
-    # development_info, so its absence belongs there too.
-    if request.figma_unavailable:
-        provenance["figma_unavailable"] = True
-        dev_for_prompt = dict(request.development_info or {})
-        dev_for_prompt["figma_unavailable"] = True
-        request = request.model_copy(update={"development_info": dev_for_prompt})
-        logger.warning(
-            "figma unavailable for %s; the plan will say so rather than skip "
-            "visual checks silently", request.ticket_key,
         )
 
     try:
@@ -1751,6 +1755,8 @@ async def generate_multi(
     aggregated_flags = {
         "had_pr_diff": False,
         "had_figma": False,
+        "figma_linked": False,
+        "figma_missing_reason": None,
         "had_parent": False,
         "linked_ticket_count": 0,
         "pr_count": 0,
@@ -1762,6 +1768,13 @@ async def generate_multi(
             aggregated_flags["had_pr_diff"] or flags["had_pr_diff"]
         )
         aggregated_flags["had_figma"] = aggregated_flags["had_figma"] or flags["had_figma"]
+        aggregated_flags["figma_linked"] = (
+            aggregated_flags["figma_linked"] or flags["figma_linked"]
+        )
+        # First ticket whose linked design is missing names the reason.
+        aggregated_flags["figma_missing_reason"] = (
+            aggregated_flags["figma_missing_reason"] or flags["figma_missing_reason"]
+        )
         aggregated_flags["had_parent"] = (
             aggregated_flags["had_parent"] or flags["had_parent"]
         )

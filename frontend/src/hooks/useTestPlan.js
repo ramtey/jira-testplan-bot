@@ -31,6 +31,8 @@ function buildTicketPayload(td) {
     // from a ticket that never had a design, and the plan would quietly skip
     // visual checks instead of telling the tester it couldn't make them.
     figma_unavailable: !!td.figma_unavailable,
+    // linked / included / why-not for the design, recorded on the run.
+    figma_status: td.figma_status || null,
     comments_unavailable: !!td.comments_unavailable,
     image_urls: td.attachments ? td.attachments.map((a) => a.url) : null,
     comments: td.comments || null,

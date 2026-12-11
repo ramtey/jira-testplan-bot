@@ -179,6 +179,10 @@ class FigmaContext:
     frames: list[FigmaFrame] | None = None  # Top-level frames/pages
     components: list[FigmaComponent] | None = None  # Reusable components
     version: str | None = None  # File version info
+    # The frame(s) the ticket's link pointed at (``node-id``), colon form. None
+    # for a whole-file read. Only these subtrees were fetched.
+    node_ids: list[str] | None = None
+    node_name: str | None = None  # name of the linked frame, when one was
 
 
 @dataclass
@@ -233,6 +237,9 @@ class ParentIssue:
     labels: list[str]
     attachments: list[Attachment] | None = None  # Images from parent ticket
     figma_context: FigmaContext | None = None    # Figma designs from parent ticket
+    # See JiraIssue.figma_status. Set whenever the parent's description links
+    # a design, read or not.
+    figma_status: dict | None = None
 
 
 @dataclass
@@ -352,6 +359,12 @@ class JiraIssue:
     # linked": one means the plan cannot check visual fidelity and should say
     # so, the other means there was nothing to check.
     figma_unavailable: bool = False
+    # What happened to the linked design, so a run can record it:
+    # {"linked": bool, "included": bool, "reason": str | None,
+    #  "source": "live" | "cache" | "stale_cache" | None, "where": "ticket" | "parent"}.
+    # ``reason`` says why a linked design is missing: rate_limited, no_access,
+    # no_token, auth_failed, error, bad_url. None when nothing was linked.
+    figma_status: dict | None = None
     # The comment fetch failed. An empty comment list and a comment list we
     # could not read arrive the same way otherwise, and a bounce reason or a
     # reproduction step living in a comment we never saw is exactly the
@@ -544,6 +557,8 @@ class GenerateTestPlanRequest(BaseModel):
     dev_status_unavailable: bool = False
     # See JiraIssue.figma_unavailable.
     figma_unavailable: bool = False
+    # See JiraIssue.figma_status. None from a browser payload that predates it.
+    figma_status: dict | None = None
     # See JiraIssue.comments_unavailable.
     comments_unavailable: bool = False
 
@@ -566,6 +581,7 @@ class TicketInput(BaseModel):
     assignee: str | None = None  # see GenerateTestPlanRequest.assignee (rule AT)
     dev_status_unavailable: bool = False
     figma_unavailable: bool = False
+    figma_status: dict | None = None
     comments_unavailable: bool = False
 
 

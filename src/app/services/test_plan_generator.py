@@ -68,6 +68,60 @@ logger = logging.getLogger(__name__)
 _CROSS_PROJECT_AC_ID_RE = re.compile(r"^CROSS-\d+$")
 
 
+_FIGMA_LINK_RE = re.compile(r"figma\.com/(?:file|design|proto)/", re.IGNORECASE)
+
+
+def derive_figma_flags(request: GenerateTestPlanRequest | TicketInput) -> dict:
+    """Three facts a run records about design context, kept apart.
+
+    - ``figma_linked``: the ticket (or its parent, or the tester's notes)
+      pointed at a Figma design.
+    - ``had_figma``: design context actually reached the prompt — from the
+      ticket's own link (development_info.figma_context) or the parent's
+      (parent_info.figma_context).
+    - ``figma_missing_reason``: linked but not included, and why
+      (rate_limited, no_access, no_token, auth_failed, error, bad_url,
+      not_fetched for a link only the tester's notes carry, unknown when the
+      payload predates figma_status).
+
+    Until 2026-12-11 ``had_figma`` was the only one, it ignored the parent's
+    design, and a linked-but-unreadable design recorded the same False as a
+    ticket with no design — 955 runs, 0 True, with no way to tell which.
+    """
+    dev_info = request.development_info or {}
+    parent = request.parent_info or {}
+    status = request.figma_status or {}
+    included = bool(dev_info.get("figma_context")) or bool(parent.get("figma_context"))
+    testing_ctx_str = json.dumps(request.testing_context or {})
+    texts = " ".join(
+        t for t in (request.description, parent.get("description"), testing_ctx_str)
+        if isinstance(t, str)
+    )
+    linked = (
+        included
+        or bool(status.get("linked"))
+        or bool(request.figma_unavailable)
+        or bool(_FIGMA_LINK_RE.search(texts))
+    )
+    reason = None
+    if linked and not included:
+        reason = status.get("reason")
+        if not reason:
+            if request.figma_unavailable:
+                reason = "unknown"
+            elif _FIGMA_LINK_RE.search(testing_ctx_str) and not _FIGMA_LINK_RE.search(
+                    " ".join(t for t in (request.description, parent.get("description"))
+                             if isinstance(t, str))):
+                reason = "not_fetched"
+            else:
+                reason = "unknown"
+    return {
+        "had_figma": included,
+        "figma_linked": linked,
+        "figma_missing_reason": reason,
+    }
+
+
 def derive_context_flags(request: GenerateTestPlanRequest | TicketInput) -> dict:
     dev_info = request.development_info or {}
     prs = dev_info.get("pull_requests") or []
@@ -79,15 +133,10 @@ def derive_context_flags(request: GenerateTestPlanRequest | TicketInput) -> dict
     linked_count = sum(
         len(v or []) for v in linked.values() if isinstance(v, list)
     )
-    # Fetched Figma designs live under development_info.figma_context (see
-    # plan_service.development_info_to_dict); a Figma link a tester pasted
-    # into the testing context counts too. Checking only testing_context left
-    # had_figma at 0 on every run.
-    testing_ctx_str = json.dumps(request.testing_context or {}).lower()
-    had_figma = bool(dev_info.get("figma_context")) or "figma" in testing_ctx_str
+    figma = derive_figma_flags(request)
     return {
         "had_pr_diff": had_pr_diff,
-        "had_figma": had_figma,
+        **figma,
         "had_parent": bool(request.parent_info),
         "linked_ticket_count": linked_count,
         "pr_count": len(prs),
