@@ -101,6 +101,48 @@ unattended (a unit-test task, a session-refresh task). Keep each as a fixed
 prefix, never a bare interpreter (`node`, `python3`, `ffmpeg`), because a bare
 interpreter can write anywhere and would undo the `Edit` scoping.
 
+## Runner logins
+
+A profile can name the logins its runner needs, so a lost session is
+recovered before a leg instead of failing every case:
+
+```json
+"logins": [{"label": "forms-integ", "surface": "ios"}]
+```
+
+`surface` is `ios` (needs `context.simulator_udid`, optional
+`context.app_bundle_id`) or `web` (needs `context.web_base_url`). Each label is
+a login Keychain item `tpb-uat:<label>`, holding the email as the account and
+the password as the secret; Vault stays the source of record.
+
+* **Loading.** `keychain-load.sh <label> <mount> <path> <EMAIL_KEY>
+  <PASSWORD_KEY>` (in the runner's `scripts/`) copies one login from Vault with
+  the password on stdin only; `--check` compares the Vault and Keychain hashes.
+  It needs a live Vault token and never logs in. The Keychain does not move
+  with `~/.config`: redo this on a new machine.
+* **Preflight.** Before a leg, the dispatcher runs `sim-signin.sh <udid> <label>
+  --probe` / `web-signin.sh <label> --base-url <url> --probe`. When the session
+  is gone it runs the same script without `--probe`, once; after a failed
+  attempt it waits an hour per login and surface (Okta locks accounts after
+  repeated failures; attempts are in `sessions/signin-attempts.json`). A
+  failure closes the leg `blocked_environment` with `needs sign-in as <label>
+  (<surface>): <reason>`. Exit codes: 2 challenge (MFA), 3 rejected, 4
+  unreachable, 5 needs sign-in, 6 Keychain item missing or locked.
+* **Web sessions** live in `~/.config/jira-testplan-bot/sessions/<label>.json`
+  (mode 600). A leg with a web login gets its own Playwright MCP server,
+  `uat-browser` (`--isolated --storage-state` on that file), the shared
+  `playwright` server is disallowed for the leg, and `UAT_WEB_STORAGE_STATE`
+  points `web-record.sh` at the same file. Sign-in itself records no video,
+  trace or screenshot.
+* **The runner never sees a password.** A profile with logins is refused
+  unless its settings deny `Bash(security:*)`, `Bash(/usr/bin/security:*)` and
+  `Read(~/Library/Keychains/**)`, and allow no broad `Bash`, no `security`
+  rule and none of the sign-in scripts (the dispatcher runs them, not the
+  runner). The template also denies reading the session files.
+* **iOS sign-in** types into the Okta sheet with idb: screen reads and taps
+  through the CLI, the password through idb's Python client in-process, so it
+  never appears in a process's arguments. It never boots, erases or installs.
+
 ## Rule behaviour (measured)
 
 * `Edit(//abs/path/**)` scopes the Write tool too; `Write(...)` path rules did

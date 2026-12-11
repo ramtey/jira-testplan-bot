@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -100,6 +101,17 @@ def build_prompt(run: dict, leg: str, profile: dict) -> str:
         methods = ", ".join(m.upper() for m in profile["http_allowed_methods"])
         lines.append(f"http_allowed_methods: {methods} (read-only leg: a case that needs any other "
                      "method is not_run permission_denied, and nothing else may write to the environment)")
+    for login in _logins(profile):
+        account = login_account(login["label"]) or "account unknown"
+        if login["surface"] == "web":
+            lines.append(f"web_login: {login['label']} ({account}). Use the {UAT_BROWSER} Playwright tools: "
+                         "they start signed in. The shared playwright profile is off for this leg. "
+                         "Landing on the sign-in page mid-run is not_run blocked_environment "
+                         f"'needs sign-in as {login['label']}'; never type credentials.")
+        else:
+            lines.append(f"ios_login: {login['label']} ({account}) is signed in on the simulator. "
+                         "Never sign out. Landing on Login mid-run is not_run blocked_environment "
+                         f"'needs sign-in as {login['label']}'; never type credentials.")
     lines += [
         "",
         f"Your run, cases and build answers come from the {MCP_NAME} tools, not from the tracker:",
@@ -156,6 +168,188 @@ def _check_profile(name: str, profile: dict) -> str | None:
     return None
 
 
+# ---------------------------------------------------------------- runner logins
+#
+# A profile may name the logins its runner needs:
+#   "logins": [{"label": "forms-integ", "surface": "ios"},
+#              {"label": "forms-integ", "surface": "web"}]
+# Each label is a Keychain item "tpb-uat:<label>" (keychain-load.sh). Before a
+# leg, the dispatcher probes each session and, when one is gone, runs the fixed
+# sign-in script (sim-signin.sh / web-signin.sh in the profile's scripts_dir),
+# which reads the password inside its own process. The runner never can: its
+# settings must deny `security` and the Keychain files (KEYCHAIN_DENY), and the
+# sign-in scripts are not on its allowlist. A leg whose sign-in fails is closed
+# blocked_environment with the reason, never left as a silent not-run.
+
+LOGIN_SURFACES = ("ios", "web")
+KEYCHAIN_DENY = ("Bash(security:*)", "Bash(/usr/bin/security:*)", "Read(~/Library/Keychains/**)")
+# Allow rules that would let the runner run `security` (or anything) itself.
+_BROAD_BASH = re.compile(r"^Bash(\((\*|:\*|[^)]*\bsecurity\b[^)]*)\))?$")
+SIGNIN_REASON = {1: "usage error", 2: "challenge (Okta asked for MFA or another factor)",
+                 3: "rejected (bad username or password, or the account is locked)",
+                 4: "unreachable", 5: "needs sign-in", 6: "Keychain item missing or locked"}
+# Okta locks an account after repeated failures: one automatic attempt per
+# login and surface per hour after a failed one.
+SIGNIN_RETRY_S = 3600
+UAT_BROWSER = "uat-browser"
+
+
+def _sessions_dir() -> Path:
+    return Path(os.path.expanduser(os.environ.get("UAT_SESSIONS_DIR")
+                                   or "~/.config/jira-testplan-bot/sessions"))
+
+
+def session_file(label: str) -> Path:
+    return _sessions_dir() / f"{label}.json"
+
+
+def _logins(profile: dict) -> list[dict]:
+    return [x for x in (profile.get("logins") or []) if isinstance(x, dict)]
+
+
+def _web_login(profile: dict) -> dict | None:
+    return next((x for x in _logins(profile) if x.get("surface") == "web"), None)
+
+
+def _check_logins(name: str, profile: dict) -> str | None:
+    """Config problems with a profile's logins, or None."""
+    raw = profile.get("logins")
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or len(_logins(profile)) != len(raw):
+        return f"profile {name}: logins must be a list of {{label, surface}} objects"
+    ctx = profile.get("context") or {}
+    for x in raw:
+        label, surface = x.get("label"), x.get("surface")
+        if not isinstance(label, str) or not re.fullmatch(r"[a-z0-9-]+", label):
+            return f"profile {name}: login label {label!r} must be lowercase letters, digits and dashes"
+        if surface not in LOGIN_SURFACES:
+            return f"profile {name}: login {label} surface must be one of {', '.join(LOGIN_SURFACES)}"
+        if surface == "ios" and not ctx.get("simulator_udid"):
+            return f"profile {name}: ios login {label} needs context.simulator_udid"
+        if surface == "web" and not ctx.get("web_base_url"):
+            return f"profile {name}: web login {label} needs context.web_base_url"
+    if not ctx.get("scripts_dir"):
+        return f"profile {name}: logins need context.scripts_dir (where the sign-in scripts live)"
+    return _check_secret_deny(name, profile)
+
+
+def _check_secret_deny(name: str, profile: dict) -> str | None:
+    """A profile with logins runs a runner beside Keychain items. Its settings
+    must deny every way to read them, and must not allow Bash broadly."""
+    path = Path(os.path.expanduser(profile["settings"]))
+    try:
+        perms = json.loads(path.read_text()).get("permissions") or {}
+    except (OSError, ValueError) as e:
+        return f"profile {name}: settings {path} unreadable ({type(e).__name__})"
+    deny = set(perms.get("deny") or [])
+    missing = [r for r in KEYCHAIN_DENY if r not in deny]
+    if missing:
+        return (f"profile {name}: settings {path} must deny {', '.join(missing)} "
+                "before a runner works beside stored logins")
+    broad = [r for r in perms.get("allow") or [] if isinstance(r, str) and _BROAD_BASH.match(r)]
+    signin = [r for r in perms.get("allow") or [] if isinstance(r, str)
+              and re.search(r"(sim-signin|web-signin|sim_signin|keychain-load)", r)]
+    if broad or signin:
+        return f"profile {name}: settings {path} allow {', '.join(broad + signin)}, which would let the runner read a stored password"
+    return None
+
+
+def login_account(label: str) -> str | None:
+    """The login's email from the Keychain item's metadata (never its password)."""
+    try:
+        r = subprocess.run(["security", "find-generic-password", "-s", f"tpb-uat:{label}"],
+                           capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    m = re.search(r'"acct"<blob>="([^"]*)"', r.stdout)
+    return m.group(1) if r.returncode == 0 and m else None
+
+
+def _signin_cmd(profile: dict, login: dict, *, probe: bool) -> list[str]:
+    ctx = profile.get("context") or {}
+    scripts = os.path.expanduser(ctx["scripts_dir"])
+    if login["surface"] == "ios":
+        cmd = ["bash", f"{scripts}/sim-signin.sh", ctx["simulator_udid"], login["label"]]
+        if ctx.get("app_bundle_id"):
+            cmd += ["--bundle-id", ctx["app_bundle_id"]]
+    else:
+        cmd = ["bash", f"{scripts}/web-signin.sh", login["label"], "--base-url", ctx["web_base_url"],
+               "--state", str(session_file(login["label"]))]
+    return cmd + (["--probe"] if probe else [])
+
+
+def _run_signin(cmd: list[str], timeout: int) -> tuple[int, str]:
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return 4, f"timed out after {timeout}s"
+    line = (r.stdout.strip().splitlines() or [""])[-1] or (r.stderr.strip().splitlines() or [""])[-1]
+    return r.returncode, line[:300]
+
+
+def _attempts_file() -> Path:
+    return _sessions_dir() / "signin-attempts.json"
+
+
+def _attempts() -> dict:
+    try:
+        data = json.loads(_attempts_file().read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _record_attempt(key: str, code: int, line: str) -> None:
+    data = _attempts()
+    data[key] = {"at": time.time(), "code": code, "line": line}
+    f = _attempts_file()
+    f.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    f.write_text(json.dumps(data, indent=1))
+
+
+def _preflight_login(profile: dict) -> str | None:
+    """Prove each login's session works; sign in once if it does not. A
+    problem naming the login and the reason, or None."""
+    for login in _logins(profile):
+        label, surface = login["label"], login["surface"]
+        who = f"{label} ({surface})"
+        code, line = _run_signin(_signin_cmd(profile, login, probe=True), timeout=180)
+        if code == 0:
+            continue
+        if code != 5:
+            return f"needs sign-in as {who}: the session check failed, {SIGNIN_REASON.get(code, f'exit {code}')}: {line}"
+        key = f"{surface}:{label}"
+        last = _attempts().get(key) or {}
+        age = time.time() - float(last.get("at") or 0)
+        if last and last.get("code") != 0 and age < SIGNIN_RETRY_S:
+            nxt = time.strftime("%H:%M", time.localtime(float(last["at"]) + SIGNIN_RETRY_S))
+            return (f"needs sign-in as {who}: the last automatic sign-in {int(age // 60)} min ago ended "
+                    f"{SIGNIN_REASON.get(last.get('code'), 'exit ' + str(last.get('code')))} "
+                    f"({last.get('line', '')}); next try after {nxt}, to stay clear of an Okta lockout")
+        console.print(f"  [dim]{who}: {line}; signing in[/dim]")
+        code, line = _run_signin(_signin_cmd(profile, login, probe=False), timeout=300)
+        _record_attempt(key, code, line)
+        if code != 0:
+            return f"needs sign-in as {who}: automatic sign-in {SIGNIN_REASON.get(code, f'exit {code}')}: {line}"
+        console.print(f"  [dim]{who}: {line}[/dim]")
+    return None
+
+
+def _mcp_servers(profile: dict, env_vars: dict) -> dict:
+    """The leg's MCP config. A profile with a web login gets its own isolated
+    Playwright server on that login's session file: the shared persistent
+    profile (Ram's) is never opened by a runner that has stored logins."""
+    servers = {MCP_NAME: {"command": _mcp_command(), "args": [], "env": env_vars}}
+    web = _web_login(profile)
+    if web:
+        servers[UAT_BROWSER] = {"command": "npx", "args": [
+            "-y", "@playwright/mcp@latest", "--isolated",
+            "--storage-state", str(session_file(web["label"])),
+            "--viewport-size", "1440x900"], "env": {}}
+    return {"mcpServers": servers}
+
+
 def run_leg(run: dict, leg: str, profile: dict, *, wall_clock_min: int, budget_usd: float | None) -> dict:
     """Run one leg's agent to completion (or the wall-clock cap) and return
     what finalize needs. Never raises for a runner failure: it is reported."""
@@ -166,8 +360,7 @@ def run_leg(run: dict, leg: str, profile: dict, *, wall_clock_min: int, budget_u
                 "UAT_HTTP_ALLOWED_HOSTS": ",".join(profile.get("http_allowed_hosts") or []),
                 "UAT_HTTP_ALLOWED_METHODS": ",".join(m.upper() for m in profile.get("http_allowed_methods") or [])}
     mcp_config = evidence / f"mcp-{leg}.json"
-    mcp_config.write_text(json.dumps({"mcpServers": {MCP_NAME: {
-        "command": _mcp_command(), "args": [], "env": env_vars}}}, indent=1))
+    mcp_config.write_text(json.dumps(_mcp_servers(profile, env_vars), indent=1))
     stream = evidence / f"stream-{leg}.jsonl"
     cmd = ["claude", "-p", build_prompt(run, leg, profile),
            "--agent", profile["agent"],
@@ -176,12 +369,19 @@ def run_leg(run: dict, leg: str, profile: dict, *, wall_clock_min: int, budget_u
            "--mcp-config", str(mcp_config),
            "--allowedTools", f"mcp__{MCP_NAME}",
            "--output-format", "stream-json", "--verbose"]
+    proc_env = None
+    web = _web_login(profile)
+    if web:
+        cmd.insert(cmd.index("--allowedTools") + 2, f"mcp__{UAT_BROWSER}")
+        cmd += ["--disallowedTools", "mcp__playwright"]
+        # web-record.sh reads the same session for walkthrough videos.
+        proc_env = {**os.environ, "UAT_WEB_STORAGE_STATE": str(session_file(web["label"]))}
     if profile.get("model"):
         cmd += ["--model", profile["model"]]
     started = time.monotonic()
     with stream.open("w") as out, open(os.devnull) as devnull:
         proc = subprocess.Popen(cmd, cwd=os.path.expanduser(profile["cwd"]), stdin=devnull,
-                                stdout=out, stderr=subprocess.STDOUT)
+                                stdout=out, stderr=subprocess.STDOUT, env=proc_env)
         _post(f"/uat-runs/{run['run_id']}/legs/{leg}/start",
               {"pid": proc.pid, "host": socket.gethostname(), "model": profile.get("model")})
         console.print(f"  [dim]pid {proc.pid}, transcript {stream}[/dim]")
@@ -303,7 +503,8 @@ def run_pending_legs(run: dict, profiles: dict, legs: list[str] | None = None) -
             continue
         profile = profiles.get(name) or {}
         console.print(f"\n[bold]Leg {name}[/bold]")
-        problem = _check_profile(name, profile) or _preflight_device(profile)
+        problem = (_check_profile(name, profile) or _check_logins(name, profile)
+                   or _preflight_device(profile) or _preflight_login(profile))
         if problem:
             console.print(f"  [red]{problem}[/red]")
             view = _post(f"/uat-runs/{run['run_id']}/legs/{name}/finalize",

@@ -18,7 +18,11 @@
       "mcp__playwright__browser_run_code_unsafe",
       "AskUserQuestion",
       "WebFetch",
-      "WebSearch"
+      "WebSearch",
+      "Bash(security:*)",
+      "Bash(/usr/bin/security:*)",
+      "Read(~/Library/Keychains/**)",
+      "Read(~/.config/jira-testplan-bot/sessions/**)"
     ]
   }
 }
