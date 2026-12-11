@@ -73,7 +73,7 @@ from ..repositories import (
     watcher_heartbeat_repository,
 )
 from ..source_grounding import PR_STATE_MERGED, classify_pr_state
-from . import auto_post, plan_service, related_tickets
+from . import auto_post, integ_waits, plan_service, related_tickets
 
 logger = logging.getLogger(__name__)
 
@@ -911,6 +911,12 @@ async def sweep_auto_post(
                 jira, key, dry_run=dry_run, trigger=auto_post.TRIGGER_SWEEP
             )
         )
+        db = integ_waits.current_db()
+        if not dry_run and status_name == testing and db is not None:
+            # When a person can start testing: the start of any integ wait.
+            await integ_waits.safely(
+                integ_waits.record_entered, db, key, jira=jira,
+                lookback_hours=watch_schedule.lookback_hours(settings.auto_post_lookback_hours))
         if settings.uat_auto_queue and not dry_run and status_name == testing:
             await _queue_uat_run(key, status_name, result)
     return result

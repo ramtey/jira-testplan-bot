@@ -489,6 +489,27 @@ async def walkthrough_audit_run():
     return {"tickets": await walkthrough_audit.run_and_store(get_db())}
 
 
+@router.get("/integ-waits")
+async def integ_wait_summary(since: str | None = None, until: str | None = None):
+    """h4's numbers, re-runnable: tickets entering testing, waits for a fix to
+    reach integ (hours, from the In Testing move), and repos whose integ
+    build could not be read. ``since`` / ``until``: ``YYYY-MM-DD`` (UTC)."""
+    from datetime import datetime, timezone
+
+    from .services import integ_waits
+
+    def day(v: str | None, name: str):
+        if not v:
+            return None
+        try:
+            return datetime.strptime(v, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        except ValueError:
+            raise HTTPException(status_code=422, detail=f"{name} must be YYYY-MM-DD")
+
+    s = await integ_waits.summary(get_db(), since=day(since, "since"), until=day(until, "until"))
+    return {**s, "text": integ_waits.render(s)}
+
+
 @router.get("/health/uat")
 async def uat_health():
     """Dispatcher liveness and the runs waiting on a person. 503 if unreadable."""

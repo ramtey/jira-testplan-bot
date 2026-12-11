@@ -25,6 +25,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import uuid
 from dataclasses import asdict
 from pathlib import Path
@@ -145,10 +146,22 @@ def _build_for(target: dict, prs: list[dict]) -> dict:
         return {**out, "detail": "no deploy-state source configured; the UI gate is the only check"}
     # Repos name the same environment differently (integ, integ-west), so the
     # setting is an ordered list and each repo uses the first name it has.
+    # A label may carry the image it is (``integ-west (agent-coach-api)``) or
+    # its cluster (``integ.integ-west``); with no exact name, any copy in the
+    # same environment family is the environment under test (h4: agent-coach
+    # and broker-wrapped had integ copies the exact match never saw).
+    from ..deploy_check import env_family
+
     wanted = [e.strip() for e in (settings.uat_test_env or "").split(",") if e.strip()]
     have = {d.get("env") for d in deploys}
-    env = next((e for e in wanted if e in have), None)
-    chosen = [d for d in deploys if d.get("env") == env] if wanted else deploys
+    env = next((e for e in wanted if any(_env_base(d.get("env")) == e for d in deploys)), None)
+    if env is not None:
+        chosen = [d for d in deploys if _env_base(d.get("env")) == env]
+    elif wanted:
+        fams = {env_family(e) for e in wanted} - {None}
+        chosen = [d for d in deploys if env_family(d.get("env")) in fams]
+    else:
+        chosen = deploys
     if not chosen:
         # No source for the environment under test is the same as no source at
         # all: the runner's UI gate is the only check. Blocking here stopped
@@ -157,10 +170,12 @@ def _build_for(target: dict, prs: list[dict]) -> dict:
         envs = ", ".join(sorted(str(e) for e in have))
         return {**out, "detail": f"{repo} has no deploy-state source for UAT_TEST_ENV="
                                  f"{settings.uat_test_env} (has: {envs}); the UI gate is the only check"}
-    if len(chosen) > 1:
+    if len(chosen) > 1 and not wanted:
         envs = ", ".join(sorted(str(d.get("env")) for d in chosen))
         return {**out, "status": "unverifiable", "source": "deploy_state",
                 "detail": f"UAT_TEST_ENV is not set and {repo} deploys to {envs}"}
+    if len(chosen) > 1:
+        return _build_from_copies(out, chosen)
     d = chosen[0]
     out.update(source="deploy_state", env=d.get("env"), deployed_commit=d.get("deployed_commit"))
     if d.get("error") or d.get("included") is None:
@@ -173,6 +188,35 @@ def _build_for(target: dict, prs: list[dict]) -> dict:
     return {**out, "status": "not_included",
             "detail": f"{d.get('env')} runs {d.get('tag') or d.get('deployed_commit')}, "
                       f"which does not contain {(out['merge_commit'] or '')[:7]}{why}"}
+
+
+def _env_base(label: str | None) -> str:
+    """``integ-west`` for ``integ-west (agent-coach-api)``."""
+    return re.sub(r"\s*\(.*\)\s*$", "", str(label or "")).strip()
+
+
+def _build_from_copies(out: dict, chosen: list[dict]) -> dict:
+    """Several copies in the environment under test (a monorepo's images, or
+    one per cluster): the same rule as the sign-off deploy check. Copies that
+    do not ship the change are left out; any copy without the fix is
+    ``not_included``, any unreadable one ``unverifiable``."""
+    copies = [d for d in chosen if d.get("ships") is not False] or chosen
+    labels = ", ".join(sorted(str(d.get("env")) for d in copies))
+    out.update(source="deploy_state", env=labels,
+               deployed_commit=", ".join(sorted({str(d.get("deployed_commit")) for d in copies
+                                                 if d.get("deployed_commit")})) or None)
+    missing = [d for d in copies if not d.get("error") and d.get("included") is False]
+    unknown = [d for d in copies if d.get("error") or d.get("included") is None]
+    if missing:
+        where = "; ".join(f"{d.get('env')} runs {d.get('tag') or d.get('deployed_commit')}" for d in missing)
+        return {**out, "status": "not_included",
+                "detail": f"{where}, which does not contain {(out['merge_commit'] or '')[:7]}"}
+    if unknown:
+        why = "; ".join(f"{d.get('env')}: {d.get('error') or d.get('detail') or 'comparison failed'}"
+                        for d in unknown)
+        return {**out, "status": "unverifiable", "detail": why}
+    notes = "; ".join(d["detail"] for d in copies if d.get("detail"))
+    return {**out, "status": "included", "detail": notes or None}
 
 
 async def read_ticket_builds(ticket_key: str, *, jira: JiraClient | None = None) -> dict:
@@ -557,19 +601,24 @@ async def start_run(db: AsyncIOMotorDatabase, *, ticket_key: str, trigger: str =
         raise RunRefused("run_active", f"run {existing.id} is already {existing.status} for {key}",
                          run_id=existing.id)
     profiles = load_profiles() if profiles is None else profiles
-    ticket = await _read_ticket(key, jira)
+    ticket = await _read_ticket(key, jira, db)
     run = await _create(db, key, run_row, plan, trigger=trigger, dry_run=dry_run,
                         budget_usd=budget_usd, status="running")
     return await route_round(db, run, ticket=ticket, profiles=profiles)
 
 
-async def _read_ticket(key: str, jira: JiraClient | None) -> dict:
+async def _read_ticket(key: str, jira: JiraClient | None, db=None, run_id: int | None = None) -> dict:
     try:
         ticket = await read_ticket_builds(key, jira=jira)
     except Exception as e:
         raise RunRefused("ticket_unreadable",
                          f"{key} could not be read ({type(e).__name__}: {e}); no case was routed",
                          status=503)
+    if db is not None and not ticket["dev_status_unavailable"]:
+        from . import integ_waits
+
+        await integ_waits.safely(integ_waits.observe, db, key, ticket["builds"], source="build_check",
+                                 jira=jira, run_id=run_id)
     if ticket["dev_status_unavailable"]:
         raise RunRefused("ticket_unreadable",
                          f"the tracker did not return {key}'s pull requests; builds cannot be checked",
@@ -604,7 +653,7 @@ async def route_round(db: AsyncIOMotorDatabase, run: UatRun, *, ticket: dict | N
     a person passes while the run waits is not routed again.
     """
     profiles = load_profiles() if profiles is None else profiles
-    ticket = ticket or await _read_ticket(run.ticket_key, jira)
+    ticket = ticket or await _read_ticket(run.ticket_key, jira, db, run.id)
     found = await plan_repository.get_plan_with_cases(db, plan_id=run.plan_id)
     if found is None:
         raise RunRefused("plan_missing", f"plan {run.plan_id} of run {run.id} is gone", status=500)

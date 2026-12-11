@@ -59,9 +59,14 @@ def env_family(label: str | None) -> str | None:
     """``integ`` / ``staging`` / ``prod`` for a deploy-source label, or None.
 
     Labels are whatever the source is keyed by: ``integ``, ``integ-west``,
-    ``staging-east``, ``ss-prod-west``, ``integ (skysights-api)``.
+    ``staging-east``, ``ss-prod-west``, ``integ (skysights-api)``, or
+    ``<env>.<cluster>`` (fnf-deployments: ``integ.integ-west``), where the
+    environment is the part before the dot: ``dev.integ-west`` is a dev copy
+    running on the integ cluster, not integ.
     """
     text = re.sub(r"\(.*?\)", "", str(label or "")).strip().lower()
+    if "." in text:
+        text = text.split(".", 1)[0]
     if re.search(r"(?:^|[^a-z])integ|(?:^|[^a-z])int(?:$|[^a-z])", text):
         return "integ"
     if "stag" in text:
@@ -320,6 +325,13 @@ async def check(ticket_key: str, step: str, envs: Iterable[str] | None = None, *
             return {**failed(step, envs, f"the deploy state could not be read ({type(exc).__name__})"),
                     "ticket_key": key}
         _cache[key] = (time.monotonic(), builds)
+        if not builds.get("dev_status_unavailable"):
+            from .services import integ_waits
+
+            db = integ_waits.current_db()
+            if db is not None:
+                await integ_waits.safely(integ_waits.observe, db, key, builds.get("builds") or [],
+                                         source="deploy_check", jira=jira)
     return {**evaluate(builds, step, envs), "ticket_key": key}
 
 
