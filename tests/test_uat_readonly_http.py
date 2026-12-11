@@ -121,6 +121,8 @@ def test_the_leg_env_carries_the_method_list(tmp_path, monkeypatch):
         raise Stop
 
     monkeypatch.setattr(uat_run_cmd.subprocess, "Popen", popen)
+    # The pre-push snapshot has no installed testplan-uat-mcp entry point.
+    monkeypatch.setattr(uat_run_cmd, "_mcp_command", lambda: "/bin/true")
     run = {"run_id": 7, "ticket_key": "SK-3174", "evidence_dir": str(tmp_path / "ev")}
     with pytest.raises(Stop):
         uat_run_cmd.run_leg(run, "skyslope-mcp", _profile(tmp_path, **READ_ONLY), wall_clock_min=1, budget_usd=None)
