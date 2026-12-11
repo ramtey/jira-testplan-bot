@@ -672,9 +672,16 @@ class AdoptPlanRequest(BaseModel):
 class TestPlanProgressUpdateRequest(BaseModel):
     """Request body for saving a ticket's shared test-plan progress: the full set
     of checked test-case ids (e.g. ["happy_path:0", "edge_cases:2"]). The client
-    sends the complete set each save, so the stored value is replaced wholesale."""
+    sends the complete set each save, so the stored value is replaced wholesale.
+
+    ``actor`` says who produced the marks this save adds or clears:
+    ``local_runner`` (qa-runner's ``mark-passed.sh``), ``swarm`` (Swarm's
+    results, entered by the person who received them) or ``human`` (a person,
+    as ``QA_ACTOR_EMAIL``). Omitted, the marks are ``legacy_unknown``: this
+    route cannot tell a person from a script, and it never guesses."""
 
     checked_ids: list[str] = []
+    actor: Literal["local_runner", "swarm", "human"] | None = None
 
 
 class CaseResultRequest(BaseModel):

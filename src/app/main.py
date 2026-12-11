@@ -1285,8 +1285,9 @@ async def put_test_plan_progress(
     Kept for callers that still send the whole set (the runner's
     ``mark-passed.sh``; a browser tab loaded before the per-case endpoint). The
     difference from the current set is recorded as results — a pass per added
-    id, a clear per removed one — under ``legacy_unknown``, since this route
-    cannot tell a person from a script. The browser now sends one case at a
+    id, a clear per removed one — under the ``actor`` the body names
+    (``local_runner``, ``swarm``, ``human``), else ``legacy_unknown``, since
+    this route cannot tell a person from a script. The browser now sends one case at a
     time to ``POST /plans/{id}/results``: a whole-set save erased any mark
     written between its last read and its write.
 
@@ -1327,14 +1328,15 @@ async def put_test_plan_progress(
         db, progress_key=progress_key
     )
     have = set(json.loads(current.checked_ids)) if current else set()
+    actor, source = await case_result_repository.actor_for_kind(db, request.actor)
     row, _added, _removed = await test_plan_progress_repository.record_marks(
         db,
         progress_key=progress_key,
         plan_id=None,
         add=wanted - have,
         remove=have - wanted,
-        actor=dict(case_result_repository.LEGACY_ACTOR),
-        source="put",
+        actor=actor,
+        source=source,
     )
     return _serialize_progress(row)
 

@@ -165,6 +165,9 @@ class HandoffAction(BaseModel):
     # Sending (or marking sent) needs this set by the person who clicked.
     confirm: bool = False
     note: str | None = None
+    # results-received only: Swarm's verdicts, [{case_id, status, note?}].
+    # Recorded as Swarm's case results; needs confirm.
+    results: list[dict[str, Any]] | None = None
 
 
 @router.get("/tickets/{ticket_key}/test-route")
@@ -198,7 +201,8 @@ async def ticket_handoff_action(ticket_key: str, action: str, request: HandoffAc
     elif action == "mark-sent":
         doc = await swarm_handoff.mark_sent(db, ticket_key, confirm=request.confirm, note=request.note)
     elif action == "results-received":
-        doc = await swarm_handoff.results_received(db, ticket_key)
+        doc = await swarm_handoff.results_received(db, ticket_key, results=request.results,
+                                                   confirm=request.confirm)
     elif action == "run-locally":
         doc = await swarm_handoff.run_locally(db, ticket_key)
     elif action == "recheck":

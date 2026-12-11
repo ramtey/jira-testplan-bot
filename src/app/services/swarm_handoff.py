@@ -548,8 +548,49 @@ async def mark_sent(db, key: str, *, confirm: bool, note: str | None = None) -> 
         "handoff.sent": {"at": utcnow(), "by": actor, "by_hand": True, "note": (note or "").strip() or None}})
 
 
-async def results_received(db, key: str) -> dict:
+SWARM_RESULT_STATUSES = ("passed", "failed", "not_run")
+
+
+async def results_received(db, key: str, *, results: list[dict] | None = None,
+                           confirm: bool = False) -> dict:
+    """Mark a sent handoff's results received and, when ``results`` is given,
+    record Swarm's verdicts as case results (actor ``swarm``, source
+    ``swarm_import``) so the Tested by line can say Swarm. Each result is
+    ``{case_id, status: passed|failed|not_run, note?}``; a case must be one
+    the handoff gave Swarm. Recording needs ``confirm``: the person entering
+    them vouches these are Swarm's verdicts, so they tick boxes at once.
+    Everything is checked before anything is written."""
+    from ..repositories import case_result_repository
+
     doc = await _route_or_404(db, key)
+    if results:
+        if not confirm:
+            raise _err(422, "confirm_required", "recording Swarm's results needs an explicit confirmation")
+        state = (doc.get("handoff") or {}).get("state")
+        if state not in ("sent", "results_received"):
+            raise _err(409, "handoff_state", f"the handoff is {state}; results come back only after it is sent")
+        handed = set((doc.get("cases") or {}).get("swarm") or [])
+        key_ = doc.get("progress_key")
+        if not key_:
+            raise _err(409, "no_progress_key", "this route has no progress key to record results under")
+        bad = [r for r in results if not isinstance(r, dict) or r.get("case_id") not in handed
+               or r.get("status") not in SWARM_RESULT_STATUSES]
+        if bad:
+            raise _err(422, "bad_results", "each result needs a case_id the handoff gave Swarm ("
+                       + ", ".join(sorted(handed)) + ") and a status of passed, failed or not_run")
+        actor, source = await case_result_repository.actor_for_kind(db, "swarm")
+        for r in results:
+            note = (r.get("note") or "").strip()
+            extra: dict[str, Any] = {}
+            if note and r["status"] != "not_run":
+                extra["evidence"] = [{"kind": "assertion", "text": note[:500]}]
+            if r["status"] == "not_run":
+                extra["not_run"] = {"code": "swarm_not_run", "detail": note or "Swarm did not run it"}
+            await case_result_repository.record(
+                db, progress_key=key_, plan_id=doc.get("plan_id"), case_id=r["case_id"],
+                status=r["status"], actor=actor, source=source, **extra)
+        if state == "results_received":
+            return await db[qa_router.COLLECTION].find_one({"_id": doc["_id"]})
     return await _set_state(db, doc, "results_received", expect=("sent",))
 
 

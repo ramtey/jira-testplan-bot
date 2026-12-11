@@ -18,6 +18,31 @@ LEGACY_ACTOR: dict[str, Any] = {
 }
 
 
+# Sources whose agent results tick a box without a run review. qa-runner's
+# ``mark-passed.sh`` (a run Ram started by hand, whose marks always ticked
+# boxes as ``legacy_unknown`` before they named their actor) and Swarm's
+# results entered by the person who received them. A UAT run's results
+# (source ``runner``) still wait for a person's approval of the run.
+DIRECT_MARK_SOURCES = frozenset({"runner_mark", "swarm_import"})
+
+LOCAL_RUNNER_ACTOR: dict[str, Any] = {"kind": "agent", "name": "local runner"}
+SWARM_ACTOR: dict[str, Any] = {"kind": "agent", "name": "swarm"}
+
+
+async def actor_for_kind(db: AsyncIOMotorDatabase, kind: str | None) -> tuple[dict[str, Any], str]:
+    """``(actor, source)`` for a whole-set save that names who marked:
+    ``local_runner``, ``swarm`` or ``human``. None (an old caller) stays
+    ``legacy_unknown`` with source ``put``: never guessed."""
+    if kind == "local_runner":
+        return dict(LOCAL_RUNNER_ACTOR), "runner_mark"
+    if kind == "swarm":
+        human = await human_actor(db)
+        return {**SWARM_ACTOR, "entered_by": human.get("email")}, "swarm_import"
+    if kind == "human":
+        return await human_actor(db), "put"
+    return dict(LEGACY_ACTOR), "put"
+
+
 async def human_actor(db: AsyncIOMotorDatabase) -> dict[str, Any]:
     """The person using this app, as an actor.
 

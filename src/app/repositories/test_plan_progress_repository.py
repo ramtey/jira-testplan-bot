@@ -45,10 +45,16 @@ def counts_towards_checked(result: CaseResult) -> bool:
       (SK-3320 plan 884: a router ``not_run`` written after five human passes
       showed them as Not Run while the checklist still had them ticked, and
       approving the run would have unticked them).
+    * An agent's direct mark (``case_result_repository.DIRECT_MARK_SOURCES``:
+      qa-runner's ``mark-passed.sh``, Swarm results a person entered) counts
+      at once, as it did when those saves were recorded as ``legacy_unknown``:
+      naming the actor must not stop the box ticking. Not Run still never counts.
     """
     kind = (result.actor or {}).get("kind")
     if kind == "agent":
-        return bool(result.review_approved) and result.status != "not_run"
+        if result.status == "not_run":
+            return False
+        return bool(result.review_approved) or result.source in case_result_repository.DIRECT_MARK_SOURCES
     return True
 
 
