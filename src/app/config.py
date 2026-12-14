@@ -404,6 +404,14 @@ class Settings(BaseSettings):
     # has one, else its "integ-west". Unset works only for repos that deploy to
     # a single environment; others are reported unverifiable.
     uat_test_env: str = ""
+    # The branch lines a build on integ may come from (n30): an image tag's
+    # line is the tag without its commit suffix (dev-1a9251f -> dev). Comma
+    # separated; an entry may be a glob (release*). Release and hotfix builds
+    # count: they carry dev's work (SK-3031's cherry-pick read as deployed).
+    # A build from any other line
+    # (featureforms-reskin-climb-c78477f) holds UAT runs and Swarm handoffs
+    # with "not a dev build", unless it is a branch of the ticket's own PRs.
+    integ_expected_build_lines: str = "dev,develop,main,master,release*,hotfix*"
     # Additional Jira project keys to search for UAT bug duplicates.
     uat_bug_project_keys: list[str] = []
     # Where each run's evidence (screenshots, video, results spool) is written:

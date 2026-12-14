@@ -12,7 +12,8 @@ Gates, all required:
 * the handoff is ``pending_approval`` on the live plan, with clean PII and
   annotation scans (the same refusals as the Send button);
 * the deploy check passes: the stored gate is ``confirmed`` and a fresh read
-  of the ticket's builds still confirms it;
+  of the ticket's builds still confirms it (a fresh read that finds integ on
+  another branch's build, n30, holds it as ``wrong_build``);
 * at most ``SWARM_MAX_CASES`` (10) cases;
 * Swarm is not busy: no other handoff holds its slot (``qa_router.slot_windows``,
   the router's rule), and the
@@ -148,8 +149,9 @@ async def _fresh_gate(doc: dict, *, read_builds) -> dict:
                     for r in (placement.get(cid) or {}).get("repos") or []})
     gate = swarm_handoff.build_gate(check, ticket, repos)
     if gate["status"] == "confirmed":
-        return _gate("deploy_check_fresh", True, gate["dm"])
-    return _gate("deploy_check_fresh", False, f"a fresh deploy check says {gate['status']}: {gate['text']}")
+        return {**_gate("deploy_check_fresh", True, gate["dm"]), "status": gate["status"]}
+    return {**_gate("deploy_check_fresh", False, f"a fresh deploy check says {gate['status']}: {gate['text']}"),
+            "status": gate["status"], "wrong_build": gate.get("wrong_build") or []}
 
 
 async def prepare(db, key: str, *, slack_read: dict | None, read_builds=None) -> dict:

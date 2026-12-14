@@ -419,6 +419,12 @@ export default function UatReviewPanel({ ticketKey }) {
           <Alert tone="muted" title={view.status === 'superseded' ? 'Superseded' : 'Cancelled'}>{view.status_reason}</Alert>
         )}
 
+        {(view.builds || []).some((b) => (b.wrong_build || []).length) && (
+          <Alert tone="warning" title="Integ is not on a dev build">
+            {[...new Set(view.builds.flatMap((b) => b.wrong_build || []))].join('; ')}
+          </Alert>
+        )}
+
         {(view.builds || []).length > 0 && (
           <div className="uat-builds">
             {view.builds.map((b) => (

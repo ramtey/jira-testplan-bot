@@ -2,7 +2,8 @@
 // the UAT results comment say it. The backend decides the status; this file
 // only words it. Plain JS so the comment formatter can run it under node.
 //
-// status: 'ok' (nothing to confirm), 'warning' (a read shows a fix missing),
+// status: 'ok' (nothing to confirm), 'warning' (a read shows a fix missing,
+// or integ on another branch's build: `wrong_build` lists those, n30),
 // 'unconfirmed' (a read failed: "couldn't confirm deploy", never "deployed").
 
 export const needsConfirmation = (check) => Boolean(check && check.needs_confirmation)
@@ -11,6 +12,8 @@ export const needsConfirmation = (check) => Boolean(check && check.needs_confirm
 export const deployCheckTitle = (check) => {
   if (!check) return null
   if (check.status === 'warning') {
+    const missing = (check.repos || []).some((r) => r.state === 'not_deployed')
+    if ((check.wrong_build || []).length && !missing) return 'Integ is not on a dev build'
     const fams = check.step === 'release' ? 'staging or prod' : (check.families || []).join(' / ')
     return `Fix not on ${fams || 'the test environment'}`
   }

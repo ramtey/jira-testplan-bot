@@ -226,16 +226,20 @@ def _env_label(target: dict | None, family: str) -> str:
 
 def build_gate(check: dict, ticket: dict, repos: list[str]) -> dict:
     """``{"status", "text", "dm", "builds", "lines"}`` for the repos the handed-off
-    cases exercise. ``status``: confirmed / swarm_checks / not_deployed."""
+    cases exercise. ``status``: confirmed / swarm_checks / wrong_build /
+    not_deployed. ``wrong_build`` (n30): integ runs another branch's build
+    (a feature/* reskin), so the handoff is held like a missing fix."""
     targets = {t["repo"]: t for t in ticket.get("targets") or []}
     entries = [r for r in check.get("repos") or [] if not repos or r["repo"] in repos]
     family = (check.get("families") or ["integ"])[0]
     when = _clock(datetime.fromisoformat(check["checked_at"])) if check.get("checked_at") else "now"
-    builds, confirmed, tags, to_check, missing = [], [], [], [], []
+    builds, confirmed, tags, to_check, missing, wrong = [], [], [], [], [], []
     for e in entries:
         if e["state"] == "not_applicable":
             continue
         name, sha = short_name(e["repo"]), (e.get("commit") or "")[:7]
+        # The why, also when the fix is missing: integ on another branch's build.
+        wrong.extend(w for w in e.get("wrong_build") or [] if w not in wrong)
         prs = [m for m in e.get("matched") or [] if m.get("number")]
         pr_words = ", ".join(f"#{m['number']}" for m in prs)
         builds.append({"repo": e["repo"], "env": _env_label(targets.get(e["repo"]), family),
@@ -250,13 +254,20 @@ def build_gate(check: dict, ticket: dict, repos: list[str]) -> dict:
                     tags.append(f"{family} {name} {tag}")
         elif e["state"] == "not_deployed":
             missing.extend(e.get("lines") or [f"{name} fix {sha} is not on {family}"])
+        elif e["state"] == "wrong_build":
+            wrong.extend(w for w in e.get("wrong_build") or e.get("lines") or [] if w not in wrong)
         else:
             to_check.append(what)
     if check.get("status") == "unconfirmed" and not entries:
         to_check.append("the build " + "; ".join(check.get("lines") or []))
     if missing:
-        text = "Not sendable yet: " + "; ".join(missing) + "."
-        return {"status": "not_deployed", "text": text, "dm": text, "builds": builds, "lines": missing}
+        text = "Not sendable yet: " + "; ".join(missing + wrong) + "."
+        return {"status": "not_deployed", "text": text, "dm": text, "builds": builds, "lines": missing + wrong,
+                "wrong_build": wrong}
+    if wrong:
+        text = "Not sendable yet: " + "; ".join(wrong) + "."
+        return {"status": "wrong_build", "text": text, "dm": text, "builds": builds, "lines": wrong,
+                "wrong_build": wrong}
     if to_check or not confirmed:
         what = " and ".join(to_check) or "the build contains the change"
         return {"status": "swarm_checks", "builds": builds, "lines": [],
@@ -415,12 +426,15 @@ def _stored(built: dict, check: dict, now) -> dict:
         blocked.append(reason)
     if built["gate"]["status"] == "not_deployed":
         blocked.append("build not deployed: " + "; ".join(built["gate"]["lines"]))
+    elif built["gate"]["status"] == "wrong_build":
+        blocked.append("wrong build on integ: " + "; ".join(built["gate"]["lines"]))
     if not built["json"]["cases"]:
         blocked.append("no case could be handed off")
     return {"state": "blocked" if blocked else "pending_approval", "state_at": now,
             "blocked_reasons": blocked, "pii_hits": hits, "json": built["json"],
             "dm_text": built["dm_text"], "file_name": built["file_name"],
             "gate": {"status": built["gate"]["status"], "text": built["gate"]["text"],
+                     "wrong_build": built["gate"].get("wrong_build") or [],
                      "checked_at": check.get("checked_at")},
             "built_at": now, "error": None}
 
@@ -646,7 +660,9 @@ async def _live_plan_id(db, key: str) -> int | None:
 
 async def send(db, key: str, *, confirm: bool, sender: SlackSender | None = None) -> dict:
     """Post the handoff to Swarm. Needs ``confirm``; refuses a blocked, stale,
-    PII-flagged or already-sent handoff, or one while Swarm is busy."""
+    PII-flagged or already-sent handoff, one while Swarm is busy, and one
+    whose fresh build read shows the fix missing or integ on another
+    branch's build (``wrong_build``)."""
     if not confirm:
         raise _err(422, "confirm_required", "sending to Swarm needs an explicit confirmation")
     doc = await _route_or_404(db, key)
@@ -665,6 +681,16 @@ async def send(db, key: str, *, confirm: bool, sender: SlackSender | None = None
     channel = settings.swarm_slack_channel
     if not channel:
         raise _err(409, "no_channel", "SWARM_SLACK_CHANNEL is not set; post it by hand and mark it sent")
+    # n30: read integ's build now, not only when the handoff was built: a
+    # feature branch can replace the dev build in between. A read that shows
+    # the fix missing or integ on another branch's build refuses; a failed
+    # read is "couldn't confirm" and the person's confirmed send goes on
+    # (the handoff already tells Swarm what to check).
+    from . import swarm_autosend, uat_runs
+
+    fresh = await swarm_autosend._fresh_gate(doc, read_builds=uat_runs.read_ticket_builds)
+    if fresh.get("status") in ("wrong_build", "not_deployed"):
+        raise _err(409, fresh["status"], f"nothing was sent: {fresh['detail']}")
     actor = await _actor(db)
     # The claim re-checks Swarm's slot under the send lock: the button, auto-send
     # and mark-sent can never both send this handoff, nor two handoffs at once.

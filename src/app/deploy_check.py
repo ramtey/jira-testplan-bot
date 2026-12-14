@@ -21,9 +21,13 @@ never from a comment. Per repo it is one of:
   environment. Said in the row, but not a warning: the bot has nothing to
   read, and most mobile repos are in this state on every ticket;
 * ``not_applicable``: app-store builds (ios, android) are not deployed to an
-  environment.
+  environment;
+* ``wrong_build`` (uat on integ only, n30): the fix may be there, but integ
+  runs a build from another branch line (``featureforms-reskin-climb-c78477f``,
+  not ``dev-…``), so results may not reflect the fix (``build_line``). A tag
+  whose line cannot be told is never this: it says "couldn't confirm".
 
-``not_deployed`` and ``unconfirmed`` make the check a warning that needs an
+``not_deployed``, ``wrong_build`` and ``unconfirmed`` make the check a warning that needs an
 explicit "proceed anyway", recorded with who and when
 (``record_override``). Nothing here blocks silently or moves a ticket.
 """
@@ -43,7 +47,7 @@ logger = logging.getLogger(__name__)
 STEPS = ("uat", "release")
 FAMILIES = ("integ", "staging", "prod")
 STEP_LABELS = {"uat": "Pass to UAT", "release": "Ready for Release"}
-NEEDS_CONFIRMATION = ("not_deployed", "unconfirmed")
+NEEDS_CONFIRMATION = ("not_deployed", "unconfirmed", "wrong_build")
 APP_STORE_PLATFORMS = ("ios", "android")
 
 OVERRIDES_COLLECTION = "deploy_check_overrides"
@@ -244,7 +248,7 @@ def _repo_entry(target: dict, build: dict | None, families: list[str], step: str
         return done("unconfirmed", unknown(next(f for f in read if per[f]["state"] == "unconfirmed")))
 
     # uat: every environment the tester tested in.
-    rank = {"deployed": 0, "not_checked": 1, "unconfirmed": 2, "not_deployed": 3}
+    rank = {"deployed": 0, "not_checked": 1, "unconfirmed": 2, "wrong_build": 3, "not_deployed": 4}
     state = "deployed"
     for f in families:
         s = per[f]
@@ -259,6 +263,22 @@ def _repo_entry(target: dict, build: dict | None, families: list[str], step: str
             (out["lines"] if fs in NEEDS_CONFIRMATION else out["notes"]).append(line)
         if rank[fs] > rank[state]:
             state = fs
+    if "integ" in families and per["integ"]["copies"]:
+        # n30: which branch line integ's build comes from. Said even when the
+        # fix is missing, since it is why; the state changes only when the
+        # fix reads as there (or was not checked).
+        from . import build_line
+
+        checks = build_line.for_target(target, per["integ"]["copies"])
+        out["build_line"] = [{k: c[k] for k in ("env", "tag", "line", "state")} for c in checks]
+        out["wrong_build"] = build_line.wrong(checks)
+        if out["wrong_build"] and rank["wrong_build"] > rank[state]:
+            state = "wrong_build"
+            out["lines"] += out["wrong_build"]
+        else:
+            # The fix already reads as missing (or the read failed): that is
+            # what to confirm; the branch line is said as the why.
+            out["notes"] += out["wrong_build"]
     return {**out, "state": state}
 
 
@@ -266,7 +286,8 @@ def evaluate(builds: dict, step: str, envs: Iterable[str] | None = None) -> dict
     """The check for one step, from a ``read_ticket_builds`` payload.
 
     ``status`` is ``ok`` (nothing to confirm), ``warning`` (a read shows a fix
-    missing) or ``unconfirmed`` (a read failed). ``lines`` are what the person
+    missing, or integ on another branch's build: ``wrong_build`` lists those)
+    or ``unconfirmed`` (a read failed). ``lines`` are what the person
     must confirm; ``notes`` are said but need nothing.
     """
     if step not in STEPS:
@@ -274,7 +295,8 @@ def evaluate(builds: dict, step: str, envs: Iterable[str] | None = None) -> dict
     families = families_for(step, envs)
     out: dict[str, Any] = {"step": step, "step_label": STEP_LABELS[step], "families": families,
                            "checked_at": utcnow().isoformat(), "repos": [], "lines": [],
-                           "notes": [], "match": [], "status": "ok", "needs_confirmation": False}
+                           "notes": [], "match": [], "status": "ok", "needs_confirmation": False,
+                           "wrong_build": []}
     if builds.get("dev_status_unavailable"):
         out.update(status="unconfirmed", needs_confirmation=True,
                    lines=["couldn't confirm deploy: the ticket's PRs could not be read from Jira"])
@@ -291,8 +313,9 @@ def evaluate(builds: dict, step: str, envs: Iterable[str] | None = None) -> dict
         out["lines"] += entry["lines"]
         out["notes"] += entry["notes"]
         out["match"] += entry["match"]
+        out["wrong_build"] += [w for w in entry.get("wrong_build") or [] if w not in out["wrong_build"]]
     states = {r["state"] for r in out["repos"]}
-    if "not_deployed" in states:
+    if states & {"not_deployed", "wrong_build"}:
         out["status"] = "warning"
     elif "unconfirmed" in states:
         out["status"] = "unconfirmed"
@@ -305,7 +328,7 @@ def failed(step: str, envs: Iterable[str] | None, reason: str) -> dict:
     return {"step": step, "step_label": STEP_LABELS.get(step, step),
             "families": families_for(step, envs), "checked_at": utcnow().isoformat(),
             "repos": [], "notes": [], "match": [], "status": "unconfirmed", "needs_confirmation": True,
-            "lines": [f"couldn't confirm deploy: {reason}"]}
+            "wrong_build": [], "lines": [f"couldn't confirm deploy: {reason}"]}
 
 
 async def check(ticket_key: str, step: str, envs: Iterable[str] | None = None, *,

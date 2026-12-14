@@ -144,7 +144,8 @@ export const formatUatResultsAsJira = (view, opts = {}) => {
     lines.push('', '### Builds tested')
     for (const b of view.builds) {
       const where = [b.env, b.deployed_commit && String(b.deployed_commit).slice(0, 7)].filter(Boolean).join(', ')
-      lines.push(`- ${b.repo}: ${BUILD_LABELS[b.status] || b.status}${where ? ` (${where})` : ''}`)
+      const wrong = (b.wrong_build || []).length ? ` — ${b.wrong_build.join('; ')}` : ''
+      lines.push(`- ${b.repo}: ${BUILD_LABELS[b.status] || b.status}${where ? ` (${where})` : ''}${wrong}`)
     }
   }
 

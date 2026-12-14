@@ -21,6 +21,16 @@ test('a warning names the repo, env, commit and what is deployed', () => {
   )
 })
 
+test('integ on a feature build with the fix in it is titled as a wrong build (n30)', () => {
+  const line = 'integ files-ui is on featureforms-reskin-climb-c78477f from featureforms-reskin-climb, not a dev build; results may not reflect the fix'
+  const wrong = { ...reskin, lines: [line], wrong_build: [line], repos: [{ repo: 'example-org/files-ui', state: 'wrong_build' }] }
+  assert.equal(deployCheckTitle(wrong), 'Integ is not on a dev build')
+  assert.equal(deployCheckLine(wrong), `**Deploy check:** ${line}.`)
+  // The fix missing as well: the missing fix is the title.
+  const both = { ...wrong, repos: [{ repo: 'example-org/files-ui', state: 'not_deployed' }] }
+  assert.equal(deployCheckTitle(both), 'Fix not on integ')
+})
+
 test('a proceed-anyway says who and when', () => {
   const line = deployCheckLine(reskin, { actor: { name: 'Ram' }, at: '2026-12-09T17:02:11+00:00', reason: 'checked on staging' })
   assert.match(line, /Ram chose to proceed anyway at 2026-12-09 17:02 UTC\. Reason: checked on staging$/)

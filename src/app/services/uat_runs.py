@@ -131,7 +131,29 @@ def _build_for(target: dict, prs: list[dict]) -> dict:
     One of: included, not_included, unverifiable (a source exists and could not
     be read), unverified (no source configured, or none for UAT_TEST_ENV: the runner's UI gate is the only
     check), pr_not_merged.
+
+    Plus, for integ (n30): ``build_line``, the branch line each integ copy's
+    tag names, and ``wrong_build``, the warning for each copy on a line QA
+    does not test on (``build_line.check``). The status is left as read: a
+    reskin build can contain the fix and still not be the build to test.
     """
+    out = _build_status(target, prs)
+    if out["status"] == "pr_not_merged":
+        return out
+    from .. import build_line
+    from ..deploy_check import families_for
+
+    if "integ" not in families_for("uat"):
+        return out
+    copies = [d for d in target.get("deploy") or [] if d.get("ships") is not False]
+    checks = build_line.for_target(target, copies)
+    if checks:
+        out["build_line"] = [{k: c[k] for k in ("env", "tag", "line", "state")} for c in checks]
+        out["wrong_build"] = build_line.wrong(checks)
+    return out
+
+
+def _build_status(target: dict, prs: list[dict]) -> dict:
     repo = target["repo"]
     gate = (target.get("gate") or {}).get("prs")
     # Only the PRs that are this ticket's change (build_targets.gate_prs): an
@@ -299,10 +321,16 @@ def route_cases(cases: list[dict], targets: list[dict], builds: list[dict],
         blocked = None
         for repo in repos:
             b = build_by_repo.get(repo) or {}
+            wrong = "; ".join(b.get("wrong_build") or [])
             if b.get("status") == "pr_not_merged":
                 blocked = {"code": "pr_not_merged", "detail": b.get("detail")}
             elif b.get("status") == "not_included":
-                blocked = blocked or {"code": "waiting_for_build", "detail": f"{repo}: {b.get('detail')}"}
+                detail = f"{repo}: {b.get('detail')}" + (f"; {wrong}" if wrong else "")
+                blocked = blocked or {"code": "waiting_for_build", "detail": detail}
+            elif wrong:
+                # Integ runs another branch's build (n30): wait for a dev build
+                # like for a deploy, rechecked by the dispatcher.
+                blocked = blocked or {"code": "waiting_for_build", "detail": f"{repo}: {wrong}"}
             elif b.get("status") == "unverifiable":
                 blocked = blocked or {"code": "blocked_environment",
                                       "detail": f"build unverifiable for {repo}: {b.get('detail')}"}
@@ -1144,6 +1172,9 @@ async def _close(db, run: UatRun) -> None:
             repos = sorted({(latest[c].not_run or {}).get("detail", "").split(":")[0] for c in waiting} - {""})
             run.status_reason = f"{len(waiting)} case(s) wait for a deploy" + (
                 f" of {', '.join(repos)}" if repos else "")
+            wrong = [w for b in run.builds or [] for w in b.get("wrong_build") or []]
+            if wrong:
+                run.status_reason += " (" + "; ".join(dict.fromkeys(wrong)) + ")"
         else:
             run.status = "awaiting_review"
             reasons = []

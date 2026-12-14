@@ -543,7 +543,13 @@ async def autosend_pending(db, *, cwd: str, runner=run_headless, now: datetime |
         await db[qa_router.COLLECTION].update_one({"_id": doc["_id"], "handoff.state": "pending_approval"},
                                                   {"$set": {"handoff.autosend": record}})
         if not prep["sendable"]:
-            lines.append(f"swarm auto-send {key}: not sent: " + ", ".join(failed))
+            # n30: a wrong build on integ is said in the watch log, not only
+            # as a gate name.
+            stored = doc["handoff"].get("gate") or {}
+            wrong = [w for g in prep["gates"] for w in g.get("wrong_build") or []]
+            wrong += [w for w in stored.get("wrong_build") or [] if w not in wrong]
+            lines.append(f"swarm auto-send {key}: not sent: " + ", ".join(failed)
+                         + (f" ({'; '.join(wrong)})" if wrong else ""))
             continue
         out = await swarm_autosend.send(db, prep, cwd=cwd, runner=runner)
         if out.get("sent"):

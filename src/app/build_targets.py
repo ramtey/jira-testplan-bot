@@ -822,7 +822,10 @@ def _gate_entry(pr: dict | None) -> dict | None:
             "merged": (pr.get("status") or "").upper() == "MERGED",
             "status": (pr.get("status") or "").upper() or None,
             "repo": pr.get("repository"),
-            "match": pr.get("ticket_match"), "reason": pr.get("ticket_match_reason")}
+            "match": pr.get("ticket_match"), "reason": pr.get("ticket_match_reason"),
+            # The branches a build of this change may come from (build_line).
+            "source_branch": pr.get("source_branch"),
+            "destination_branch": pr.get("destination_branch")}
 
 
 def gate_sentence(t: dict) -> str:
