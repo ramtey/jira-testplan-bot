@@ -240,3 +240,41 @@ async def test_an_older_open_pr_beside_a_newer_merged_fix_is_superseded(monkeypa
     r = deploy_check.evaluate({"targets": [t], "builds": [b]}, "uat")
     assert r["status"] == "ok"
     assert any("#1500 still open" in n for n in r["notes"])
+
+
+@pytest.mark.asyncio
+async def test_a_newer_open_pr_that_only_changes_tests_or_docs_never_blocks(monkeypatch):
+    # Ram, 2026-12-14: "tests/docs don't block". A newer open e2e + docs PR
+    # beside the merged fix is a note; a newer open PR touching anything else
+    # (package.json, like files-ui #582) still blocks.
+    monkeypatch.setattr(settings, "uat_test_env", "integ")
+    prs = sk3235_prs()[:2]          # #1517 (newer), #1438 (merged fix)
+    prs[0].update(status="OPEN", merge_commit_sha=None, head_sha="69fd0791",
+                  files_changed=[{"filename": "e2e/widget-reload.e2e.ts"},
+                                 {"filename": "e2e/playwright.config.ts"},
+                                 {"filename": "docs/threat-model.md"}, {"filename": "AGENTS.md"}])
+    await bt.annotate_ticket_match(None, prs, ["SK-3235"])
+    [t] = bt.build_targets(prs, None, _deploy({1517: False, 1438: True}), [])
+    assert [(p["number"], p["note_reason"]) for p in t["gate"]["superseded"]] == [
+        (1517, "only changes tests or docs")]
+    assert t["deploy"][0]["included"] is True
+    b = _build_for(t, prs)
+    assert b["status"] == "included"
+    assert b["open_prs"] == f"{REPO} #1517 still open (not merged; only changes tests or docs)"
+    r = deploy_check.evaluate({"targets": [t], "builds": [b]}, "uat")
+    assert r["status"] == "ok" and any("only changes tests or docs" in n for n in r["notes"])
+
+    prs[0]["files_changed"].append({"filename": "package.json"})
+    [t] = bt.build_targets(prs, None, _deploy({1517: False, 1438: True}), [])
+    assert t["gate"]["superseded"] == []
+    assert _build_for(t, prs)["status"] == "pr_not_merged"
+
+
+def test_test_or_doc_paths():
+    yes = ["e2e/harness/forms.tsx", "e2e/vite.config.mts", "src/a.test.ts", "tests/x.py",
+           "docs/threat-model.md", "README.md", "AGENTS.md", "app/__tests__/b.js", "notes.txt"]
+    no = ["package.json", "pnpm-lock.yaml", "tsconfig.json", ".gitignore", "src/app.ts",
+          "Dockerfile", "src/constants/session-storage-item.ts", ""]
+    assert all(bt.is_test_or_doc_path(p) for p in yes), [p for p in yes if not bt.is_test_or_doc_path(p)]
+    assert not any(bt.is_test_or_doc_path(p) for p in no), [p for p in no if bt.is_test_or_doc_path(p)]
+    assert not bt.tests_or_docs_only({"files_changed": []})   # unknown is never assumed

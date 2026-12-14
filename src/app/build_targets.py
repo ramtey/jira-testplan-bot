@@ -723,10 +723,18 @@ def build_targets(pull_requests: list[dict] | None, repo_evidence: list[dict] | 
         # (SK-2321: docs-only #1467 left open beside merged fix #1514). It
         # neither blocks nor decides inclusion; it is only mentioned. A NEWER
         # open PR is work the ticket still needs (SK-3235's #1517 after #1438).
+        # An open PR whose files are all tests or docs never blocks either,
+        # whatever its order (Ram, 2026-12-14: "tests/docs don't block").
         newest_no = max((p["number"] for p in merged if isinstance(p.get("number"), int)), default=None)
-        superseded = [p for p in gate if (p.get("status") or "").upper() == "OPEN"
-                      and newest_no is not None and isinstance(p.get("number"), int)
-                      and p["number"] < newest_no]
+        superseded = []
+        for p in gate:
+            if (p.get("status") or "").upper() != "OPEN":
+                continue
+            if tests_or_docs_only(p):
+                superseded.append({**p, "note_reason": "only changes tests or docs"})
+            elif (newest_no is not None and isinstance(p.get("number"), int)
+                  and p["number"] < newest_no):
+                superseded.append({**p, "note_reason": f"older than merged #{newest_no}"})
         superseded_ids = {_pr_id(p) for p in superseded}
         platform = e.get("platform") or detect_platform((), changed)
         deploy = []
@@ -767,11 +775,39 @@ def build_targets(pull_requests: list[dict] | None, repo_evidence: list[dict] | 
                             # merged (uat_runs._build_for), a set-aside one
                             # says nothing about this ticket.
                             "prs": [_gate_entry(p) for p in gate],
-                            "superseded": [_gate_entry(p) for p in superseded],
+                            "superseded": [{**_gate_entry(p), "note_reason": p["note_reason"]}
+                                           for p in superseded],
                             "verified": verified,
                             "keys": sorted({k for p in prs for k in (p.get("ticket_keys") or [])}),
                         }})
     return targets
+
+
+_DOC_EXTS = (".md", ".mdx", ".rst", ".adoc", ".txt")
+_DOC_DIRS = frozenset({"docs", "doc"})
+_TEST_TREE_DIRS = frozenset({"test", "tests", "__tests__", "spec", "specs", "__specs__",
+                             "e2e", "cypress", "playwright", "__mocks__", "fixtures"})
+
+
+def is_test_or_doc_path(path: str) -> bool:
+    """A file that cannot change what a build runs: a test (or a file inside a
+    test tree, like an e2e harness or its config) or documentation."""
+    from .evidence_checks import is_test_path
+
+    parts = [x for x in (path or "").split("/") if x]
+    if not parts:
+        return False
+    if parts[-1].lower().endswith(_DOC_EXTS) or parts[0].lower() in _DOC_DIRS:
+        return True
+    return is_test_path(path) or any(x.lower() in _TEST_TREE_DIRS for x in parts[:-1])
+
+
+def tests_or_docs_only(pr: dict) -> bool:
+    """Every file the PR changes is a test or documentation. Unknown files
+    (none listed) are never assumed to be."""
+    files = [f.get("filename") for f in pr.get("files_changed") or []
+             if isinstance(f, dict) and f.get("filename")]
+    return bool(files) and all(is_test_or_doc_path(f) for f in files)
 
 
 def _pr_id(pr: dict):

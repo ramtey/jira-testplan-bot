@@ -252,11 +252,11 @@ def test_an_open_sibling_pr_does_not_undo_a_merged_fix(monkeypatch):
     prs = [{"repository": API, "status": "MERGED", "number": 1514},
            {"repository": API, "status": "OPEN", "number": 1467}]
     target = {"repo": API, "commit": "39d6814",
-              "gate": {"pr": {"number": 1514, "merged": True}, "superseded": [{"number": 1467}]},
+              "gate": {"pr": {"number": 1514, "merged": True}, "superseded": [{"number": 1467, "note_reason": "older than merged #1514"}]},
               "deploy": [{"env": "integ", "included": True, "deployed_commit": "abc"}]}
     out = uat_runs._build_for(target, prs)
     assert out["status"] == "included"
-    assert "#1467 still open" in out["open_prs"] and "newer merged PR was checked" in out["open_prs"]
+    assert out["open_prs"].endswith("#1467 still open (not merged; older than merged #1514)")
     entry = deploy_check._repo_entry(target, out, ["integ"], "uat", [])
     assert entry["state"] != "not_deployed"
     assert not any("no environment" in line for line in entry["lines"])

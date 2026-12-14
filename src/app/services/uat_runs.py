@@ -145,14 +145,16 @@ def _build_for(target: dict, prs: list[dict]) -> dict:
            "deployed_commit": None, "detail": None, "checked_at": utcnow().isoformat()}
     # An open PR older than the ticket's newest merged PR is superseded
     # (build_targets): mentioned, never "not merged" (SK-2321's #1467).
-    superseded = {p.get("number") for p in (target.get("gate") or {}).get("superseded") or [] if p}
+    superseded = {p.get("number"): p.get("note_reason") or "superseded"
+                  for p in (target.get("gate") or {}).get("superseded") or [] if p}
     still_open = [p for p in open_prs if p.get("number") not in superseded]
     if still_open:
         nums = ", ".join(f"#{p.get('number')}" for p in still_open)
         return {**out, "status": "pr_not_merged", "detail": f"{repo} {nums} not merged"}
     if open_prs:
-        nums = ", ".join(f"#{p.get('number')}" for p in open_prs)
-        out["open_prs"] = f"{repo} {nums} still open (not merged); a newer merged PR was checked"
+        out["open_prs"] = f"{repo} " + "; ".join(
+            f"#{p.get('number')} still open (not merged; {superseded[p.get('number')]})"
+            for p in open_prs)
     deploys = target.get("deploy") or []
     if not deploys:
         return {**out, "detail": "no deploy-state source configured; the UI gate is the only check"}
