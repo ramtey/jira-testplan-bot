@@ -220,3 +220,23 @@ def test_sk2435_match_line_names_528():
     pr["ticket_match"], pr["ticket_match_reason"] = bt.match_ticket_reason(pr, ["SK-2435"], [])
     [t] = bt.build_targets([pr], None, [], [])
     assert deploy_check.match_lines(t)[1] == ["matched files-ui #528 (branch starts with SK-2435)"]
+
+
+@pytest.mark.asyncio
+async def test_an_older_open_pr_beside_a_newer_merged_fix_is_superseded(monkeypatch):
+    # SK-2321's shape: docs-only #1467 open, fix #1514 merged later. The open
+    # one must not decide inclusion, block the check, or read "not merged".
+    monkeypatch.setattr(settings, "uat_test_env", "integ")
+    prs = sk3235_prs()[:2]
+    prs[1].update(number=1600, url=f"https://github.com/{REPO}/pull/1600")   # merged fix, newer
+    prs[0].update(number=1500, url=f"https://github.com/{REPO}/pull/1500",
+                  status="OPEN", merge_commit_sha=None, head_sha="69fd0791")  # older, open
+    await bt.annotate_ticket_match(None, prs, ["SK-3235"])
+    [t] = bt.build_targets(prs, None, _deploy({1500: False, 1600: True}), [])
+    assert [p["number"] for p in t["gate"]["superseded"]] == [1500]
+    assert t["deploy"][0]["included"] is True
+    b = _build_for(t, prs)
+    assert b["status"] == "included" and "#1500 still open" in b["open_prs"]
+    r = deploy_check.evaluate({"targets": [t], "builds": [b]}, "uat")
+    assert r["status"] == "ok"
+    assert any("#1500 still open" in n for n in r["notes"])

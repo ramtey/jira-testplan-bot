@@ -143,22 +143,16 @@ def _build_for(target: dict, prs: list[dict]) -> dict:
            "pr_numbers": [p.get("number") for p in repo_prs if p.get("number")],
            "status": "unverified", "source": "unverified", "env": None,
            "deployed_commit": None, "detail": None, "checked_at": utcnow().isoformat()}
+    # An open PR older than the ticket's newest merged PR is superseded
+    # (build_targets): mentioned, never "not merged" (SK-2321's #1467).
+    superseded = {p.get("number") for p in (target.get("gate") or {}).get("superseded") or [] if p}
+    still_open = [p for p in open_prs if p.get("number") not in superseded]
+    if still_open:
+        nums = ", ".join(f"#{p.get('number')}" for p in still_open)
+        return {**out, "status": "pr_not_merged", "detail": f"{repo} {nums} not merged"}
     if open_prs:
         nums = ", ".join(f"#{p.get('number')}" for p in open_prs)
-        # An OLDER open PR does not undo a newer merged fix: check the merged
-        # commit and only mention the open one. SK-2321: a docs-only #1467
-        # left open made the check say "the fix is on no environment" while
-        # fix #1514 was live. A NEWER open PR is work the ticket still needs
-        # (SK-3235's #1517 after #1438), so it still blocks as before.
-        gate_pr = (target.get("gate") or {}).get("pr") or {}
-        gate_no = gate_pr.get("number")
-        superseded = (gate_pr.get("merged") and target.get("commit") and isinstance(gate_no, int)
-                      and all(isinstance(p.get("number"), int) and p["number"] < gate_no
-                              for p in open_prs))
-        if not superseded:
-            return {**out, "status": "pr_not_merged", "detail": f"{repo} {nums} not merged"}
-        out["open_prs"] = f"{repo} {nums} still open (not merged); the merged fix " \
-                          f"#{gate_pr.get('number')} was checked"
+        out["open_prs"] = f"{repo} {nums} still open (not merged); a newer merged PR was checked"
     deploys = target.get("deploy") or []
     if not deploys:
         return {**out, "detail": "no deploy-state source configured; the UI gate is the only check"}

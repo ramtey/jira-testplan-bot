@@ -719,6 +719,15 @@ def build_targets(pull_requests: list[dict] | None, repo_evidence: list[dict] | 
         merged = sorted((p for p in gate if (p.get("status") or "").upper() == "MERGED"
                          and p.get("merge_commit_sha")), key=lambda p: p.get("merged_at") or "")
         first = merged[0] if merged else next((p for p in gate if p.get("head_sha")), None)
+        # An open PR OLDER than this ticket's newest merged PR is superseded
+        # (SK-2321: docs-only #1467 left open beside merged fix #1514). It
+        # neither blocks nor decides inclusion; it is only mentioned. A NEWER
+        # open PR is work the ticket still needs (SK-3235's #1517 after #1438).
+        newest_no = max((p["number"] for p in merged if isinstance(p.get("number"), int)), default=None)
+        superseded = [p for p in gate if (p.get("status") or "").upper() == "OPEN"
+                      and newest_no is not None and isinstance(p.get("number"), int)
+                      and p["number"] < newest_no]
+        superseded_ids = {_pr_id(p) for p in superseded}
         platform = e.get("platform") or detect_platform((), changed)
         deploy = []
         for d in deploy_state or []:
@@ -730,7 +739,8 @@ def build_targets(pull_requests: list[dict] | None, repo_evidence: list[dict] | 
             # Only the gate's PRs, always: a PR the deploy read saw that is
             # not among this ticket's PRs at all (SK-3031's declined backport
             # #244) says nothing about whether its fix is deployed.
-            mine = [p for p in d.get("prs") or [] if _pr_id(p) in gate_ids]
+            mine = [p for p in d.get("prs") or [] if _pr_id(p) in gate_ids
+                    and _pr_id(p) not in superseded_ids]
             inc = [p.get("included") for p in mine]
             deploy.append({"env": d.get("env"), "source": d.get("source"), "tag": d.get("tag"),
                            "deployed_commit": d.get("deployed_commit"), "error": d.get("error"),
@@ -757,6 +767,7 @@ def build_targets(pull_requests: list[dict] | None, repo_evidence: list[dict] | 
                             # merged (uat_runs._build_for), a set-aside one
                             # says nothing about this ticket.
                             "prs": [_gate_entry(p) for p in gate],
+                            "superseded": [_gate_entry(p) for p in superseded],
                             "verified": verified,
                             "keys": sorted({k for p in prs for k in (p.get("ticket_keys") or [])}),
                         }})
