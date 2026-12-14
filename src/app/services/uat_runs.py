@@ -1047,10 +1047,8 @@ async def finalize_leg(db: AsyncIOMotorDatabase, run: UatRun, leg: str, info: di
         code, why = run.status_detail or "run_cancelled", run.status_reason or "run cancelled"
     elif info.get("missing_code") in NOT_RUN_CODES:
         code, why = info["missing_code"], detail or info["missing_code"]
-    elif exit_code not in (0, None):
-        code, why = "run_aborted", f"runner exited {exit_code}" + (f": {detail}" if detail else "")
     else:
-        code, why = "run_aborted", detail or "runner finished without recording a result"
+        code, why = "run_aborted", missing_reason(exit_code, detail, info.get("missing_detail"))
     owed = owed_cases(run, leg, results)
     # A case a person passed while the runner worked is skipped, not filled as
     # unfinished: an unfinished case would earn a retry round for nothing.
@@ -1082,6 +1080,24 @@ async def finalize_leg(db: AsyncIOMotorDatabase, run: UatRun, leg: str, info: di
     if all(l.get("status") in ("finished", "failed") for l in run.legs.values()):
         await _close(db, run)
     return run
+
+
+def missing_reason(exit_code: int | None, detail: str | None, missing_detail: str | None) -> str:
+    """The Not Run detail for a case a leg's runner never recorded.
+
+    Built from what the dispatcher saw (exit code, a problem in the transcript,
+    the runner's own last words). Never a bare "runner exited": with nothing
+    else to go on it says the cause is unconfirmed and names the exit code.
+    """
+    parts = [p for p in (detail, missing_detail) if p]
+    if exit_code not in (0, None):
+        return f"runner exited {exit_code}" + (f": {'; '.join(parts)}" if parts else
+                                               "; no transcript reason was reported, so the cause is unconfirmed")
+    if parts:
+        return "; ".join(parts)
+    exit_words = "exit 0" if exit_code == 0 else "exit code not reported"
+    return (f"runner finished ({exit_words}) without recording a result for this case; "
+            "no transcript reason was reported, so the cause is unconfirmed")
 
 
 async def _close(db, run: UatRun) -> None:

@@ -466,6 +466,39 @@ async def test_every_case_ends_with_a_result_or_a_reason(db, monkeypatch, api):
 
 
 @pytest.mark.asyncio
+async def test_unrecorded_cases_carry_the_transcript_reason(db, monkeypatch, api):
+    """n28: the dispatcher's reading of the transcript reaches every case the
+    runner never recorded, and the case keeps the retry code."""
+    await _live_plan(db)
+    run = await _start(db, monkeypatch)
+    why = ("its testplan-uat tool server did not connect at session start (status failed), "
+           "so it could not load or record cases")
+    view = (await api.post(f"/uat-runs/{run.id}/legs/mobile/finalize", json={
+        "exit_code": 0, "detail": why,
+        "missing_detail": "the runner ended without recording this case; its last message: no cases ran"})).json()
+    nr = {c["id"]: c["result"]["not_run"] for c in view["cases"] if c["result"]}
+    owed = nr["edge_cases:0"]  # the mobile leg's case (see the test above)
+    assert owed["code"] == "run_aborted", "still retried once: the cause may be transient"
+    assert owed["detail"] == f"{why}; the runner ended without recording this case; its last message: no cases ran"
+
+
+@pytest.mark.parametrize("exit_code,detail,missing,expected", [
+    (0, None, None, "runner finished (exit 0) without recording a result for this case; "
+                    "no transcript reason was reported, so the cause is unconfirmed"),
+    (None, None, None, "runner finished (exit code not reported) without recording"),
+    (137, None, None, "runner exited 137; no transcript reason was reported, so the cause is unconfirmed"),
+    (1, "the runner produced no result event", "no result for this case (exit 1); last output: boom",
+     "runner exited 1: the runner produced no result event; no result for this case (exit 1); last output: boom"),
+    (0, None, "the runner ended without recording this case; its last message: x",
+     "the runner ended without recording this case; its last message: x"),
+])
+def test_missing_reason_is_never_bare(exit_code, detail, missing, expected):
+    out = uat_runs.missing_reason(exit_code, detail, missing)
+    assert out.startswith(expected)
+    assert out != "runner finished without recording a result"
+
+
+@pytest.mark.asyncio
 async def test_a_wall_clock_stop_marks_unreached_cases_dropped(db, monkeypatch, api):
     await _live_plan(db)
     run = await _start(db, monkeypatch)

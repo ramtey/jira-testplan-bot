@@ -21,6 +21,7 @@ import subprocess
 import time
 from collections import Counter
 from pathlib import Path
+from typing import Any
 
 import httpx
 import typer
@@ -135,19 +136,82 @@ def build_prompt(run: dict, leg: str, profile: dict) -> str:
     return "\n".join(lines)
 
 
-def _last_result(stream: Path) -> dict:
-    """The final `result` event of a stream-json transcript, or {}."""
+def _read_stream(stream: Path) -> tuple[dict, dict, list[str]]:
+    """(init event, final result event, last non-JSON lines) of a stream-json
+    transcript. stderr goes to the same file, so a crash's own words land in
+    the non-JSON lines."""
+    init, last, other = {}, {}, []
     if not stream.exists():
-        return {}
-    last = {}
+        return init, last, other
     for line in stream.read_text(errors="replace").splitlines():
         try:
             ev = json.loads(line)
         except ValueError:
+            if line.strip():
+                other.append(line.strip())
             continue
-        if isinstance(ev, dict) and ev.get("type") == "result":
+        if not isinstance(ev, dict):
+            continue
+        if ev.get("type") == "system" and ev.get("subtype") == "init" and not init:
+            init = ev
+        elif ev.get("type") == "result":
             last = ev
-    return last
+    return init, last, other[-5:]
+
+
+def _last_result(stream: Path) -> dict:
+    """The final `result` event of a stream-json transcript, or {}."""
+    return _read_stream(stream)[1]
+
+
+# Claude Code's result subtypes, in words a reviewer reads.
+RESULT_SUBTYPES = {"error_max_turns": "it hit its turn limit",
+                   "error_max_budget_usd": "it hit its budget limit",
+                   "error_during_execution": "it errored during execution"}
+
+
+def _clip(text: Any, n: int = 300) -> str:
+    s = " ".join(str(text or "").split())
+    return s if len(s) <= n else s[:n - 1] + "…"
+
+
+def explain_leg(stream: Path, returncode: int | None) -> dict:
+    """Why a leg's runner may have left cases without a result, from its
+    transcript: `detail` names a problem the transcript shows, and
+    `missing_detail` is what each case it never recorded is filled with.
+
+    Reports what was observed (a server's status, an exit code, the runner's
+    own last words), never a guessed cause: with nothing to go on it says the
+    reason could not be confirmed.
+    """
+    init, final, tail = _read_stream(stream)
+    problems = []
+    status = {s.get("name"): s.get("status") for s in init.get("mcp_servers") or [] if isinstance(s, dict)}
+    if status.get(MCP_NAME) not in (None, "connected"):
+        problems.append(f"its {MCP_NAME} tool server did not connect at session start "
+                        f"(status {status[MCP_NAME]}), so it could not load or record cases")
+    if returncode is not None and returncode < 0:
+        try:
+            problems.append(f"the runner was stopped by {signal.Signals(-returncode).name}")
+        except ValueError:
+            problems.append(f"the runner was stopped by signal {-returncode}")
+    if not final:
+        problems.append("the runner produced no result event")
+    elif final.get("is_error"):
+        sub = final.get("subtype") or "error"
+        words = RESULT_SUBTYPES.get(sub, "it reported an error")
+        problems.append(f"the runner ended with {sub} ({words}): {_clip(final.get('result'))}")
+    out: dict[str, str | None] = {"detail": "; ".join(problems) or None, "missing_detail": None}
+    if final and not final.get("is_error"):
+        said = _clip(final.get("result"))
+        out["missing_detail"] = ("the runner ended without recording this case"
+                                 + (f"; its last message: {said}" if said else ""))
+    elif not final:
+        exit_words = f"exit {returncode}" if returncode is not None else "exit code unknown"
+        out["missing_detail"] = (f"no result for this case ({exit_words}); "
+                                 + (f"last output: {_clip(' | '.join(tail))}" if tail
+                                    else "the transcript has no output to say why, so the cause is unconfirmed"))
+    return out
 
 
 def _check_profile(name: str, profile: dict) -> str | None:
@@ -336,8 +400,48 @@ def _preflight_login(profile: dict) -> str | None:
     return None
 
 
+# The runner starts with --strict-mcp-config: only the servers below load.
+# Without it every session also started all of the machine's other MCP servers
+# (~55: plugins, claude.ai connectors, user servers), and under that load the
+# run's own server missed Claude Code's 30 s connect timeout. The runner then
+# had no case list and no way to record, and ended cleanly with nothing
+# recorded: 156 cases across 16 runs between 2026-11-30 and 2026-12-10, every
+# one of them with "testplan-uat ... failed" in the transcript's init event.
+#
+# Tool servers a leg's surfaces use, copied from where Claude Code itself
+# would find them for the profile's cwd (local, then the repo's .mcp.json,
+# then user), so the runner gets the same server it got before.
+INHERITED_SERVERS = {"ios-simulator": "mobile", "playwright": "web_ui"}
+# Connect timeout for the servers that do load (ms). npx-started servers
+# can take longer than the 30 s default on a cold cache.
+MCP_TIMEOUT_MS = "120000"
+
+
+def _claude_json() -> Path:
+    base = os.environ.get("CLAUDE_CONFIG_DIR")
+    return Path(base) / ".claude.json" if base else Path.home() / ".claude.json"
+
+
+def _inherited_server(name: str, cwd: str) -> dict | None:
+    """`name`'s MCP config as Claude Code would resolve it for `cwd`, or None."""
+    def servers(path: Path, *keys: str) -> dict:
+        try:
+            node = json.loads(path.read_text())
+            for k in keys:
+                node = node.get(k) or {}
+            return node.get("mcpServers") or {} if isinstance(node, dict) else {}
+        except (OSError, ValueError, AttributeError):
+            return {}
+    for found in (servers(_claude_json(), "projects", cwd), servers(Path(cwd) / ".mcp.json"),
+                  servers(_claude_json())):
+        if isinstance(found.get(name), dict):
+            return found[name]
+    return None
+
+
 def _mcp_servers(profile: dict, env_vars: dict) -> dict:
-    """The leg's MCP config. A profile with a web login gets its own isolated
+    """The leg's MCP config: this repo's results server, plus the tool servers
+    its surfaces use. A profile with a web login gets its own isolated
     Playwright server on that login's session file: the shared persistent
     profile (Ram's) is never opened by a runner that has stored logins."""
     servers = {MCP_NAME: {"command": _mcp_command(), "args": [], "env": env_vars}}
@@ -347,7 +451,31 @@ def _mcp_servers(profile: dict, env_vars: dict) -> dict:
             "-y", "@playwright/mcp@latest", "--isolated",
             "--storage-state", str(session_file(web["label"])),
             "--viewport-size", "1440x900"], "env": {}}
+    cwd = os.path.expanduser(profile.get("cwd") or "")
+    surfaces = set(profile.get("surfaces") or [])
+    for name, surface in INHERITED_SERVERS.items():
+        if surface not in surfaces or (name == "playwright" and web) or not cwd:
+            continue
+        spec = _inherited_server(name, cwd)
+        if spec:
+            servers[name] = spec
+            if spec.get("command") and not shutil.which(spec["command"]):
+                # It will fail to connect, and the runner records its cases
+                # blocked; say why where the dispatcher's log shows it.
+                console.print(f"  [yellow]{name}: {spec['command']} is not on PATH; "
+                              f"the runner will not have {name}[/yellow]")
     return {"mcpServers": servers}
+
+
+def _rotate(stream: Path) -> None:
+    """Keep an earlier round's transcript: the retry round used to overwrite
+    it, which hid why the first round recorded nothing."""
+    if not stream.exists() or not stream.stat().st_size:
+        return
+    n = 1
+    while (old := stream.with_name(f"{stream.stem}.{n}{stream.suffix}")).exists():
+        n += 1
+    stream.rename(old)
 
 
 def run_leg(run: dict, leg: str, profile: dict, *, wall_clock_min: int, budget_usd: float | None) -> dict:
@@ -362,20 +490,21 @@ def run_leg(run: dict, leg: str, profile: dict, *, wall_clock_min: int, budget_u
     mcp_config = evidence / f"mcp-{leg}.json"
     mcp_config.write_text(json.dumps(_mcp_servers(profile, env_vars), indent=1))
     stream = evidence / f"stream-{leg}.jsonl"
+    _rotate(stream)
     cmd = ["claude", "-p", build_prompt(run, leg, profile),
            "--agent", profile["agent"],
            "--permission-mode", "dontAsk", "--permission-prompts", "none",
            "--settings", os.path.expanduser(profile["settings"]),
-           "--mcp-config", str(mcp_config),
+           "--mcp-config", str(mcp_config), "--strict-mcp-config",
            "--allowedTools", f"mcp__{MCP_NAME}",
            "--output-format", "stream-json", "--verbose"]
-    proc_env = None
+    proc_env = {**os.environ, "MCP_TIMEOUT": os.environ.get("MCP_TIMEOUT") or MCP_TIMEOUT_MS}
     web = _web_login(profile)
     if web:
         cmd.insert(cmd.index("--allowedTools") + 2, f"mcp__{UAT_BROWSER}")
         cmd += ["--disallowedTools", "mcp__playwright"]
         # web-record.sh reads the same session for walkthrough videos.
-        proc_env = {**os.environ, "UAT_WEB_STORAGE_STATE": str(session_file(web["label"]))}
+        proc_env["UAT_WEB_STORAGE_STATE"] = str(session_file(web["label"]))
     if profile.get("model"):
         cmd += ["--model", profile["model"]]
     started = time.monotonic()
@@ -404,14 +533,11 @@ def run_leg(run: dict, leg: str, profile: dict, *, wall_clock_min: int, budget_u
         "exit_code": proc.returncode, "duration_s": duration, "cost_usd": cost,
         "session_id": final.get("session_id"),
         "permission_denials": final.get("permission_denials") or [],
+        **explain_leg(stream, proc.returncode),
     }
     if capped:
         info["missing_code"] = "dropped_time_cap"
         info["detail"] = f"wall-clock cap of {wall_clock_min} min reached"
-    elif not final:
-        info["detail"] = "the runner produced no result event; see the transcript"
-    elif final.get("is_error"):
-        info["detail"] = f"runner ended with {final.get('subtype')}: {str(final.get('result'))[:300]}"
     if budget_usd is not None and cost > budget_usd:
         info["budget_alert"] = f"leg cost ${cost:.2f}, over the ${budget_usd:.2f} run budget"
     # Results the runner spooled while the backend was away go in before the
@@ -498,8 +624,11 @@ def run_pending_legs(run: dict, profiles: dict, legs: list[str] | None = None) -
                                               "evidence": run["evidence_dir"], "hosts": set()}))
             if rep["still_spooled"]:
                 _fail(f"{rep['still_spooled']} result(s) still spooled; the backend is not taking them.")
+            seen = explain_leg(Path(run["evidence_dir"]) / f"stream-{name}.jsonl", None)
             view = _post(f"/uat-runs/{run['run_id']}/legs/{name}/finalize",
-                         {"exit_code": -1, "detail": "closed on resume after the runner exited"})
+                         {"exit_code": -1, "missing_detail": seen["missing_detail"],
+                          "detail": "closed on resume after the runner exited"
+                          + (f"; {seen['detail']}" if seen["detail"] else "")})
             continue
         profile = profiles.get(name) or {}
         console.print(f"\n[bold]Leg {name}[/bold]")

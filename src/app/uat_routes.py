@@ -66,6 +66,9 @@ class LegInfo(BaseModel):
     # The Not Run code for cases the runner never reached, when the CLI knows
     # why (dropped_time_cap after the wall-clock stop). Default run_aborted.
     missing_code: str | None = None
+    # What the runner's transcript says about cases it never recorded (its
+    # last message, its last output): the reason those cases are filled with.
+    missing_detail: str | None = None
 
 
 class CancelRequest(BaseModel):
