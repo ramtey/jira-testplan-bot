@@ -395,3 +395,20 @@ def no_results_message_unless_asked(monkeypatch: pytest.MonkeyPatch):
 
     monkeypatch.setattr(results_slack, "_jira_display_name", _no_jira_name)
     monkeypatch.setattr(results_slack, "_display_names", {})
+
+
+@pytest.fixture(autouse=True)
+def no_real_simulator_settings(monkeypatch: pytest.MonkeyPatch):
+    """Keep sim_settings off real simulators. run_leg resets a mobile leg's
+    simulator before and after the leg, and the run_leg tests name the UAT
+    runner's own UDID: unpatched, the suite would change a simulator a live
+    run may be using. Every call answers as a failed simctl instead; tests of
+    sim_settings pass their own runner."""
+    import subprocess
+
+    from src.uat_mcp import sim_settings
+
+    def _blocked(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 1, "", "simctl is blocked in tests")
+
+    monkeypatch.setattr(sim_settings, "RUN", _blocked)

@@ -32,6 +32,7 @@ from ...app.config import settings
 from ...app.services.swarm_autosend import headless_env
 from ...app.services.uat_runs import RunRefused, load_profiles
 from ...uat_mcp import server as uat_mcp
+from ...uat_mcp import sim_settings
 
 console = Console()
 
@@ -103,6 +104,10 @@ def build_prompt(run: dict, leg: str, profile: dict) -> str:
         methods = ", ".join(m.upper() for m in profile["http_allowed_methods"])
         lines.append(f"http_allowed_methods: {methods} (read-only leg: a case that needs any other "
                      "method is not_run permission_denied, and nothing else may write to the environment)")
+    if _leg_udid(profile):
+        lines.append(f"sim_settings: use the {MCP_NAME} sim_settings tool for Dynamic Type, Increase Contrast "
+                     "and light/dark (never Bash `xcrun simctl ui`); assert on the values it reads back, and "
+                     "call it with reset: true after the last case that changed one.")
     for login in _logins(profile):
         account = login_account(login["label"]) or "account unknown"
         if login["surface"] == "web":
@@ -485,6 +490,37 @@ def _rotate(stream: Path) -> None:
     stream.rename(old)
 
 
+def _leg_udid(profile: dict) -> str:
+    """The leg's simulator: a mobile leg is one whose profile names one."""
+    return str((profile.get("context") or {}).get("simulator_udid") or "").strip()
+
+
+def tool_flags(profile: dict) -> list[str]:
+    """The leg's --allowedTools/--disallowedTools. sim_settings is part of the
+    results server, so only a mobile leg may call it."""
+    allowed, denied = [f"mcp__{MCP_NAME}"], []
+    if _web_login(profile):
+        allowed.append(f"mcp__{UAT_BROWSER}")
+        denied.append("mcp__playwright")
+    if not _leg_udid(profile):
+        denied.append(f"mcp__{MCP_NAME}__sim_settings")
+    return ["--allowedTools", *allowed] + (["--disallowedTools", *denied] if denied else [])
+
+
+def _reset_sim(udid: str, when: str) -> dict | None:
+    """Restore the simulator's accessibility defaults. Never raises: a leg is
+    not failed for this, but the dispatcher's log says so."""
+    if not udid or not shutil.which("xcrun"):
+        return None
+    try:
+        res = sim_settings.reset(udid)
+    except (OSError, subprocess.SubprocessError) as e:
+        res = {"error": "not_applied", "failed": {"reset": f"{type(e).__name__}: {e}"}}
+    if res.get("error"):
+        console.print(f"  [yellow]simulator settings not restored {when}: {res.get('failed')}[/yellow]")
+    return res
+
+
 def run_leg(run: dict, leg: str, profile: dict, *, wall_clock_min: int, budget_usd: float | None) -> dict:
     """Run one leg's agent to completion (or the wall-clock cap) and return
     what finalize needs. Never raises for a runner failure: it is reported."""
@@ -494,6 +530,9 @@ def run_leg(run: dict, leg: str, profile: dict, *, wall_clock_min: int, budget_u
                 "UAT_EVIDENCE_DIR": str(evidence),
                 "UAT_HTTP_ALLOWED_HOSTS": ",".join(profile.get("http_allowed_hosts") or []),
                 "UAT_HTTP_ALLOWED_METHODS": ",".join(m.upper() for m in profile.get("http_allowed_methods") or [])}
+    udid = _leg_udid(profile)
+    if udid:
+        env_vars[sim_settings.ENV_UDID] = udid
     mcp_config = evidence / f"mcp-{leg}.json"
     mcp_config.write_text(json.dumps(_mcp_servers(profile, env_vars), indent=1))
     stream = evidence / f"stream-{leg}.jsonl"
@@ -503,17 +542,18 @@ def run_leg(run: dict, leg: str, profile: dict, *, wall_clock_min: int, budget_u
            "--permission-mode", "dontAsk", "--permission-prompts", "none",
            "--settings", os.path.expanduser(profile["settings"]),
            "--mcp-config", str(mcp_config), "--strict-mcp-config",
-           "--allowedTools", f"mcp__{MCP_NAME}",
+           *tool_flags(profile),
            "--output-format", "stream-json", "--verbose"]
     proc_env = {**headless_env(), "MCP_TIMEOUT": os.environ.get("MCP_TIMEOUT") or MCP_TIMEOUT_MS}
     web = _web_login(profile)
     if web:
-        cmd.insert(cmd.index("--allowedTools") + 2, f"mcp__{UAT_BROWSER}")
-        cmd += ["--disallowedTools", "mcp__playwright"]
         # web-record.sh reads the same session for walkthrough videos.
         proc_env["UAT_WEB_STORAGE_STATE"] = str(session_file(web["label"]))
     if profile.get("model"):
         cmd += ["--model", profile["model"]]
+    # A leg starts and ends at the defaults: an accessibility case that set
+    # accessibility-extra-extra-extra-large must not carry into the next run.
+    _reset_sim(udid, "before the leg")
     started = time.monotonic()
     with stream.open("w") as out, open(os.devnull) as devnull:
         proc = subprocess.Popen(cmd, cwd=os.path.expanduser(profile["cwd"]), stdin=devnull,
@@ -534,6 +574,7 @@ def run_leg(run: dict, leg: str, profile: dict, *, wall_clock_min: int, budget_u
                 proc.terminate()
                 proc.wait(timeout=30)
     duration = round(time.monotonic() - started, 1)
+    _reset_sim(udid, "after the leg")
     final = _last_result(stream)
     cost = float(final.get("total_cost_usd") or 0.0)
     info = {

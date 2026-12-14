@@ -56,7 +56,10 @@ posts after a human approves.
 The `testplan-uat` tools: `get_uat_run` (the leg's cases, builds, results so
 far), `record_case_result`, `should_continue`, `finish_run` (lists cases still
 owed), and `http_request` (only to the profile's `http_allowed_hosts`; request
-and response saved under the evidence directory with secrets redacted).
+and response saved under the evidence directory with secrets redacted), and on
+a leg whose profile names `context.simulator_udid`, `sim_settings` (Dynamic
+Type, Increase Contrast, light/dark on that simulator only, read back; the
+command restores large / disabled / light before and after the leg).
 Every result is written to `<evidence>/results.jsonl` before it is sent; if the
 backend is down the tool answers `spooled`, and `finish_run` and the command
 replay it. The backend dedupes on the result's `client_id`.

@@ -18,6 +18,8 @@ Environment:
     UAT_HTTP_ALLOWED_METHODS  comma-separated methods it may use (unset: any).
                             A read-only leg sets GET,HEAD: anything else is
                             refused before a request is sent.
+    UAT_SIMULATOR_UDID      the leg's own simulator (mobile legs only). The
+                            sim_settings tool acts on it and nothing else.
 """
 
 from __future__ import annotations
@@ -37,6 +39,7 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import TextContent, Tool
 
+from . import sim_settings
 from .redact import redact
 
 app = Server("testplan-uat")
@@ -248,7 +251,34 @@ async def list_tools() -> list[Tool]:
                 "required": ["method", "url"],
             },
         ),
-    ]
+    ] + _sim_tools()
+
+
+def _sim_tools() -> list[Tool]:
+    """sim_settings, on a leg that has a simulator only."""
+    if not sim_settings.leg_udid():
+        return []
+    return [Tool(
+        name="sim_settings",
+        description=(
+            "Change this leg's simulator accessibility settings for a case that needs them: Dynamic "
+            "Type (content_size), Increase Contrast, light/dark appearance. Use this, never Bash "
+            "`xcrun simctl ui`. It acts on your own simulator only and answers with the values it "
+            "reads back (`current`); assert on those. Relaunch or re-render the screen afterwards "
+            "if the app does not pick the change up. reset: true restores large / disabled / light; "
+            "call it after the last case that changed a setting (the dispatcher also resets after "
+            "the leg). An `error` answer means the setting is not in effect."
+        ),
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "content_size": {"type": "string", "enum": list(sim_settings.VALUES["content_size"])},
+                "increase_contrast": {"type": "string", "enum": list(sim_settings.VALUES["increase_contrast"])},
+                "appearance": {"type": "string", "enum": list(sim_settings.VALUES["appearance"])},
+                "reset": {"type": "boolean", "description": "Restore the defaults; alone"},
+            },
+        },
+    )]
 
 
 def _text(obj: Any) -> list[TextContent]:
@@ -282,6 +312,8 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent]:
         return _text(await _finish(env))
     if name == "http_request":
         return _text(await _http(env, args))
+    if name == "sim_settings":
+        return _text(await asyncio.to_thread(sim_settings.tool_call, args))
     raise ValueError(f"Unknown tool: {name}")
 
 

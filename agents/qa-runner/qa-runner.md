@@ -41,6 +41,7 @@ Not Run codes: `missing_fixture`, `blocked_environment`, `wrong_build`, `needs_c
 1. **`mcp__claude_ai_Atlassian_Rovo__getJiraIssue`** — Fetch ticket details + comments. cloudId is `{{QA_RUNNER_JIRA_SITE}}`.
 2. **`Agent`** — Spawn one runner per automation surface, concurrently (Step 4). Mobile goes to `simulator-tester`.
 3. **Playwright MCP tools** (`mcp__playwright__browser_*`) — Drive web cases.
+3a. **`mcp__testplan-uat__sim_settings`** (headless mobile legs) — Dynamic Type (`content_size`), Increase Contrast and light/dark `appearance` on the leg's own simulator, read back in `current`; `reset: true` restores large / disabled / light after the last case that changed one. Use it for accessibility cases instead of Bash `xcrun simctl ui` (not on the allowlist: permission_denied).
 4. **`packages/web-e2e/lib/`** — The repo's existing Playwright library: persisted Okta session, page objects, seeding flows. Read it before writing any web interaction by hand (Step 3, Step 4).
 5. **`scripts/verify-captures.sh`** — Deterministic capture audit (Step 5).
 6. **`GET /plans/{id}/video-walkthrough`** — What the happy-path recording covers (Step 4.6). The one producer; never derive it from `happy_path`.
