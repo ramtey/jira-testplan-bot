@@ -423,6 +423,9 @@ def _claude_json() -> Path:
     return Path(base) / ".claude.json" if base else Path.home() / ".claude.json"
 
 
+BOT_ROOT = Path(__file__).resolve().parents[3]
+
+
 def _inherited_server(name: str, cwd: str) -> dict | None:
     """`name`'s MCP config as Claude Code would resolve it for `cwd`, or None."""
     def servers(path: Path, *keys: str) -> dict:
@@ -433,8 +436,11 @@ def _inherited_server(name: str, cwd: str) -> dict | None:
             return node.get("mcpServers") or {} if isinstance(node, dict) else {}
         except (OSError, ValueError, AttributeError):
             return {}
+    # Last: this bot's own project scope. A product repo with no simulator
+    # server of its own (agent-coach) used to get one from the full inherited
+    # set; the strict config (n28) must not take it away.
     for found in (servers(_claude_json(), "projects", cwd), servers(Path(cwd) / ".mcp.json"),
-                  servers(_claude_json())):
+                  servers(_claude_json()), servers(_claude_json(), "projects", str(BOT_ROOT))):
         if isinstance(found.get(name), dict):
             return found[name]
     return None

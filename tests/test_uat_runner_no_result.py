@@ -117,6 +117,19 @@ def test_inherited_servers_follow_claude_codes_order(tmp_path, monkeypatch):
     assert servers["playwright"]["command"] == "pnpm", "the repo's .mcp.json beats user"
 
 
+def test_a_repo_without_its_own_simulator_server_falls_back_to_the_bots(tmp_path, monkeypatch):
+    coach = tmp_path / "coach"
+    coach.mkdir()
+    _claude_json(tmp_path, monkeypatch, {
+        "mcpServers": {"Neon": {"command": "neon"}},
+        "projects": {str(m.BOT_ROOT): {"mcpServers": {"ios-simulator": {"command": "npx", "args": ["ios-simulator-mcp"]}}}}})
+    monkeypatch.setattr(m, "_mcp_command", lambda: "/bin/true")
+    prof = {"cwd": str(coach), "surfaces": ["mobile"]}
+    servers = m._mcp_servers(prof, {})["mcpServers"]
+    assert list(servers) == [m.MCP_NAME, "ios-simulator"]
+    assert servers["ios-simulator"]["args"] == ["ios-simulator-mcp"]
+
+
 def test_a_backend_only_leg_gets_only_its_own_server(tmp_path, monkeypatch):
     _claude_json(tmp_path, monkeypatch, {"mcpServers": {"playwright": {"command": "user-pw"}}})
     monkeypatch.setattr(m, "_mcp_command", lambda: "/bin/true")
