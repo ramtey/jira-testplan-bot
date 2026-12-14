@@ -194,6 +194,8 @@ def _repo_entry(target: dict, build: dict | None, families: list[str], step: str
     if (build or {}).get("status") == "pr_not_merged":
         return done("not_deployed", f"{name}: {(build or {}).get('detail') or 'a PR is not merged'}, "
                                     "so the fix is on no environment")
+    if (build or {}).get("open_prs"):
+        out["notes"].append(build["open_prs"])
     if target.get("platform") in APP_STORE_PLATFORMS:
         return done("not_applicable")
     if not matched and (target.get("gate") or {}).get("set_aside"):

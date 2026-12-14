@@ -145,7 +145,20 @@ def _build_for(target: dict, prs: list[dict]) -> dict:
            "deployed_commit": None, "detail": None, "checked_at": utcnow().isoformat()}
     if open_prs:
         nums = ", ".join(f"#{p.get('number')}" for p in open_prs)
-        return {**out, "status": "pr_not_merged", "detail": f"{repo} {nums} not merged"}
+        # An OLDER open PR does not undo a newer merged fix: check the merged
+        # commit and only mention the open one. SK-2321: a docs-only #1467
+        # left open made the check say "the fix is on no environment" while
+        # fix #1514 was live. A NEWER open PR is work the ticket still needs
+        # (SK-3235's #1517 after #1438), so it still blocks as before.
+        gate_pr = (target.get("gate") or {}).get("pr") or {}
+        gate_no = gate_pr.get("number")
+        superseded = (gate_pr.get("merged") and target.get("commit") and isinstance(gate_no, int)
+                      and all(isinstance(p.get("number"), int) and p["number"] < gate_no
+                              for p in open_prs))
+        if not superseded:
+            return {**out, "status": "pr_not_merged", "detail": f"{repo} {nums} not merged"}
+        out["open_prs"] = f"{repo} {nums} still open (not merged); the merged fix " \
+                          f"#{gate_pr.get('number')} was checked"
     deploys = target.get("deploy") or []
     if not deploys:
         return {**out, "detail": "no deploy-state source configured; the UI gate is the only check"}

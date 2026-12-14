@@ -243,6 +243,28 @@ def test_no_source_is_unverified_and_an_open_pr_is_not_merged():
     assert out["status"] == "pr_not_merged" and "#9" in out["detail"]
 
 
+def test_an_open_sibling_pr_does_not_undo_a_merged_fix(monkeypatch):
+    # SK-2321: fix #1514 merged and deployed, docs-only #1467 still open. The
+    # check must look at #1514's commit, not say "the fix is on no environment".
+    monkeypatch.setattr(settings, "uat_test_env", "integ")
+    from src.app import deploy_check
+
+    prs = [{"repository": API, "status": "MERGED", "number": 1514},
+           {"repository": API, "status": "OPEN", "number": 1467}]
+    target = {"repo": API, "commit": "39d6814", "gate": {"pr": {"number": 1514, "merged": True}},
+              "deploy": [{"env": "integ", "included": True, "deployed_commit": "abc"}]}
+    out = uat_runs._build_for(target, prs)
+    assert out["status"] == "included"
+    assert "#1467 still open" in out["open_prs"] and "#1514 was checked" in out["open_prs"]
+    entry = deploy_check._repo_entry(target, out, ["integ"], "uat", [])
+    assert entry["state"] != "not_deployed"
+    assert not any("no environment" in line for line in entry["lines"])
+    assert any("#1467 still open" in n for n in entry["notes"])
+    # The fix itself open: still "not merged", as before.
+    target["gate"]["pr"]["merged"] = False
+    assert uat_runs._build_for(target, prs)["status"] == "pr_not_merged"
+
+
 def test_a_failed_comparison_is_unverifiable_never_included(monkeypatch):
     monkeypatch.setattr(settings, "uat_test_env", "integ")
     target = {"repo": API, "commit": "b", "deploy": [{"env": "integ", "included": None, "error": None}]}
