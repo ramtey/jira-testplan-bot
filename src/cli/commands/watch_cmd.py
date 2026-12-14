@@ -306,6 +306,10 @@ def watch(
             posted = await queue_watcher.sweep_auto_post(
                 projects=projects, dry_run=dry_run
             )
+            # n16: Swarm send-lease settling, thread follow-up and auto-send.
+            # Its trouble never fails the plan sweep; it prints what changed.
+            for line in await queue_watcher.sweep_swarm(dry_run=dry_run):
+                print(line)
             # A dry run shows what a sweep would do; it says nothing about
             # whether the launchd job is alive, so it leaves no heartbeat.
             if not dry_run:

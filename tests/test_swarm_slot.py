@@ -34,8 +34,13 @@ CASES = [
     ("build_failed", 1, False),
     ("pending_approval", 3, True),
     ("pending_approval", 5, False),
-    ("sending", 1, True),
+    # n16: a send holds the slot for its lease (15 min), not the 48h result
+    # wait: a crash mid-send no longer blocks Swarm for two days.
+    ("sending", 0.1, True),
+    ("sending", 1, False),
     ("sending", 49, False),
+    ("needs_check", 3, True),
+    ("needs_check", 5, False),
     ("sent", 47, True),
     ("sent", 49, False),
     ("withdrawn", 1, False),
@@ -46,6 +51,7 @@ CASES = [
 @pytest.fixture
 def windows(monkeypatch):
     monkeypatch.setattr(settings, "swarm_result_wait_hours", 48)
+    monkeypatch.setattr(settings, "swarm_send_lease_minutes", 15)
     monkeypatch.setattr(settings, "swarm_pending_hold_hours", 4)
 
 

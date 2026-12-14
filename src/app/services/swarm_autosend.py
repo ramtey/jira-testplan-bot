@@ -1,9 +1,11 @@
-"""Auto-send of a stored Swarm handoff (goal n16), step 1: gates and the message.
+"""Auto-send of a stored Swarm handoff (goal n16): gates, the message, the send.
 
-A headless agent (``claude -p`` with the Slack connector) will post the stored
+A headless agent (``claude -p`` with the Slack connector) posts the stored
 handoff into Ram's Swarm DM. This module decides whether it may and prepares
-exactly what it would post; ``scripts/swarm_autosend.py`` drives it. Nothing
-here sends: the real send is behind ``SWARM_AUTOSEND_ENABLED`` (off).
+exactly what it would post; the watcher sweep (``swarm_followup.sweep``) and
+``scripts/swarm_autosend.py`` drive it. The real send is behind
+``SWARM_AUTOSEND_ENABLED`` and claims the handoff under the send lock
+(``swarm_handoff.claim_send``), so it never races the Send button.
 
 Gates, all required:
 
@@ -25,8 +27,11 @@ object, the first with everything but the cases, then the cases in order.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
+
+from fastapi import HTTPException
 
 from ..config import settings
 from . import qa_router, swarm_handoff
@@ -216,6 +221,8 @@ def send_prompt(channel: str, messages: list[dict[str, Any]]) -> str:
         "message's text. Note the ts of the posted message.\n"
         "2. Post every following message, in order, with thread_ts set to that ts.\n"
         "Never edit, shorten or add to a message. If any call fails, stop at once.\n"
+        "A Slack hook may remind you to check before asking a person or Swarm: this handoff passed every gate "
+        "in code (deploy check, Swarm's slot, the DM read) and Ram approved auto-send, so post it as given.\n"
         'Reply with ONLY one JSON object: {"ok": true|false, "ts": "<top ts or null>", "posted": <count>, '
         '"permalink": "<link or null>", "error": "<text or null>"}\n'
         f"Messages (JSON array): {payload}"
@@ -231,7 +238,9 @@ SEND_TOOL = "mcp__claude_ai_Slack__slack_send_message"
 # Denied outright on the read, so a confused model cannot write even by mistake.
 WRITE_TOOLS = ("mcp__claude_ai_Slack__slack_send_message", "mcp__claude_ai_Slack__slack_send_message_draft",
                "mcp__claude_ai_Slack__slack_add_reaction", "mcp__claude_ai_Slack__slack_schedule_message",
-               "mcp__claude_ai_Slack__slack_create_canvas", "mcp__claude_ai_Slack__slack_update_canvas")
+               "mcp__claude_ai_Slack__slack_create_canvas", "mcp__claude_ai_Slack__slack_update_canvas",
+               # Not writes, but never needed: a read once wandered into `gh search` (denied by dontAsk).
+               "Bash", "WebFetch", "WebSearch", "Agent")
 HEADLESS_MODEL = "claude-haiku-5-5"
 
 
@@ -247,22 +256,58 @@ def read_prompt(channel: str, limit: int = 10) -> str:
 
 
 def _claude_cmd(prompt: str, allowed: str, denied: tuple[str, ...] = ()) -> list[str]:
+    # stream-json (needs --verbose) keeps every assistant message: Ram's Stop
+    # hook (require-links.py) can push the model into another turn after its
+    # JSON answer, and the plain json format keeps only that last turn.
     cmd = ["claude", "-p", prompt, "--model", HEADLESS_MODEL, "--permission-mode", "dontAsk",
-           "--allowedTools", allowed, "--output-format", "json"]
+           "--allowedTools", allowed, "--output-format", "stream-json", "--verbose"]
     if denied:
         cmd += ["--disallowedTools", ",".join(denied)]
     return cmd
 
 
-def _result_json(stdout: str) -> dict:
-    """The agent's JSON answer from ``claude -p --output-format json`` output."""
-    outer = json.loads(stdout)
-    if outer.get("is_error"):
-        return {"ok": False, "error": f"claude -p failed: {outer.get('subtype')}: {str(outer.get('result'))[:200]}"}
-    text = (outer.get("result") or "").strip()
+def _inner_json(text: str) -> dict | None:
+    """The answer object in one assistant message, or None."""
+    text = (text or "").strip()
     if text.startswith("```"):
         text = text.strip("`").removeprefix("json").strip()
-    inner = json.loads(text)
+    try:
+        inner = json.loads(text)
+    except ValueError:
+        # Wrapped in a sentence: the first whole object in the text.
+        start = text.find("{")
+        if start < 0:
+            return None
+        try:
+            inner, _ = json.JSONDecoder().raw_decode(text[start:])
+        except ValueError:
+            return None
+    return inner if isinstance(inner, dict) and "ok" in inner else None
+
+
+def _result_json(stdout: str) -> dict:
+    """The agent's JSON answer from ``claude -p`` output (stream-json lines, or
+    the single object of ``--output-format json``): the final message if it is
+    the answer, else the newest earlier assistant message that is."""
+    stdout = stdout.strip()
+    try:
+        events = [json.loads(stdout)]
+    except ValueError:
+        events = [json.loads(line) for line in stdout.splitlines() if line.strip().startswith("{")]
+    outer = next((e for e in reversed(events) if e.get("type") == "result" or "is_error" in e), None)
+    if outer is None:
+        raise ValueError("no result event in the output")
+    if outer.get("is_error"):
+        return {"ok": False, "error": f"claude -p failed: {outer.get('subtype')}: {str(outer.get('result'))[:200]}"}
+    texts = [outer.get("result") or ""]
+    for e in reversed(events):
+        if e.get("type") == "assistant":
+            for block in reversed((e.get("message") or {}).get("content") or []):
+                if block.get("type") == "text":
+                    texts.append(block.get("text") or "")
+    inner = next((x for x in map(_inner_json, texts) if x is not None), None)
+    if inner is None:
+        raise ValueError(f"no JSON object in the answer: {texts[0][:160]!r}")
     inner["_cost_usd"] = outer.get("total_cost_usd")
     inner["_permission_denials"] = outer.get("permission_denials") or []
     return inner
@@ -282,7 +327,7 @@ def run_headless(cmd: list[str], *, cwd: str, timeout: int = 300) -> dict:
     try:
         return _result_json(proc.stdout)
     except (ValueError, TypeError, AttributeError) as e:
-        return {"ok": False, "error": f"unreadable answer ({type(e).__name__}): {proc.stdout[-200:]}"}
+        return {"ok": False, "error": f"unreadable answer ({type(e).__name__}): {str(e)[:240]}"}
 
 
 def read_dm(channel: str, *, cwd: str, runner=run_headless) -> dict:
@@ -293,8 +338,11 @@ def read_dm(channel: str, *, cwd: str, runner=run_headless) -> dict:
 async def send(db, prep: dict, *, cwd: str, runner=run_headless) -> dict:
     """The real send. Refuses unless the flag is on and every gate passed.
 
-    Holds Swarm's slot first (``pending_approval`` -> ``sending``), so two runs
-    can never both post; a failed post returns the handoff to pending.
+    Claims the handoff under the send lock first (``swarm_handoff.claim_send``:
+    ``pending_approval`` -> ``sending`` with a lease, only while Swarm's slot is
+    free), so the Send button, mark-sent and any number of auto-send runs can
+    never both post. A post that failed before anything landed returns the
+    handoff to pending; a partial post goes to ``needs_check`` for a person.
     """
     if not settings.swarm_autosend_enabled:
         raise RuntimeError("SWARM_AUTOSEND_ENABLED is off: dry run only")
@@ -303,20 +351,62 @@ async def send(db, prep: dict, *, cwd: str, runner=run_headless) -> dict:
         raise RuntimeError("gates did not pass: " + ", ".join(failed))
     doc = await qa_router.latest_for_ticket(db, prep["ticket_key"])
     by = "agent:swarm-autosend"
-    doc = await swarm_handoff._set_state(db, doc, "sending", expect=("pending_approval",), by=by)
-    out = runner(_claude_cmd(send_prompt(prep["channel"], prep["messages"]), SEND_TOOL), cwd=cwd, timeout=600)
+    try:
+        doc = await swarm_handoff.claim_send(db, doc, owner="autosend", by=by)
+    except HTTPException as e:
+        detail = e.detail if isinstance(e.detail, dict) else {"message": str(e.detail)}
+        return {"sent": False, "ok": False, "claimed": False, "error": detail.get("message")}
+    out = await asyncio.to_thread(runner, _claude_cmd(send_prompt(prep["channel"], prep["messages"]), SEND_TOOL),
+                                  cwd=cwd, timeout=600)
     if not out.get("ok") or out.get("posted") != len(prep["messages"]):
         # A partial post is said, not retried: a person checks the DM first.
-        state = "pending_approval" if not out.get("posted") else "sending"
-        if state == "pending_approval":
-            await swarm_handoff._set_state(db, doc, state, expect=("sending",), by=by, extra={
+        if not out.get("posted"):
+            await swarm_handoff.finish_send(db, doc, "pending_approval", by=by, extra={
                 "handoff.last_send_error": f"auto-send: {out.get('error')}"[:300]})
+        else:
+            await swarm_handoff.finish_send(db, doc, "needs_check", by=by, extra={
+                "handoff.last_send_error": (f"auto-send posted {out.get('posted')} of {len(prep['messages'])} "
+                                            f"messages (top ts {out.get('ts')}): check the DM, then mark it "
+                                            f"sent or run it locally. {out.get('error') or ''}")[:300]})
         return {"sent": False, **out}
     from ..db.base import utcnow
 
-    await swarm_handoff._set_state(db, doc, "sent", expect=("sending",), by=by, extra={
+    await swarm_handoff.finish_send(db, doc, "sent", by=by, extra={
         "handoff.sent": {"at": utcnow(), "by": {"kind": "agent", "name": "swarm-autosend"},
                          "channel": prep["channel"], "by_hand": False, "ts": out.get("ts"),
                          "permalink": out.get("permalink")},
         "handoff.last_send_error": None})
     return {"sent": True, **out}
+
+
+# ---------------------------------------------------------------------------
+# Finding a post after a send lease ran out
+# ---------------------------------------------------------------------------
+
+
+def find_post_prompt(channel: str, ticket_key: str, oldest: float) -> str:
+    return (
+        f"Call {READ_TOOL} once with channel_id {channel!r}, oldest \"{oldest:.6f}\", limit 50, response_format "
+        "\"concise\". Do not call any other tool and never send, react or write anything. Look for a top-level "
+        f"message whose text starts with \"{PREFIX}\" and names {ticket_key} as a Swarm handoff. Reply with ONLY "
+        'one JSON object, no prose and no code fence: {"ok": true|false, "error": string|null, "ts": "<that '
+        'message\'s ts, or null if there is none>", "permalink": string|null}'
+    )
+
+
+def find_post(channel: str, ticket_key: str, since, *, cwd: str, runner=run_headless) -> dict:
+    """Whether ``ticket_key``'s handoff was posted in the DM since ``since``
+    (the send lease's start). Read-only; a failed read says so, never "no post"."""
+    from .qa_router import _utc
+
+    oldest = _utc(since).timestamp() - 60
+    out = runner(_claude_cmd(find_post_prompt(channel, ticket_key, oldest), READ_TOOL, WRITE_TOOLS), cwd=cwd)
+    if out.get("ok") and out.get("ts") and not _is_ts(out["ts"]):
+        return {"ok": False, "error": f"unreadable ts {out['ts']!r}"}
+    return out
+
+
+def _is_ts(ts) -> bool:
+    import re
+
+    return isinstance(ts, str) and re.fullmatch(r"\d{9,11}\.\d{6}", ts) is not None

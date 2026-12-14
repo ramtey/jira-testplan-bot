@@ -157,3 +157,36 @@ def test_a_bad_schedule_fails_the_sweep_loudly(monkeypatch):
         result = runner.invoke(cli, ["watch", "--project", "SK", "--once"])
     assert result.exit_code == 1
     assert "Bad watcher schedule" in result.output
+
+
+def test_the_once_sweep_runs_the_swarm_follow_up_and_logs_its_lines():
+    """n16: launchd's `watch --once` is what follows Swarm threads and auto-sends."""
+    from src.app.services import queue_watcher
+
+    posted = AsyncMock(return_value=queue_watcher.AutoPostSweepResult())
+    swarm = AsyncMock(return_value=["swarm follow-up SK-1: Swarm acked (on it)"])
+    with patch("src.cli.commands.watch_cmd.queue_watcher.sweep_auto_post", posted), \
+         patch("src.cli.commands.watch_cmd.queue_watcher.sweep_swarm", swarm), \
+         patch("src.cli.commands.watch_cmd.queue_watcher.record_heartbeat", AsyncMock()), \
+         patch("src.cli.commands.watch_cmd._render"), \
+         patch("src.cli.commands.watch_cmd._render_auto_post"):
+        result, _ = _cli(["--once", "--anytime"], active=True)
+    assert result.exit_code == 0, result.output
+    swarm.assert_awaited_once_with(dry_run=False)
+    assert "swarm follow-up SK-1: Swarm acked (on it)" in result.output
+
+
+@pytest.mark.asyncio
+async def test_the_swarm_sweep_is_off_without_a_channel_and_never_raises(monkeypatch):
+    from src.app.services import queue_watcher, swarm_followup
+
+    monkeypatch.setattr(settings, "swarm_slack_channel", "")
+    assert await queue_watcher.sweep_swarm() == []
+    monkeypatch.setattr(settings, "swarm_slack_channel", "D0TEST")
+
+    async def boom(*a, **kw):
+        raise RuntimeError("mongo down")
+    monkeypatch.setattr(swarm_followup, "sweep", boom)
+    monkeypatch.setattr("src.app.db.mongo.get_db", lambda: None)
+    lines = await queue_watcher.sweep_swarm()
+    assert lines == ["swarm sweep raised RuntimeError: mongo down"]

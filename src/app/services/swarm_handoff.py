@@ -22,9 +22,13 @@ every repo the cases exercise has its fix on the test environment, "check it
 yourself first" when no source could say, and blocked when a read shows the
 fix missing (``state: blocked``) until a recheck finds it.
 
-The handoff waits as ``pending_approval``. Nothing is posted until Ram presses
-Send to Swarm and confirms (``send``), or posts it by hand and marks it sent
-(``mark_sent``). ``results_received`` frees Swarm's one slot.
+The handoff waits as ``pending_approval``. It is posted when Ram presses Send
+to Swarm and confirms (``send``), when he posts it by hand and marks it sent
+(``mark_sent``), or, with ``SWARM_AUTOSEND_ENABLED``, when the watcher's
+auto-send finds every gate passing (n16). Every sender claims the handoff
+under one send lock (``claim_send``), so no two ever post it, nor two handoffs
+at once. ``results_received`` frees Swarm's one slot; the watcher's follow-up
+(``swarm_followup``) records it from Swarm's results.json.
 """
 
 from __future__ import annotations
@@ -489,6 +493,144 @@ async def _set_state(db, doc: dict, state: str, *, expect: tuple[str, ...], extr
     return await db[qa_router.COLLECTION].find_one({"_id": doc["_id"]})
 
 
+# ---------------------------------------------------------------------------
+# Send lock (n16): one sender per handoff, one handoff per Swarm slot
+# ---------------------------------------------------------------------------
+
+LOCKS = "swarm_locks"
+SLOT_MUTEX = "swarm_slot"
+MUTEX_SECONDS = 60
+
+
+async def _take_mutex(db, token: str) -> None:
+    """The short global mutex around "is Swarm free? then claim". Without it two
+    tickets could both see the slot free and both claim it. Raises 409 when
+    another sender holds it; an abandoned one expires after a minute."""
+    from datetime import timedelta
+
+    from pymongo.errors import DuplicateKeyError
+
+    now = utcnow()
+    try:
+        await db[LOCKS].find_one_and_update(
+            {"_id": SLOT_MUTEX, "$or": [{"expires_at": {"$lte": now}}, {"owner": token}]},
+            {"$set": {"owner": token, "at": now, "expires_at": now + timedelta(seconds=MUTEX_SECONDS)}},
+            upsert=True)
+    except DuplicateKeyError:
+        raise _err(409, "send_in_progress", "another send to Swarm is being claimed right now; try again")
+
+
+async def _drop_mutex(db, token: str) -> None:
+    await db[LOCKS].delete_one({"_id": SLOT_MUTEX, "owner": token})
+
+
+async def claim_send(db, doc: dict, *, owner: str, by: str | None) -> dict:
+    """Claim ``doc``'s handoff for one sender: ``pending_approval`` -> ``sending``
+    with a lease (owner, token, expiry), atomically, and only while no other
+    handoff holds Swarm's slot. Exactly one of any number of concurrent callers
+    (the Send button, auto-send, two sweeps) wins; the rest get a 409 and send
+    nothing. A lease that runs out is settled by `settle_expired_sends`, never
+    by a blind re-send."""
+    import uuid
+    from datetime import timedelta
+
+    token = uuid.uuid4().hex
+    await _take_mutex(db, token)
+    try:
+        h = doc.get("handoff") or {}
+        busy = await qa_router.swarm_busy(db, except_key=doc["ticket_key"], own_built_at=h.get("built_at"))
+        if busy:
+            raise _err(409, "swarm_busy", f"Swarm is busy with {busy['ticket_key']} ({busy['state_words']})")
+        now = utcnow()
+        lease = {"owner": owner, "token": token, "at": now,
+                 "expires_at": now + timedelta(minutes=settings.swarm_send_lease_minutes)}
+        return await _set_state(db, doc, "sending", expect=("pending_approval",), by=by,
+                                extra={"handoff.send_lease": lease})
+    finally:
+        await _drop_mutex(db, token)
+
+
+def lease_live(h: dict, now=None) -> bool:
+    """A ``sending`` handoff whose lease has not run out: someone is posting it."""
+    lease = h.get("send_lease") or {}
+    exp = lease.get("expires_at")
+    if h.get("state") != "sending" or exp is None:
+        return False
+    from .qa_router import _utc
+
+    return _utc(exp) > _utc(now or utcnow())
+
+
+async def finish_send(db, doc: dict, state: str, *, by: str | None, extra: dict | None = None) -> dict:
+    """Leave ``sending`` for ``state`` only while this sender's lease still owns
+    the handoff (``expect`` sending + the lease token), clearing the lease."""
+    token = ((doc.get("handoff") or {}).get("send_lease") or {}).get("token")
+    now = utcnow()
+    res = await db[qa_router.COLLECTION].update_one(
+        {"_id": doc["_id"], "handoff.state": "sending", "handoff.send_lease.token": token},
+        {"$set": {"handoff.state": state, "handoff.state_at": now, "handoff.send_lease": None, **(extra or {})},
+         "$push": {"handoff.history": {"state": state, "at": now, "by": by}}})
+    if res.modified_count != 1:
+        current = ((await db[qa_router.COLLECTION].find_one({"_id": doc["_id"]})) or {}).get("handoff") or {}
+        raise _err(409, "handoff_state", f"the handoff is {current.get('state')} and no longer this sender's")
+    return await db[qa_router.COLLECTION].find_one({"_id": doc["_id"]})
+
+
+async def settle_expired_sends(db, *, find_post) -> list[dict]:
+    """Every ``sending`` handoff whose lease ran out (the sender crashed or hung),
+    settled from a read of the DM, never by sending again:
+
+    * the post is there -> ``sent`` (with its ts), so the follow-up watches it;
+    * the read worked and there is no post -> back to ``pending_approval``
+      with the reason, so a later send (by a person or auto-send) may retry;
+    * the read failed -> ``needs_check``: a person looks at the DM, then marks
+      it sent or runs it locally.
+
+    ``find_post(ticket_key, since)`` returns ``{"ok", "ts", "permalink",
+    "error"}``. Returns one ``{ticket_key, to, detail}`` per handoff settled."""
+    out = []
+    now = utcnow()
+    async for doc in db[qa_router.COLLECTION].find({"handoff.state": "sending"}):
+        h = doc["handoff"]
+        lease = h.get("send_lease") or {}
+        exp = lease.get("expires_at")
+        if exp is not None and lease_live(h, now):
+            continue
+        if exp is None and qa_router._utc(h["state_at"]) > now - _lease_delta():
+            continue  # an old-style claim (no lease) still inside the lease window
+        since = lease.get("at") or h.get("state_at")
+        found = await find_post(doc["ticket_key"], since)
+        by = "agent:swarm-lease-expiry"
+        match = {"_id": doc["_id"], "handoff.state": "sending", "handoff.state_at": h["state_at"]}
+        if found.get("ok") and found.get("ts"):
+            to, extra = "sent", {"handoff.sent": {"at": now, "by": {"kind": "agent", "name": "swarm-lease-expiry"},
+                                                  "channel": settings.swarm_slack_channel, "by_hand": False,
+                                                  "ts": found["ts"], "permalink": found.get("permalink"),
+                                                  "note": "found in the DM after the send lease ran out"}}
+            detail = f"the post was in the DM ({found['ts']}): marked sent"
+        elif found.get("ok"):
+            to, extra = "pending_approval", {"handoff.last_send_error": (
+                "the send lease ran out and no post was found in the DM; not sent, safe to send again")}
+            detail = "no post in the DM: back to pending approval"
+        else:
+            to, extra = "needs_check", {"handoff.last_send_error": (
+                "the send lease ran out and the DM could not be read: check the DM, then mark it sent "
+                f"or run it locally ({found.get('error')})")[:300]}
+            detail = f"DM unreadable ({found.get('error')}): needs a person"
+        res = await db[qa_router.COLLECTION].update_one(match, {
+            "$set": {"handoff.state": to, "handoff.state_at": now, "handoff.send_lease": None, **extra},
+            "$push": {"handoff.history": {"state": to, "at": now, "by": by}}})
+        if res.modified_count == 1:
+            out.append({"ticket_key": doc["ticket_key"], "to": to, "detail": detail})
+    return out
+
+
+def _lease_delta():
+    from datetime import timedelta
+
+    return timedelta(minutes=settings.swarm_send_lease_minutes)
+
+
 async def _actor(db) -> dict:
     from ..repositories import case_result_repository
 
@@ -524,16 +666,18 @@ async def send(db, key: str, *, confirm: bool, sender: SlackSender | None = None
     if not channel:
         raise _err(409, "no_channel", "SWARM_SLACK_CHANNEL is not set; post it by hand and mark it sent")
     actor = await _actor(db)
-    doc = await _set_state(db, doc, "sending", expect=("pending_approval",), by=actor.get("email"))
+    # The claim re-checks Swarm's slot under the send lock: the button, auto-send
+    # and mark-sent can never both send this handoff, nor two handoffs at once.
+    doc = await claim_send(db, doc, owner="button", by=actor.get("email"))
     content = json.dumps(h["json"], indent=2, ensure_ascii=False).encode()
     try:
         result = await (sender or SlackApiSender()).send(channel, h["dm_text"], h["file_name"], content)
     except Exception as e:  # noqa: BLE001 — said, and the handoff stays sendable
         logger.warning("swarm handoff for %s was not sent: %s", key, e)
-        await _set_state(db, doc, "pending_approval", expect=("sending",),
-                         extra={"handoff.last_send_error": f"{type(e).__name__}: {e}"[:300]})
+        await finish_send(db, doc, "pending_approval", by=actor.get("email"),
+                          extra={"handoff.last_send_error": f"{type(e).__name__}: {e}"[:300]})
         raise _err(502, "send_failed", f"Slack did not take it: {e}")
-    return await _set_state(db, doc, "sent", expect=("sending",), extra={
+    return await finish_send(db, doc, "sent", by=actor.get("email"), extra={
         "handoff.sent": {"at": utcnow(), "by": actor, "channel": channel, "by_hand": False, **result},
         "handoff.last_send_error": None})
 
@@ -542,10 +686,27 @@ async def mark_sent(db, key: str, *, confirm: bool, note: str | None = None) -> 
     if not confirm:
         raise _err(422, "confirm_required", "marking the handoff sent needs an explicit confirmation")
     doc = await _route_or_404(db, key)
-    guard_annotations(doc.get("handoff") or {})
+    h = doc.get("handoff") or {}
+    guard_annotations(h)
+    if lease_live(h):
+        # Another sender (auto-send or the button) is posting it right now:
+        # marking it sent by hand now would mean two posts.
+        raise _err(409, "send_in_progress", "the handoff is being sent right now; wait for it to finish")
     actor = await _actor(db)
-    return await _set_state(db, doc, "sent", expect=("pending_approval", "sending"), by=actor.get("email"), extra={
-        "handoff.sent": {"at": utcnow(), "by": actor, "by_hand": True, "note": (note or "").strip() or None}})
+    now = utcnow()
+    # Atomic: only a handoff that is still unsent, unconfirmed, or sending with
+    # a lease that has run out (a crash) can be marked sent by hand.
+    res = await db[qa_router.COLLECTION].update_one(
+        {"_id": doc["_id"], "$or": [
+            {"handoff.state": {"$in": ["pending_approval", "needs_check"]}},
+            {"handoff.state": "sending", "handoff.send_lease.expires_at": {"$not": {"$gt": now}}}]},
+        {"$set": {"handoff.state": "sent", "handoff.state_at": now, "handoff.send_lease": None,
+                  "handoff.sent": {"at": now, "by": actor, "by_hand": True, "note": (note or "").strip() or None}},
+         "$push": {"handoff.history": {"state": "sent", "at": now, "by": actor.get("email")}}})
+    if res.modified_count != 1:
+        current = ((await db[qa_router.COLLECTION].find_one({"_id": doc["_id"]})) or {}).get("handoff") or {}
+        raise _err(409, "handoff_state", f"the handoff is {current.get('state')}; it cannot be marked sent now")
+    return await db[qa_router.COLLECTION].find_one({"_id": doc["_id"]})
 
 
 SWARM_RESULT_STATUSES = ("passed", "failed", "not_run")
@@ -601,7 +762,7 @@ async def run_locally(db, key: str) -> dict:
 
     doc = await _route_or_404(db, key)
     state = (doc.get("handoff") or {}).get("state")
-    if state in ("pending_approval", "blocked", "build_failed"):
+    if state in ("pending_approval", "blocked", "build_failed", "needs_check"):
         doc = await _set_state(db, doc, "withdrawn", expect=(state,))
     await db[qa_router.COLLECTION].update_one({"_id": doc["_id"]}, {"$set": {
         "local.wanted": True, "local.deferred": False, "local.requested_at": utcnow()}})
@@ -672,7 +833,20 @@ def view(doc: dict | None, *, live_plan_id: int | None) -> dict:
             sent["at"] = sent["at"].isoformat()
         hv["sent"] = sent or None
         hv["can_send_by_slack"] = bool(settings.swarm_slack_channel)
+        hv["autosend_enabled"] = settings.swarm_autosend_enabled
+        hv["send_in_progress"] = lease_live(h)
+        hv["followup"] = _jsonable(h.get("followup")) or None
+        hv["autosend"] = _jsonable(h.get("autosend")) or None
         out["handoff"] = hv
     else:
         out["handoff"] = None
     return out
+
+
+def _jsonable(v):
+    """Datetimes as ISO strings, all the way down (the follow-up's facts)."""
+    if isinstance(v, dict):
+        return {k: _jsonable(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_jsonable(x) for x in v]
+    return v.isoformat() if hasattr(v, "isoformat") else v

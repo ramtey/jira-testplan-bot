@@ -4,7 +4,10 @@
  * The route line says where the plan's open cases went (local runner, Swarm,
  * or both), by which rule and why. A Swarm handoff is built automatically and
  * waits here for a person: nothing is sent until "Send to Swarm" is pressed
- * and confirmed, or it is posted by hand and marked sent.
+ * and confirmed, or it is posted by hand and marked sent. With
+ * SWARM_AUTOSEND_ENABLED the watcher sends one that passes every gate, and
+ * after any send it follows Swarm's thread (n16): ack, promised window,
+ * questions (shown here, never answered for you), results.json, one nudge.
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react'
@@ -17,6 +20,7 @@ const STATE_CHIP = {
   blocked: ['Blocked', 'var(--danger)', false],
   build_failed: ['Could not build', 'var(--danger)', false],
   sending: ['Sending…', 'var(--accent)', true],
+  needs_check: ['Send not confirmed · check the DM', 'var(--danger)', false],
   sent: ['Sent to Swarm · awaiting results', 'var(--accent)', false],
   results_received: ['Results received', 'var(--success)', false],
   withdrawn: ['Withdrawn · run locally', 'var(--fg-faint)', false],
@@ -81,6 +85,8 @@ export default function TestRoute({ ticketKey }) {
   const nLocal = (cases.local || []).length
   const [chipText, chipColor, pulse] = (h && STATE_CHIP[h.state]) || [h?.state, 'var(--fg-faint)', false]
   const unsent = h && ['pending_approval', 'blocked', 'build_failed'].includes(h.state)
+  const fu = h?.followup || {}
+  const when = (iso) => (iso ? String(iso).slice(0, 16).replace('T', ' ') + ' UTC' : '')
   const copyDm = async () => {
     try { await navigator.clipboard.writeText(h.dm_text); setCopied(true); setTimeout(() => setCopied(false), 1500) } catch { /* ignore */ }
   }
@@ -116,6 +122,17 @@ export default function TestRoute({ ticketKey }) {
             </Alert>
           )}
           {h.error && <Alert tone="danger" title="The handoff could not be built">{h.error}</Alert>}
+          {h.last_send_error && h.state === 'needs_check' && (
+            <Alert tone="danger" title="Check the DM before anything else">{h.last_send_error}</Alert>
+          )}
+          {fu.needs_human && h.state === 'sent' && (
+            <Alert tone="danger" title="Swarm follow-up needs you">{fu.needs_human}</Alert>
+          )}
+          {(fu.questions || []).length > 0 && h.state === 'sent' && (
+            <Alert tone="warning" title="Swarm asked (answer in the thread)">
+              <ul className="test-route-list">{fu.questions.map((q) => <li key={q.ts}>{q.text}</li>)}</ul>
+            </Alert>
+          )}
           {h.last_send_error && h.state === 'pending_approval' && (
             <Alert tone="warning" title="Last send failed">{h.last_send_error}</Alert>
           )}
@@ -128,6 +145,16 @@ export default function TestRoute({ ticketKey }) {
             <div className="uat-muted">
               Sent {h.sent.by_hand ? 'by hand' : 'to Slack'} at {String(h.sent.at).slice(0, 16).replace('T', ' ')} UTC
               {h.sent.by?.name ? ` by ${h.sent.by.name}` : ''}{h.sent.note ? ` (${h.sent.note})` : ''}.
+            </div>
+          )}
+          {h.sent && (fu.checked_at || fu.ack) && (
+            <div className="uat-muted">
+              Follow-up: {fu.ack ? `acked ${when(fu.ack.at)}` : 'no reply yet'}
+              {fu.window ? ` · window ${when(fu.window.start)} to ${when(fu.window.end)}` : ''}
+              {fu.results && !fu.results.final ? ' · interim results in' : ''}
+              {(fu.nudges || []).length ? ` · nudged ${fu.nudges.length}×` : ''}
+              {fu.read_error ? ` · last read failed (${fu.read_error})` : ''}
+              {fu.checked_at ? ` · checked ${when(fu.checked_at)}` : ''}.
             </div>
           )}
           {h.dm_text && (
@@ -165,8 +192,10 @@ export default function TestRoute({ ticketKey }) {
                   title={h.can_send_by_slack ? 'Asks you to confirm first' : 'SWARM_SLACK_CHANNEL is not set: copy the DM, attach the JSON, then mark it sent'}
                   onClick={() => setConfirming('send')}>Send to Swarm…</Btn>
               )}
-              {['pending_approval', 'sending'].includes(h.state) && (
-                <Btn variant="secondary" icon="check" disabled={busy} onClick={() => setConfirming('mark-sent')}>
+              {['pending_approval', 'sending', 'needs_check'].includes(h.state) && (
+                <Btn variant="secondary" icon="check" disabled={busy || h.send_in_progress}
+                  title={h.send_in_progress ? 'Being sent right now' : undefined}
+                  onClick={() => setConfirming('mark-sent')}>
                   Mark sent by hand…
                 </Btn>
               )}
@@ -187,14 +216,16 @@ export default function TestRoute({ ticketKey }) {
                   Results received
                 </Btn>
               )}
-              {unsent && !view.local?.run_id && (
+              {(unsent || h.state === 'needs_check') && !view.local?.run_id && (
                 <Btn variant="danger-soft" icon="x" disabled={busy} onClick={() => act('run-locally')}>Run locally instead</Btn>
               )}
             </div>
           )}
           {nSwarm > 0 && (
             <div className="uat-muted test-route-sub">
-              Nothing is sent, and nothing moves in Jira, until you confirm.
+              {h.autosend_enabled
+                ? 'Auto-send is on: a handoff that passes every gate is posted by the watcher. Nothing moves in Jira.'
+                : 'Nothing is sent, and nothing moves in Jira, until you confirm.'}
             </div>
           )}
         </div>

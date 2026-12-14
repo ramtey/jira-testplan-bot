@@ -9,8 +9,9 @@ set -eu
 
 # launchd hands this /usr/bin:/bin:/usr/sbin:/sbin. Auto-posting a plan runs
 # the frontend's formatter under node, which lives in Homebrew's prefix; on
-# launchd's PATH every post would fail with "node is not on PATH".
-PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+# launchd's PATH every post would fail with "node is not on PATH". The Swarm
+# follow-up and auto-send (n16) run `claude -p`, installed under ~/.local/bin.
+PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 export PATH
 
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"

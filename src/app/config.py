@@ -482,6 +482,28 @@ class Settings(BaseSettings):
     # (deploy check, case limit, Swarm not busy) through a headless agent with
     # the Slack connector. Off: --dry-run only. Turn on after Ram's OK.
     swarm_autosend_enabled: bool = False
+    # A send claims the handoff with a lease this long (n16 send lock). A
+    # 'sending' handoff whose lease ran out (a crash mid-send) holds Swarm's
+    # slot no longer than this; the next sweep checks the DM for the post and
+    # either marks it sent or returns it, and never re-sends blindly.
+    swarm_send_lease_minutes: int = 15
+    # n16 follow-up (services/swarm_followup.py), run by the watcher sweep:
+    # read each sent handoff's Swarm thread at most this often.
+    swarm_followup_enabled: bool = True
+    swarm_followup_poll_minutes: int = 15
+    # Nudge once (one "[agent] " reply asking for an ETA) when Swarm has not
+    # replied this many hours after the send ...
+    swarm_nudge_no_reply_hours: float = 2.0
+    # ... or when a window Swarm promised ended this long ago with no results.
+    swarm_nudge_grace_minutes: int = 60
+    # ... or when Swarm replied (no window, no final results) and then went
+    # quiet this many hours.
+    swarm_nudge_quiet_hours: float = 24.0
+    # After a nudge, this many hours with still nothing new: marked for a human.
+    swarm_nudge_human_after_hours: float = 4.0
+    # How often the sweep re-checks a pending handoff for auto-send (each check
+    # re-reads the ticket's builds, so not every 5-minute sweep).
+    swarm_autosend_retry_minutes: int = 30
     # Time zone shown beside UTC in the handoff's build line, e.g.
     # "America/Los_Angeles". Unset: UTC only.
     swarm_local_tz: str = ""

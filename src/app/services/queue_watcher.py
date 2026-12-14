@@ -1414,6 +1414,25 @@ async def check_tokens_once() -> list:
     return statuses
 
 
+async def sweep_swarm(*, dry_run: bool = False) -> list[str]:
+    """n16: settle expired Swarm send leases, follow up sent handoffs' threads,
+    auto-send a pending one that passes every gate (``swarm_followup.sweep``).
+    Returns log lines for what changed; never raises."""
+    import os
+
+    from ..db.mongo import get_db
+    from . import swarm_followup
+
+    if not settings.swarm_slack_channel:
+        return []
+    repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    try:
+        return await swarm_followup.sweep(get_db(), cwd=repo, dry_run=dry_run)
+    except Exception as e:  # noqa: BLE001 — one bad Swarm sweep costs the plan sweep nothing
+        logger.exception("watcher: swarm sweep raised")
+        return [f"swarm sweep raised {type(e).__name__}: {e}"[:300]]
+
+
 async def watch(
     *,
     projects: list[str] | None = None,
@@ -1450,6 +1469,8 @@ async def watch(
                 on_auto_post(posted)
         except Exception:
             logger.exception("watcher: auto-post sweep raised; retrying next cycle")
+        for line in await sweep_swarm(dry_run=dry_run):
+            logger.warning("watcher: %s", line)
         # A sweep that raised is not a heartbeat: leaving it out lets the
         # header say the watcher stopped working, which it has.
         if result is not None and posted is not None and not dry_run:

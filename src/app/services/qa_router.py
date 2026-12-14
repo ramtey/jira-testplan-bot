@@ -76,16 +76,23 @@ LOCAL, SWARM, BOTH = "local", "swarm", "both"
 ROUTE_LABELS = {LOCAL: "Local runner", SWARM: "Swarm", BOTH: "Swarm + local runner"}
 
 
-def slot_windows() -> dict[str, int]:
+def slot_windows() -> dict[str, float]:
     """The one rule for what holds Swarm's one slot, in hours per handoff state
-    (n23): a handoff being sent or sent and awaiting results holds it for
+    (n23): a handoff sent and awaiting results holds it for
     ``SWARM_RESULT_WAIT_HOURS`` from that state; one awaiting approval for at
-    most ``SWARM_PENDING_HOLD_HOURS`` from when it was built. A ``blocked`` or
-    ``build_failed`` handoff was never sent and never holds it (SK-3325's
-    blocked handoff routed SK-3261 local for a day). The router, the Send
-    button and auto-send all ask `swarm_busy`, so they cannot disagree."""
-    sent = settings.swarm_result_wait_hours
-    return {"pending_approval": settings.swarm_pending_hold_hours, "sending": sent, "sent": sent}
+    most ``SWARM_PENDING_HOLD_HOURS`` from when it was built. One being sent
+    holds it for its send lease (``SWARM_SEND_LEASE_MINUTES``, n16): a crash
+    mid-send used to hold the slot for the full 48h. One whose send could not
+    be confirmed (``needs_check``: the post may have landed) holds it like an
+    unapproved one until a person or the next DM read settles it. A
+    ``blocked`` or ``build_failed`` handoff was never sent and never holds it
+    (SK-3325's blocked handoff routed SK-3261 local for a day). The router,
+    the Send button and auto-send all ask `swarm_busy`, so they cannot
+    disagree."""
+    return {"pending_approval": settings.swarm_pending_hold_hours,
+            "sending": settings.swarm_send_lease_minutes / 60,
+            "needs_check": settings.swarm_pending_hold_hours,
+            "sent": settings.swarm_result_wait_hours}
 
 
 WEB, MOBILE, API, CLI, MANUAL, UNKNOWN = "web", "mobile", "api", "cli", "manual", "unknown"
@@ -441,7 +448,7 @@ async def swarm_busy(db: AsyncIOMotorDatabase, *, except_key: str | None = None,
     until, since, doc = best
     state = doc["handoff"]["state"]
     words = {"pending_approval": "awaiting Ram's approval", "sending": "being sent",
-             "sent": "sent, awaiting results"}[state]
+             "needs_check": "send not confirmed, needs a check", "sent": "sent, awaiting results"}[state]
     return {"ticket_key": doc["ticket_key"], "state": state, "until": until,
             "state_words": f"{words} since {since:%Y-%m-%d %H:%M} UTC; holds the slot until {until:%Y-%m-%d %H:%M} UTC"}
 
