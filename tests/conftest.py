@@ -365,13 +365,19 @@ def no_results_message_unless_asked(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(settings, "results_slack_channel", "")
     monkeypatch.setattr(settings, "results_slack_channel_name", "")
     monkeypatch.setattr(settings, "results_slack_token", None)
+    monkeypatch.setattr(settings, "results_slack_bot_token", None)
     monkeypatch.setattr(settings, "results_slack_webhook_url", None)
     monkeypatch.setattr(settings, "slack_user_token", None)
 
-    async def _refuse(self, *a, **kw):
-        raise AssertionError("a test reached the real Slack poster")
+    # The chat.postMessage poster is refused, unless a test hands it a mock transport.
+    real_chat_post = results_slack.SlackChatPoster.post
 
-    monkeypatch.setattr(results_slack.SlackChatPoster, "post", _refuse)
+    async def _chat_post(self, *a, **kw):
+        if self._transport is None:
+            raise AssertionError("a test reached the real Slack poster")
+        return await real_chat_post(self, *a, **kw)
+
+    monkeypatch.setattr(results_slack.SlackChatPoster, "post", _chat_post)
     # The webhook poster is refused too, unless a test hands it a mock transport.
     real_webhook_post = results_slack.SlackWebhookPoster.post
 

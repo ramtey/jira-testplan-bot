@@ -20,7 +20,7 @@ Usage: mark-passed.sh --plan <plan_id> [--dry-run] <id> [<id>...]
   --dry-run  print the key and merged set, write nothing
   --actor    who produced these passes: local_runner (default: this runner),
              swarm (Swarm's results you are entering) or human (a person's).
-             Recorded on each mark, so "Tested by:" can say who tested.
+             Recorded on each mark, so the results facts can say who tested.
 
   <id>       <section>:<zero-based-index-within-section>
              sections: happy_path | edge_cases | integration_tests |

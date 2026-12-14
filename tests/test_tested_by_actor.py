@@ -1,5 +1,7 @@
 """n11: every saved case mark names who produced it, so the team-channel
-message's ``Tested by:`` line can say local runner, Swarm or hand-tested.
+stored facts (``tested_by``) can say local runner, Swarm or hand-tested. The
+channel message stopped printing it on Dec 14 (Kyle asked for shorter posts);
+the facts keep it.
 
 SK-3426 and SK-3298 printed ``Tested by: not recorded`` over real passes:
 qa-runner's ``mark-passed.sh`` saved them through the whole-set PUT, which
@@ -38,7 +40,7 @@ async def _rows(db):
 async def _signoff(db):
     entry = await results_slack.on_pass_ticket(db, "SK-1", "uat", comment_id="77", video_attached=False,
                                                deploy_note=None, attestation=None)
-    return entry["facts"], results_slack.render(entry["facts"]).splitlines()
+    return entry["facts"]
 
 
 @pytest.mark.asyncio
@@ -53,10 +55,9 @@ async def test_a_runner_save_reads_tested_by_local_runner(db, api):
     rows = await _rows(db)
     assert {(x["actor"]["kind"], x["actor"]["name"], x["source"]) for x in rows} == {
         ("agent", "local runner", "runner_mark")}
-    facts, lines = await _signoff(db)
+    facts = await _signoff(db)
     assert facts["tested_by"] == ["local runner"]
-    assert lines[1].startswith("Results: 2 passed · 0 failed")
-    assert lines[2] == "Tested by: local runner"
+    assert facts["counts"]["passed"] == 2 and facts["counts"]["failed"] == 0
 
 
 @pytest.mark.asyncio
@@ -66,16 +67,15 @@ async def test_a_save_naming_no_actor_stays_not_recorded(db, api):
     await api.put(f"/test-plan-progress/{KEY}", json={"checked_ids": ["happy_path:0"]})
     rows = await _rows(db)
     assert [(x["actor"]["kind"], x["source"]) for x in rows] == [("legacy_unknown", "put")]
-    facts, lines = await _signoff(db)
-    assert lines[2] == "Tested by: not recorded"
+    facts = await _signoff(db)
+    assert facts["tested_by"] == []
 
 
 @pytest.mark.asyncio
 async def test_a_human_save_reads_hand_tested(db, api):
     await _live_plan(db)
     await api.put(f"/test-plan-progress/{KEY}", json={"checked_ids": ["happy_path:0"], "actor": "human"})
-    _facts, lines = await _signoff(db)
-    assert lines[2] == "Tested by: hand-tested"
+    assert (await _signoff(db))["tested_by"] == ["hand-tested"]
 
 
 @pytest.mark.asyncio
@@ -92,8 +92,7 @@ async def test_runner_and_person_marks_on_one_ticket_read_both(db, api):
     await api.put(f"/test-plan-progress/{KEY}", json={"checked_ids": ["happy_path:0"], "actor": "local_runner"})
     r = await api.post(f"/plans/{plan.id}/results", json={"case_id": "edge_cases:0", "status": "passed"})
     assert r.status_code == 200
-    _facts, lines = await _signoff(db)
-    assert lines[2] == "Tested by: local runner + hand-tested"
+    assert (await _signoff(db))["tested_by"] == ["local runner", "hand-tested"]
 
 
 async def _sent_route(db, plan, cases=("happy_path:0", "edge_cases:0"), state="sent"):
@@ -120,9 +119,9 @@ async def test_swarm_results_entered_on_the_handoff_read_tested_by_swarm(db, api
     assert {(x["case_id"], x["status"], x["actor"]["name"], x["source"]) for x in rows} == {
         ("happy_path:0", "passed", "swarm", "swarm_import"),
         ("edge_cases:0", "failed", "swarm", "swarm_import")}
-    facts, lines = await _signoff(db)
+    facts = await _signoff(db)
     assert facts["counts"]["passed"] == 1 and facts["counts"]["failed"] == 1
-    assert lines[2] == "Tested by: Swarm"
+    assert facts["tested_by"] == ["Swarm"]
 
 
 @pytest.mark.asyncio

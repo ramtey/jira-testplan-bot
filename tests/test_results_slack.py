@@ -7,12 +7,13 @@ What these tests hold:
 * RESULTS_SLACK_MODE: off builds nothing, draft (the default, and what a
   typo means) stores it and never calls Slack, post posts it once;
 * one message per ticket per sign-off: a retried, resumed or re-posted
-  sign-off finds its entry; a later sign-off is an update line threaded under
-  the first message;
+  sign-off finds its entry; a later sign-off is a reply threaded under the
+  first message (a webhook cannot thread: a standalone "Update: " message);
 * a failed post keeps the draft, says why, and is not retried by itself;
 * it never DMs: a channel id that is not a channel is refused before Slack;
-* the text: key and title linked, outcome, counts, testers, links, and the
-  "Proceed anyway" line.
+* the text: key linked, full title, outcome, deploy-unconfirmed, bugs, QA
+  notes link, a fail's reason; and the plain form for a webhook or a draft
+  copied by hand (Slack link syntax shows literally there).
 
 Every Slack call goes through a fake poster; conftest makes the real one raise.
 """
@@ -78,123 +79,95 @@ def _facts(**over):
 # ---------------------------------------------------------------------------
 
 
-def test_the_pass_block_is_the_locked_format(jira_url):
-    text = results_slack.render(_facts(deploy_note="Deploy check: SK-7 fix not on integ. Ram chose to proceed anyway."))
+C = "https://example.atlassian.net/browse/SK-7?focusedCommentId=9"
+
+
+def test_the_pass_message_is_the_locked_format(jira_url):
+    assert results_slack.render(_facts(bugs=[])) == (
+        f"✅ *<{U}/SK-7|SK-7>* · Tabs &lt;scroll&gt; &amp; wrap\n"
+        f"Passed → Ready for UAT · <{C}|QA notes>")
+
+
+def test_a_pass_past_the_deploy_check_says_deploy_not_yet_confirmed(jira_url):
+    text = results_slack.render(_facts(outcome="passed_release", bugs=[], deploy_note=(
+        "Deploy check: SK-7 fix not on integ. qa.person@example.com chose to proceed anyway at 17:39 UTC.")))
     assert text == (
-        "✅ <https://example.atlassian.net/browse/SK-7|SK-7> Tabs &lt;scroll&gt; &amp; wrap — Passed → Ready for UAT\n"
-        "Results: 9 passed · 0 failed · 1 not run\n"
-        "Tested by: Swarm + local runner\n"
-        "Jira: <https://example.atlassian.net/browse/SK-7?focusedCommentId=9|comment> · "
-        "Video: <https://drive.example/v|video> · "
-        "Bugs: <https://example.atlassian.net/browse/SK-8|SK-8>\n"
-        "⚠️ Signed off before the fix was on integ (proceed anyway)")
+        f"✅ *<{U}/SK-7|SK-7>* · Tabs &lt;scroll&gt; &amp; wrap\n"
+        f"Passed → Ready for Release · Deploy not yet confirmed · <{C}|QA notes>")
+
+
+def test_the_fail_back_message_is_the_locked_format(jira_url):
+    text = results_slack.render(_facts(
+        outcome="failed_in_progress", reason="Save stays disabled after the license number is entered.",
+        bugs=["SK-1240"]))
+    assert text == (
+        f"❌ *<{U}/SK-7|SK-7>* · Tabs &lt;scroll&gt; &amp; wrap\n"
+        f"Failed → In Progress · Bug <{U}/SK-1240|SK-1240> · <{C}|QA notes>\n"
+        "_Save stays disabled after the license number is entered._")
+
+
+def test_the_plain_form_for_a_webhook_or_a_hand_copy(jira_url):
+    """A Workflow Builder post shows link syntax literally (Kyle, Dec 12): no
+    <url|label>, no bold or italics, and the bare comment URL ends line 2."""
+    assert results_slack.render(_facts(bugs=[]), rich=False) == (
+        "✅ SK-7 · Tabs ‹scroll› & wrap\n"
+        f"Passed → Ready for UAT · QA notes: {C}")
+    assert results_slack.render(_facts(bugs=[], deploy_note="Deploy check: not on integ."), rich=False) == (
+        "✅ SK-7 · Tabs ‹scroll› & wrap\n"
+        f"Passed → Ready for UAT · Deploy not yet confirmed · QA notes: {C}")
+    assert results_slack.render(_facts(outcome="failed_in_progress", reason="Save stays disabled.",
+                                       bugs=["SK-9", "SK-8"]), rich=False) == (
+        "❌ SK-7 · Tabs ‹scroll› & wrap\n"
+        f"Failed → In Progress · Bugs SK-8, SK-9 · QA notes: {C}\n"
+        "Save stays disabled.")
+    for text in (results_slack.render(_facts(outcome=o, reason="r"), rich=False)
+                 for o in results_slack.OUTCOMES):
+        assert "<" not in text and "|" not in text and "*" not in text and "&amp;" not in text
 
 
 @pytest.mark.parametrize("outcome,words", [
     ("passed_uat", "Passed → Ready for UAT"), ("passed_release", "Passed → Ready for Release"),
-    ("passed_done", "Passed → Done")])
-def test_every_pass_outcome_uses_the_pass_wording(jira_url, outcome, words):
-    assert results_slack.render(_facts(outcome=outcome)).splitlines()[0] == (
-        f"✅ <{U}/SK-7|SK-7> Tabs &lt;scroll&gt; &amp; wrap — {words}")
+    ("passed_done", "Passed → Done"), ("failed", "Failed → In Progress"),
+    ("failed_todo", "Failed → To Do"), ("needs_info", "Results posted → stays in testing")])
+def test_every_outcome_keeps_its_words(jira_url, outcome, words):
+    lines = results_slack.render(_facts(outcome=outcome, bugs=[])).splitlines()
+    assert lines[1] == f"{words} · <{C}|QA notes>"
+    assert lines[0].startswith(("✅ *", "❌ *", "⏳ *"))
 
 
-def test_the_fail_back_block_is_the_locked_format(jira_url):
-    text = results_slack.render(_facts(
-        outcome="failed_in_progress", reason="Toast never appears after Save",
-        counts={"passed": 6, "failed": 1, "not_run": 0}, testers=["local runner"],
-        tested_by=["local runner"], video=None, bugs=[]))
-    assert text == (
-        "❌ <https://example.atlassian.net/browse/SK-7|SK-7> Tabs &lt;scroll&gt; &amp; wrap — Failed → In Progress\n"
-        "Reason: Toast never appears after Save\n"
-        "Results: 6 passed · 1 failed · 0 not run\n"
-        "Tested by: local runner\n"
-        "Jira: <https://example.atlassian.net/browse/SK-7?focusedCommentId=9|comment> · Video: — · Bugs: none")
+def test_no_bugs_omits_the_segment_several_are_listed_and_no_comment_links_the_ticket(jira_url):
+    assert "Bug" not in results_slack.render(_facts(bugs=[]))
+    line = results_slack.render(_facts(bugs=["SK-9", "SK-8", "SK-9"], comment_url=None)).splitlines()[1]
+    assert line == f"Passed → Ready for UAT · Bugs <{U}/SK-8|SK-8>, <{U}/SK-9|SK-9> · <{U}/SK-7|QA notes>"
+    plain = results_slack.render(_facts(bugs=[], comment_url=None), rich=False).splitlines()[1]
+    assert plain == f"Passed → Ready for UAT · QA notes: {U}/SK-7"
 
 
-def test_pass_ticket_progress_fail_reads_failed_to_in_progress(jira_url):
-    line = results_slack.render(_facts(outcome="failed", reason="x broke")).splitlines()[0]
-    assert line.endswith(" — Failed → In Progress")
+def test_a_fail_with_no_reason_has_no_reason_line(jira_url):
+    text = results_slack.render(_facts(outcome="failed_in_progress", reason=None, bugs=[]))
+    assert text.splitlines() == [f"❌ *<{U}/SK-7|SK-7>* · Tabs &lt;scroll&gt; &amp; wrap",
+                                 f"Failed → In Progress · <{C}|QA notes>"]
 
 
-def test_a_fail_with_no_reason_says_not_recorded_and_no_counts_never_zeros(jira_url):
-    text = results_slack.render(_facts(outcome="failed_in_progress", reason=None,
-                                       counts={"passed": 0, "failed": 0, "not_run": 4}, testers=[],
-                                       comment_url=None, video=None, bugs=[]))
-    assert text.splitlines()[1:] == [
-        "Reason: not recorded", "Results: not recorded", "Tested by: not recorded",
-        "Jira: — · Video: — · Bugs: none"]
+def test_no_counts_testers_or_video_reach_the_channel(jira_url):
+    text = results_slack.render(_facts(testers=["Hand-tested by Ram"], tested_by=["hand-tested"],
+                                       counts={"passed": 9, "failed": 0, "not_run": 1}))
+    for gone in ("Results", "passed ·", "Tested by", "Video", "drive.example", "Ram", "Bugs: none"):
+        assert gone not in text
 
 
-def test_zero_counts_are_printed_when_any_verdict_exists(jira_url):
-    text = results_slack.render(_facts(counts={"passed": 0, "failed": 2, "not_run": 0}))
-    assert text.splitlines()[1] == "Results: 0 passed · 2 failed · 0 not run"
+def test_an_unthreaded_update_says_update_in_front(jira_url):
+    f = _facts(outcome="failed_in_progress", reason="Save spins forever", bugs=[])
+    assert results_slack.render(f, update=True) == "Update: " + results_slack.render(f)
+    assert results_slack.render(f, update=True, rich=False).startswith("Update: ❌ SK-7 · ")
 
 
-def test_an_update_is_the_same_block_with_update_in_front(jira_url):
-    f = _facts(outcome="failed_in_progress", reason="Save spins forever", counts={"passed": 6, "failed": 1})
-    text = results_slack.render(f, update=True)
-    assert text == "Update: " + results_slack.render(f)
-    assert text.splitlines()[0] == (
-        f"Update: ❌ <{U}/SK-7|SK-7> Tabs &lt;scroll&gt; &amp; wrap — Failed → In Progress")
-    assert text.splitlines()[2] == "Results: 6 passed · 1 failed · 0 not run"
-    # Threaded or standalone (a webhook has no thread), the block is the same.
-    assert results_slack.render(f, update=True, standalone=True) == text
-
-
-def test_needs_info_and_to_do_stay_truthful(jira_url):
-    assert results_slack.render(_facts(outcome="needs_info")).splitlines()[0].endswith(
-        " — Results posted → stays in testing")
-    todo = results_slack.render(_facts(outcome="failed_todo", reason="wrong copy")).splitlines()
-    assert todo[0].startswith("❌ ") and todo[0].endswith(" — Failed → To Do")
-    assert todo[1] == "Reason: wrong copy"
-
-
-def test_link_labels_and_an_attached_video(jira_url):
-    line = results_slack.render(_facts(video={"attached": True}, bugs=["SK-9", "SK-8"])).splitlines()[-1]
-    assert line == (f"Jira: <{U}/SK-7?focusedCommentId=9|comment> · "
-                    f"Video: <{U}/SK-7?focusedCommentId=9|video> · "
-                    f"Bugs: <{U}/SK-8|SK-8>, <{U}/SK-9|SK-9>")
-    # Attached with no comment link: the ticket.
-    line = results_slack.render(_facts(video={"attached": True}, comment_url=None)).splitlines()[-1]
-    assert line.startswith(f"Jira: — · Video: <{U}/SK-7|video> · ")
-
-
-def test_a_long_title_is_cut_at_a_word(jira_url):
+def test_the_full_title_is_shown_never_cut(jira_url):
     title = "Calculator defaults: the seller credit field keeps the old value after switching the deal type twice"
-    head = results_slack.render(_facts(title=title)).splitlines()[0]
-    shown = head.split("|SK-7> ", 1)[1].split(" — ", 1)[0]
-    assert len(shown) <= results_slack.TITLE_MAX and shown.endswith("…")
-    assert title.startswith(shown[:-1]) and title[len(shown) - 1] == " "
-    no_title = results_slack.render(_facts(title=None)).splitlines()[0]
-    assert no_title == f"✅ <{U}/SK-7|SK-7> — Passed → Ready for UAT"
-
-
-@pytest.mark.parametrize("kinds,line", [
-    (["Swarm"], "Tested by: Swarm"), (["local runner"], "Tested by: local runner"),
-    (["hand-tested"], "Tested by: hand-tested"),
-    (["hand-tested", "Swarm", "local runner"], "Tested by: Swarm + local runner + hand-tested"),
-    ([], "Tested by: not recorded")])
-def test_tested_by_holds_only_the_three_kinds(jira_url, kinds, line):
-    assert results_slack.render(_facts(tested_by=kinds)).splitlines()[2] == line
-
-
-@pytest.mark.parametrize("testers,counts_source,line", [
-    (["Swarm", "local runner"], "bot", "Tested by: Swarm + local runner"),
-    (["Hand-tested by Ram"], "bot", "Tested by: hand-tested"),
-    (["Hand-tested"], "signoff", "Tested by: hand-tested"),
-    (["Sam Tester"], "bot", "Tested by: hand-tested"),  # a person's marks in the bot
-    (["Ram Teymouri"], "signoff", "Tested by: not recorded"),  # the signer, named as a guess
-    (["earlier checklist marks"], "bot", "Tested by: not recorded"),
-    ([], "bot", "Tested by: not recorded")])
-def test_stored_entries_map_their_tester_labels(jira_url, testers, counts_source, line):
-    text = results_slack.render(_facts(testers=testers, counts_source=counts_source))
-    assert text.splitlines()[2] == line
-    assert "Ram" not in text and "Sam" not in text
-
-
-def test_stored_signer_with_no_case_results_is_not_recorded(jira_url):
-    text = results_slack.render(_dec10(testers=["Ram Teymouri"]))
-    assert text.splitlines()[1:3] == ["Results: not recorded", "Tested by: not recorded"]
+    head = results_slack.render(_facts(title=title + "\n ")).splitlines()[0]
+    assert head == f"✅ *<{U}/SK-7|SK-7>* · {title}"
+    assert results_slack.render(_facts(title=None)).splitlines()[0] == f"✅ *<{U}/SK-7|SK-7>*"
+    assert results_slack.render(_facts(title=None), rich=False).splitlines()[0] == "✅ SK-7"
 
 
 @pytest.mark.parametrize("note,reason", [
@@ -218,8 +191,8 @@ def test_one_line_reason_cuts_long_text_at_a_word():
 
 
 def test_a_given_reason_is_printed_as_given_without_emails(jira_url):
-    text = results_slack.render(_facts(outcome="failed", reason="Expected: 3 rows, got 2 (ask a@b.io)"))
-    assert text.splitlines()[1] == "Reason: Expected: 3 rows, got 2 (ask )"
+    text = results_slack.render(_facts(outcome="failed", reason="Expected: 3 rows, got <2> (ask a@b.io)"))
+    assert text.splitlines()[2] == "_Expected: 3 rows, got &lt;2&gt; (ask )_"
 
 
 def test_testers_come_from_verdicts_and_the_hand_tested_flag():
@@ -285,11 +258,10 @@ async def test_draft_mode_stores_one_message_after_the_post_and_never_calls_slac
 
     view = await results_slack.view(db, "sk-1")
     assert view["mode"] == "draft" and view["current"]["state"] == "draft"
+    # A draft is copied by hand: Slack's composer shows link syntax literally.
     assert view["current"]["text"] == (
-        "✅ <https://example.atlassian.net/browse/SK-1|SK-1> — Passed → Ready for UAT\n"
-        "Results: 1 passed · 0 failed · 4 not run\n"
-        "Tested by: local runner\n"
-        "Jira: <https://example.atlassian.net/browse/SK-1?focusedCommentId=c-9|comment> · Video: — · Bugs: none")
+        "✅ SK-1\n"
+        "Passed → Ready for UAT · QA notes: https://example.atlassian.net/browse/SK-1?focusedCommentId=c-9")
 
 
 @pytest.mark.asyncio
@@ -308,7 +280,7 @@ async def test_a_failed_jira_post_builds_no_message(db, monkeypatch):
                                    transition=_transition([]))
     assert run.tracker["outcome"] == "posted"
     assert len(poster.calls) == 1
-    assert "— Results posted → stays in testing" in poster.calls[0][1]
+    assert "\nResults posted → stays in testing · " in poster.calls[0][1]
 
 
 @pytest.mark.asyncio
@@ -343,13 +315,30 @@ async def test_post_mode_posts_once_then_threads_an_update(db, monkeypatch, jira
     again = await results_slack.record(db, _facts(), poster=poster)
     assert again["_id"] == first["_id"] and len(poster.calls) == 1
 
-    # A new sign-off of the same ticket is one update line in the thread.
+    # A new sign-off of the same ticket is a reply in the first message's
+    # thread, with no "Update: " (the thread says what it is about).
     second = await results_slack.record(
         db, _facts(signoff_id="workflow:fail-to-in-progress:c-2", outcome="failed_in_progress"), poster=poster)
     assert second["state"] == "posted" and second["posted"]["update"] is True
     _channel, text2, thread2 = poster.calls[1]
-    assert thread2 == "1700000000.000001" and text2.startswith("Update: ❌ ")
-    assert len(poster.calls) == 2
+    assert thread2 == "1700000000.000001" and text2.startswith("❌ *<")
+    assert second["posted"]["thread_ts"] == "1700000000.000001"
+
+    # A third sign-off threads under the first message too, not the reply.
+    await results_slack.record(db, _facts(signoff_id="uat_run:3"), poster=poster)
+    assert poster.calls[2][2] == "1700000000.000001" and not poster.calls[2][1].startswith("Update")
+    assert len(poster.calls) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_first_message_in_another_channel_is_not_a_thread_parent(db, monkeypatch, jira_url):
+    _mode(monkeypatch, "post", channel="C0OLDCHAN1")
+    poster = FakePoster()
+    await results_slack.record(db, _facts(), poster=poster)
+    _mode(monkeypatch, "post")
+    await results_slack.record(db, _facts(signoff_id="uat_run:2"), poster=poster)
+    channel, text, thread = poster.calls[1]
+    assert channel == CHANNEL and thread is None and text.startswith("Update: ✅ *<")
 
 
 @pytest.mark.asyncio
@@ -454,8 +443,9 @@ async def test_fail_back_stores_a_message_with_its_comment_and_video(monkeypatch
     assert f["comment_url"].endswith("/browse/SK-42?focusedCommentId=c-2")
     assert f["video"] == {"url": "https://www.loom.com/share/abc"}
     assert f["reason"] == "toast missing"
-    assert results_slack.render(f).splitlines()[:2] == [
-        "❌ <https://example.atlassian.net/browse/SK-42|SK-42> — Failed → In Progress", "Reason: toast missing"]
+    assert results_slack.render(f).splitlines() == [
+        f"❌ *<{U}/SK-42|SK-42>*", f"Failed → In Progress · <{U}/SK-42?focusedCommentId=c-2|QA notes>",
+        "_toast missing_"]
 
 
 @pytest.mark.asyncio
@@ -488,10 +478,11 @@ async def test_pass_to_uat_proceed_anyway_carries_the_deploy_line(monkeypatch, _
     note = row["facts"]["deploy_note"]
     assert RESKIN_LINE in note and "chose to proceed anyway" in note
     assert note.endswith("Reason: verified on a local build")
-    # The channel gets the short form; the Jira comment keeps the full line.
+    # The channel says only that the deploy is unconfirmed; the Jira comment
+    # keeps the full line.
     text = results_slack.render(row["facts"])
-    assert text.splitlines()[-1] == "⚠️ Signed off before the fix was on integ (proceed anyway): verified on a local build"
-    assert "chose to proceed anyway" not in text
+    assert text.splitlines()[1].startswith("Passed → Ready for UAT · Deploy not yet confirmed · <")
+    assert "chose to proceed anyway" not in text and "local build" not in text
     assert row["facts"]["outcome"] == "passed_uat"
 
 
@@ -538,9 +529,8 @@ async def test_pass_ticket_counts_the_checklist_and_names_the_hand_tester(db, mo
     assert f["counts"]["passed"] == 1 and f["testers"] == ["Hand-tested by Ram"]
     assert f["tested_by"] == ["hand-tested"] and f["reason"] is None
     assert f["video"] == {"attached": True}
-    assert results_slack.render(f).splitlines()[:3] == [
-        "✅ <https://example.atlassian.net/browse/SK-1|SK-1> — Passed → Ready for Release",
-        "Results: 1 passed · 0 failed · 5 not run", "Tested by: hand-tested"]
+    assert results_slack.render(f) == (
+        f"✅ *<{U}/SK-1|SK-1>*\nPassed → Ready for Release · <{U}/SK-1?focusedCommentId=77|QA notes>")
 
 
 @pytest.mark.asyncio
@@ -555,11 +545,9 @@ async def test_pass_ticket_fail_back_carries_its_reason(db, monkeypatch, jira_ur
     f = entry["facts"]
     assert f["outcome"] == "failed_in_progress" and f["reason"] == "Save spins forever for"
     assert results_slack.render(f) == (
-        "❌ <https://example.atlassian.net/browse/SK-1|SK-1> — Failed → In Progress\n"
-        "Reason: Save spins forever for\n"
-        "Results: not recorded\n"
-        "Tested by: not recorded\n"
-        "Jira: <https://example.atlassian.net/browse/SK-1?focusedCommentId=90|comment> · Video: — · Bugs: none")
+        f"❌ *<{U}/SK-1|SK-1>*\n"
+        f"Failed → In Progress · <{U}/SK-1?focusedCommentId=90|QA notes>\n"
+        "_Save spins forever for_")
 
 
 # ---------------------------------------------------------------------------
@@ -682,13 +670,82 @@ async def test_a_connection_error_carrying_the_url_is_masked(db, monkeypatch, ho
 async def test_a_token_is_preferred_over_the_webhook(db, monkeypatch, hook):
     _mode(monkeypatch, "post")
     h = hook()
-    monkeypatch.setattr(settings, "results_slack_token", "xoxb-test")
+    monkeypatch.setattr(settings, "results_slack_bot_token", "xoxb-test")
     chat = FakePoster()
     monkeypatch.setattr(results_slack, "SlackChatPoster", lambda: chat)
     assert results_slack.transport() == "token"
     entry = await results_slack.record(db, _facts())
     assert entry["state"] == "posted" and len(chat.calls) == 1 and h.requests == []
+    assert chat.calls[0][1].startswith("✅ *<")
     assert (await results_slack.view(db, "SK-7"))["transport"] == "token"
+
+
+def test_the_bot_token_wins_its_old_name_works_and_a_user_token_is_never_used(monkeypatch):
+    monkeypatch.setattr(settings, "slack_user_token", "xoxp-person")
+    assert results_slack.bot_token() is None and results_slack.transport() is None
+    monkeypatch.setattr(settings, "results_slack_token", "xoxb-old")
+    assert results_slack.bot_token() == "xoxb-old"
+    monkeypatch.setattr(settings, "results_slack_bot_token", " xoxb-new ")
+    assert results_slack.bot_token() == "xoxb-new" and results_slack.transport() == "token"
+
+
+class SlackApi:
+    """A mock Slack Web API: chat.postMessage and chat.getPermalink."""
+
+    def __init__(self, post=None, permalink=None):
+        self.requests: list[httpx.Request] = []
+        self.post = post or {"ok": True, "channel": CHANNEL, "ts": "1700000555.000100"}
+        self.permalink = permalink or {"ok": True, "permalink": "https://acme.slack.com/archives/C/p1"}
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        if request.url.path.endswith("/chat.postMessage"):
+            return httpx.Response(200, json=self.post)
+        if isinstance(self.permalink, Exception):
+            raise self.permalink
+        return httpx.Response(200, json=self.permalink)
+
+
+@pytest.mark.asyncio
+async def test_the_token_poster_posts_as_the_bot_and_records_ts_and_permalink(db, monkeypatch, jira_url):
+    _mode(monkeypatch, "post")
+    monkeypatch.setattr(settings, "results_slack_bot_token", "xoxb-test")
+    api_ = SlackApi()
+    real = results_slack.SlackChatPoster
+    monkeypatch.setattr(results_slack, "SlackChatPoster",
+                        lambda: real(transport=httpx.MockTransport(api_)))
+    first = await results_slack.record(db, _facts(bugs=[]))
+    assert first["state"] == "posted", first.get("error")
+    assert first["posted"]["ts"] == "1700000555.000100" and first["posted"]["channel"] == CHANNEL
+    assert first["posted"]["permalink"] == "https://acme.slack.com/archives/C/p1"
+    post = api_.requests[0]
+    assert post.headers["authorization"] == "Bearer xoxb-test"
+    body = json.loads(post.content)
+    assert body["channel"] == CHANNEL and "thread_ts" not in body and body["unfurl_links"] is False
+    assert body["text"] == f"✅ *<{U}/SK-7|SK-7>* · Tabs &lt;scroll&gt; &amp; wrap\nPassed → Ready for UAT · <{C}|QA notes>"
+    assert api_.requests[1].url.params["message_ts"] == "1700000555.000100"
+
+    # The next sign-off is a reply under it; a permalink that cannot be read
+    # leaves the post standing.
+    api_.post = {"ok": True, "channel": CHANNEL, "ts": "1700000999.000200"}
+    api_.permalink = httpx.ConnectError("down")
+    second = await results_slack.record(db, _facts(signoff_id="uat_run:2", outcome="failed_in_progress",
+                                                   reason="Save spins", bugs=[]))
+    assert second["state"] == "posted" and second["posted"]["permalink"] is None
+    body = json.loads(api_.requests[2].content)
+    assert body["thread_ts"] == "1700000555.000100" and body["text"].startswith("❌ *<")
+
+
+@pytest.mark.asyncio
+async def test_slack_refusing_the_token_post_keeps_the_draft(db, monkeypatch):
+    _mode(monkeypatch, "post")
+    api_ = SlackApi(post={"ok": False, "error": "not_in_channel"})
+    real = results_slack.SlackChatPoster
+    monkeypatch.setattr(results_slack, "SlackChatPoster",
+                        lambda: real("xoxb-test", transport=httpx.MockTransport(api_)))
+    entry = await results_slack.record(db, _facts())
+    assert entry["state"] == "post_failed" and "not_in_channel" in entry["error"]
+    assert "xoxb-test" not in entry["error"] and len(api_.requests) == 1
 
 
 @pytest.mark.asyncio
@@ -710,10 +767,10 @@ async def test_a_webhook_update_is_standalone_and_names_the_ticket_and_outcome(d
                    counts={"passed": 5, "failed": 2, "not_run": 1}))
     assert second["state"] == "posted" and second["posted"]["update"] is True
     assert second["posted"]["thread_ts"] is None
+    # Plain text: a Workflow Builder post shows link syntax literally.
+    assert h.sent[0]["text"] == f"✅ SK-7 · Tabs ‹scroll› & wrap\nPassed → Ready for UAT · Bug SK-8 · QA notes: {C}"
     text = h.sent[1]["text"]
-    assert text.splitlines()[0] == ("Update: ❌ <https://example.atlassian.net/browse/SK-7|SK-7> "
-                                    "Tabs &lt;scroll&gt; &amp; wrap — Failed → In Progress")
-    assert text.splitlines()[1:3] == ["Reason: not recorded", "Results: 5 passed · 2 failed · 1 not run"]
+    assert text == f"Update: ❌ SK-7 · Tabs ‹scroll› & wrap\nFailed → In Progress · Bug SK-8 · QA notes: {C}"
     assert "thread_ts" not in h.sent[1] and set(h.sent[1]) == {"text"}
     assert len(h.requests) == 2
 
@@ -783,7 +840,7 @@ def test_workflow_builder_trigger_url_is_masked():
 
 
 # ---------------------------------------------------------------------------
-# Dec 10 drafts (SK-3325, SK-3381): counts, who tested, no email
+# Dec 10 drafts (SK-3325, SK-3381): stored facts, no email
 # ---------------------------------------------------------------------------
 
 SK3325_DEPLOY = (
@@ -800,54 +857,36 @@ def _dec10(**over):
     return _facts(**{**base, **over})
 
 
-def test_a_pass_with_no_case_results_never_prints_zero_passed(jira_url):
+def test_a_pass_with_no_case_results_prints_no_counts(jira_url):
     text = results_slack.render(_dec10())
-    assert text.splitlines()[0].endswith(" — Passed → Ready for Release")
-    assert "0 passed" not in text and "not run" not in text
-    assert text.splitlines()[1] == "Results: not recorded"
-    # The update forms say the same.
-    for kw in ({"update": True}, {"update": True, "standalone": True}):
-        line = results_slack.render(_dec10(), **kw)
-        assert "Results: not recorded" in line and "0 passed" not in line
+    assert text.splitlines()[1].startswith("Passed → Ready for Release · ")
+    assert "0 passed" not in text and "not run" not in text and "not recorded" not in text
 
 
-def test_counts_the_sign_off_reported_print_the_results_line(jira_url):
-    text = results_slack.render(_dec10(counts={"passed": 8, "failed": 0, "not_run": 0}, counts_source="signoff"))
-    assert text.splitlines()[1] == "Results: 8 passed · 0 failed · 0 not run"
-
-
-def test_the_deploy_override_is_one_short_line_with_no_email_or_time(jira_url):
+def test_the_deploy_override_carries_no_email_time_or_reason(jira_url):
     text = results_slack.render(_dec10(deploy_note=SK3325_DEPLOY))
-    warn = text.splitlines()[-1]
-    assert text.splitlines()[-2].startswith("Jira: ")
-    assert warn.startswith("⚠️ Signed off before the fix was on staging / prod (proceed anyway): "
-                           "Security ticket: Ready for Release per QA rule;")
-    reason = warn.split("(proceed anyway): ", 1)[1]
-    assert len(reason) <= results_slack.REASON_MAX and reason.endswith("…")
-    assert reason.endswith("14c0299)…")  # cut at a word, not mid-word
-    assert "@" not in text and "17:39" not in text and "UTC" not in text and "chose" not in text
-
-
-def test_an_unconfirmed_deploy_and_no_reason_read_short_too():
-    assert results_slack.short_deploy_note(
-        "Deploy check (couldn't confirm): couldn't confirm deploy: the ticket's PRs could not be read from Jira. "
-        "the tester chose to proceed anyway.") == "Signed off before the deploy was confirmed (proceed anyway)"
-    assert results_slack.short_deploy_note(None) is None
+    assert text.splitlines()[1] == (
+        f"Passed → Ready for Release · Deploy not yet confirmed · <{C}|QA notes>")
+    for gone in ("@", "17:39", "UTC", "chose", "Security ticket", "staging"):
+        assert gone not in text
 
 
 def test_no_email_survives_anywhere_in_the_message(jira_url):
-    text = results_slack.render(_facts(title="Ping someone@example.com", testers=["a.b@example.org"],
-                                       deploy_note="Deploy check: x fix 1 is not on integ. Reason: ask c@d.io"))
-    assert "@" not in text
+    for rich in (True, False):
+        text = results_slack.render(_facts(title="Ping someone@example.com", testers=["a.b@example.org"],
+                                           outcome="failed", reason="ask c@d.io now",
+                                           deploy_note="Deploy check: x fix 1 is not on integ. Reason: ask c@d.io"),
+                                    rich=rich)
+        assert "@" not in text
     assert results_slack.person_name("a.b@example.org") is None
 
 
 def test_done_target_says_done():
-    assert results_slack.render(_dec10(outcome="passed_done")).splitlines()[0].endswith(" — Passed → Done")
+    assert results_slack.render(_dec10(outcome="passed_done")).splitlines()[1].startswith("Passed → Done · ")
 
 
 @pytest.mark.asyncio
-async def test_pass_ticket_with_no_marks_names_the_signer_from_jira_never_the_email(db, monkeypatch, jira_url):
+async def test_pass_ticket_with_no_marks_stores_the_signer_never_the_email(db, monkeypatch, jira_url):
     from tests.test_uat_runs import _live_plan
 
     _mode(monkeypatch, "draft")
@@ -866,17 +905,15 @@ async def test_pass_ticket_with_no_marks_names_the_signer_from_jira_never_the_em
     assert f["signed_by"] == "Ram Teymouri" and f["testers"] == ["Ram Teymouri"]
     assert f["tested_by"] == []
     text = (await results_slack.view(db, "SK-1"))["current"]["text"]
-    lines = text.splitlines()
-    assert lines[1] == "Results: not recorded"
-    assert lines[2] == "Tested by: not recorded"
-    assert "@" not in text and "Ram" not in text
+    assert text == ("✅ SK-1\nPassed → Ready for Release · Deploy not yet confirmed · "
+                    f"QA notes: {U}/SK-1?focusedCommentId=88")
     # Looked up once per process, not per message.
     await results_slack.signer_name(db)
     assert looked_up == ["qa.person@example.com"]
 
 
 @pytest.mark.asyncio
-async def test_hand_tested_and_reported_counts_through_pass_ticket(db, monkeypatch, jira_url):
+async def test_hand_tested_and_reported_counts_are_kept_in_the_facts(db, monkeypatch, jira_url):
     from tests.test_uat_runs import _live_plan
 
     _mode(monkeypatch, "draft")
@@ -884,12 +921,12 @@ async def test_hand_tested_and_reported_counts_through_pass_ticket(db, monkeypat
     entry = await results_slack.on_pass_ticket(
         db, "SK-1", "done", comment_id="89", video_attached=False, deploy_note=None,
         attestation={"by": "Sam Tester"}, reported_counts={"passed": 3, "not_run": 0})
-    text = results_slack.render(entry["facts"])
-    lines = text.splitlines()
-    assert lines[0].endswith(" — Passed → Done")
-    assert lines[1] == "Results: 3 passed · 0 failed · 0 not run"
-    assert lines[2] == "Tested by: hand-tested"
-    assert "Sam" not in text
+    f = entry["facts"]
+    assert f["counts"]["passed"] == 3 and f["counts_source"] == "signoff"
+    assert f["tested_by"] == ["hand-tested"]
+    text = results_slack.render(f)
+    assert text.splitlines()[1].startswith("Passed → Done · ")
+    assert "Sam" not in text and "3 passed" not in text
 
 
 @pytest.mark.asyncio
@@ -903,30 +940,57 @@ async def test_a_failed_name_lookup_is_said_not_guessed_and_retried_later(db, mo
     assert await results_slack.signer_name(db) is None
     assert results_slack._display_names == {}
     assert results_slack.testers_for([], None, None) == []
-    assert "Tested by: not recorded" in results_slack.render(_dec10())
 
 
 @pytest.mark.asyncio
-async def test_drafts_stored_before_the_fix_render_the_signer_on_the_card(db, monkeypatch, jira_url):
-    """The Dec 10 drafts have no ``signed_by``: the card re-renders them with
-    the signer, the honest counts line and the short deploy line."""
+async def test_drafts_stored_before_the_change_render_in_the_new_format(db, monkeypatch, jira_url):
+    """The Dec 10 drafts (no ``signed_by``) re-render on the card in today's
+    format, with no Jira lookup for a signer the text no longer names."""
     _mode(monkeypatch, "draft")
     monkeypatch.setattr(settings, "qa_actor_email", "qa.person@example.com")
 
     async def jira_name(email):
-        return "Ram Teymouri"
+        raise AssertionError("the card must not look up the signer")
 
     monkeypatch.setattr(results_slack, "_jira_display_name", jira_name)
-    old = _dec10(deploy_note=SK3325_DEPLOY)
+    old = _dec10(deploy_note=SK3325_DEPLOY, bugs=[])
     old.pop("signed_by", None)
     await db[results_slack.COLLECTION].insert_one(
         {"_id": "SK-7:pass_ticket:release:1", "ticket_key": "SK-7", "signoff_id": "pass_ticket:release:1",
          "source": "pass_ticket", "facts": old, "state": "draft", "seq": 1})
     text = (await results_slack.view(db, "SK-7"))["current"]["text"]
-    lines = text.splitlines()
-    assert lines[1:3] == ["Results: not recorded", "Tested by: not recorded"]
-    assert lines[-1].startswith("⚠️ Signed off before the fix was on staging / prod (proceed anyway)")
-    assert "@" not in text
+    assert text == ("✅ SK-7 · Tabs ‹scroll› & wrap\n"
+                    f"Passed → Ready for Release · Deploy not yet confirmed · QA notes: {C}")
+
+
+@pytest.mark.asyncio
+async def test_the_card_shows_the_plain_form_until_the_token_posts_it(db, monkeypatch, jira_url):
+    """Unposted, the card is what Copy message pastes into Slack's composer,
+    which shows link syntax literally; a post by the token is rich."""
+    _mode(monkeypatch, "post")
+    monkeypatch.setattr(settings, "results_slack_bot_token", "xoxb-test")
+    await results_slack.record(db, _facts(bugs=[]), poster=FakePoster(fail="not_in_channel"))
+    view = await results_slack.view(db, "SK-7")
+    assert view["current"]["state"] == "post_failed"
+    assert view["current"]["text"] == f"✅ SK-7 · Tabs ‹scroll› & wrap\nPassed → Ready for UAT · QA notes: {C}"
+    done = await results_slack.post_entry(db, view["current"]["id"], poster=FakePoster())
+    assert done["state"] == "posted" and done["posted"]["text"].startswith("✅ *<")
+    assert (await results_slack.view(db, "SK-7"))["current"]["text"] == done["posted"]["text"]
+
+    # A hand copy of a later sign-off lands top-level: plain, with "Update: ".
+    second = await results_slack.record(db, _facts(signoff_id="uat_run:2", bugs=[]),
+                                        poster=FakePoster(fail="not_in_channel"))
+    hand = await results_slack.mark_posted(db, second["_id"], confirm=True)
+    assert hand["posted"]["text"].startswith("Update: ✅ SK-7 · ")
+
+
+def test_a_reason_with_an_underscore_is_not_italic(jira_url):
+    text = results_slack.render(_facts(outcome="failed", reason="user_id_ is null", bugs=[]))
+    assert text.splitlines()[2] == "user_id_ is null"
+
+
+def test_a_blank_deploy_note_says_nothing(jira_url):
+    assert "Deploy" not in results_slack.render(_facts(deploy_note=" \n"))
 
 
 @pytest.mark.asyncio
@@ -936,7 +1000,7 @@ async def test_a_stored_done_pass_reads_passed_to_done(db, monkeypatch, jira_url
         {"_id": "SK-7:pass_ticket:done:2", "ticket_key": "SK-7", "signoff_id": "pass_ticket:done:2",
          "source": "pass_ticket", "facts": _dec10(outcome="passed"), "state": "draft", "seq": 1})
     text = (await results_slack.view(db, "SK-7"))["current"]["text"]
-    assert text.splitlines()[0].endswith(" — Passed → Done")
+    assert text.splitlines()[1].startswith("Passed → Done · ")
 
 
 @pytest.mark.asyncio
@@ -946,7 +1010,7 @@ async def test_a_stored_bare_pass_takes_its_target_from_the_signoff_id(db, monke
         {"_id": "SK-7:pass_ticket:release:3", "ticket_key": "SK-7", "signoff_id": "pass_ticket:release:3",
          "source": "pass_ticket", "facts": _dec10(outcome="passed"), "state": "draft", "seq": 1})
     text = (await results_slack.view(db, "SK-7"))["current"]["text"]
-    assert text.splitlines()[0].endswith(" — Passed → Ready for Release")
+    assert text.splitlines()[1].startswith("Passed → Ready for Release · ")
 
 
 @pytest.mark.asyncio
@@ -961,8 +1025,9 @@ async def test_a_uat_fail_back_takes_its_reason_from_the_review_notes(db, monkey
     f = row["facts"]
     assert f["outcome"] == "failed_in_progress" and f["reason"] == "The price field rejects decimals."
     lines = results_slack.render(f).splitlines()
-    assert lines[0] == "❌ <https://example.atlassian.net/browse/SK-1|SK-1> — Failed → In Progress"
-    assert lines[1] == "Reason: The price field rejects decimals."
+    assert lines[0] == f"❌ *<{U}/SK-1|SK-1>*"
+    assert lines[1] == f"Failed → In Progress · <{U}/SK-1?focusedCommentId=c-9|QA notes>"
+    assert lines[2] == "_The price field rejects decimals._"
 
 
 def test_a_uat_fail_back_with_no_notes_names_the_failed_case():

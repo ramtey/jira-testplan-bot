@@ -18,42 +18,48 @@ What happens to it is ``RESULTS_SLACK_MODE``:
   message and Mark posted by hand. Nothing reaches Slack;
 * ``post``: it is also posted once to ``RESULTS_SLACK_CHANNEL``. A failed post
   is said on the card, keeps the draft, and is never retried by itself.
-  Posting goes by ``RESULTS_SLACK_TOKEN`` (``chat.postMessage``) when a token
-  is set, else by ``RESULTS_SLACK_WEBHOOK_URL`` (an incoming webhook), else
-  fails. A webhook is a secret: it is never logged, shown or put in an error.
+  Posting goes by ``RESULTS_SLACK_BOT_TOKEN`` (``chat.postMessage``) when a
+  token is set, else by ``RESULTS_SLACK_WEBHOOK_URL`` (an incoming webhook or
+  a Workflow Builder trigger), else fails. A webhook is a secret: it is never
+  logged, shown or put in an error.
 
 One message per ticket per sign-off: each sign-off has a stable id (the UAT
 run, or the Jira comment the sign-off wrote), stored as the document id, so a
 retried or resumed sign-off finds its entry and posts nothing new. A later
-sign-off of a ticket that already has a message in the channel is an "update"
-line, threaded under the first message when its ts is known (a webhook gives
-no ts, so there it is a standalone "Update to SK-x" message that names the
-ticket and outcome itself). Posting takes a
-per-ticket lease (``ticket_lease_repository``, as the watcher does), so two
-sign-offs at once cannot both post a full block. It never DMs anyone: a
-channel id that is not a channel is refused.
+sign-off of a ticket that already has a message in the channel is an update,
+threaded under the first message when its ts is known (the token poster
+records it). A webhook gives no ts and cannot thread, so there the update is a
+standalone message with ``Update: `` in front. Posting takes a per-ticket
+lease (``ticket_lease_repository``, as the watcher does), so two sign-offs at
+once cannot both post a full block. It never DMs anyone: a channel id that is
+not a channel is refused.
 
-``render`` is the one producer of the text; the ticket page shows what it
-returns, so the card is the message that is posted.
+``render`` is the one producer of the text. The ticket page shows a posted
+message as it was posted, and an unposted one in the plain form, since that is
+what Copy message pastes into Slack.
 
-The format is fixed (Ram, Dec 11), one shape for every sign-off route::
+The format (Ram, Dec 14, after Kyle asked for cleaner posts)::
 
-    ✅ <KEY> <short title> — Passed → <Done | Ready for UAT | Ready for Release>
-    Results: <N> passed · <N> failed · <N> not run
-    Tested by: <Swarm | local runner | hand-tested>
-    Jira: <comment> · Video: <video or —> · Bugs: <SK-keys or none>
+    ✅ *<ticket|SK-2321>* · <full ticket title>
+    Passed → Ready for UAT · <comment|QA notes>
 
-A fail back adds ``Reason: <one line>`` under the first line, and reads
-``❌ ... — Failed → In Progress``. A later sign-off of an announced ticket is
-the same block with ``Update: `` in front. A sign-off past the deploy check
-adds one short ``⚠️`` line at the end. ``tests/test_results_slack.py`` holds
-golden strings for each shape: change them only with Ram's go.
+A sign-off past the deploy check ("Proceed anyway") adds ``Deploy not yet
+confirmed`` before QA notes. A fail back reads ``❌ ...``, ``Failed → In
+Progress``, adds ``Bug <SK-x>`` (or ``Bugs <SK-x>, <SK-y>``) when bugs were
+filed, and one italic reason line under it. QA notes links the Jira comment,
+or the ticket when there is no comment. No counts, testers or video line: the
+Jira comment has those, and the stored facts keep them.
 
-What the text never does (the SK-3325 / SK-3381 drafts, Dec 10): print
-``0 passed · N not run`` when the bot has no case results (that is an unknown,
-said as ``Results: not recorded``); name a person or an email in the Tested
-by line (it says only where the verdicts came from, or ``not recorded``); or
-carry an email address or a long deploy-check line into the channel.
+Slack link syntax only renders through ``chat.postMessage``. A Workflow
+Builder webhook shows it literally (``<https://...|SK-3401>``, Dec 12), and so
+does Slack's composer when a draft is copied by hand, so every other route
+gets the plain form: ``✅ SK-2321 · <title>`` and ``QA notes: <bare url>`` at
+the end of the second line, no bold or italics.
+``tests/test_results_slack.py`` holds golden strings for each shape: change
+them only with Ram's go.
+
+What the text never does (the SK-3325 / SK-3381 drafts, Dec 10): name a person
+or carry an email address into the channel.
 """
 
 from __future__ import annotations
@@ -111,16 +117,13 @@ ACTION_OUTCOMES = {
 # Slack channel ids: C… public, G… private. D… (DM), U…/W… (a person) are
 # refused: this feature never messages a person.
 _CHANNEL_ID = re.compile(r"^[CG][A-Z0-9]{6,}$")
-_KEY = re.compile(r"\b[A-Z][A-Z0-9]+-\d+\b")
 # Any email address. The message goes to a team channel: no line may carry
 # one (SK-3325's deploy line printed the signer's), so ``render`` scrubs the
 # finished text as a last guard.
 _EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
-REASON_MAX = 80
 FAIL_REASON_MAX = 120
-TITLE_MAX = 80
-NOT_RECORDED = "not recorded"
-# The only words the Tested by line may hold, in this order.
+DEPLOY_UNCONFIRMED = "Deploy not yet confirmed"
+# Where the verdicts came from, as the stored facts say it, in this order.
 TESTED_KINDS = ("Swarm", "local runner", "hand-tested")
 
 
@@ -148,6 +151,14 @@ def _esc(text: Any) -> str:
     return str(text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
+def _plain(text: Any) -> str:
+    """Free text for a plain post (a webhook, or a draft copied by hand).
+    Slack's entities would show literally there, so nothing is escaped; angle
+    brackets become look-alikes so a classic webhook cannot read them as a
+    link or a mention."""
+    return str(text or "").replace("<", "‹").replace(">", "›")
+
+
 def _link(url: str | None, label: str) -> str:
     if not url:
         return _esc(label)
@@ -165,73 +176,15 @@ def comment_url(key: str, comment_id: Any) -> str | None:
     return f"{jira_browse(key)}?focusedCommentId={comment_id}"
 
 
-def _link_keys(text: str) -> str:
-    """Escape `text` and link every Jira key in it."""
-    out, last = [], 0
-    for m in _KEY.finditer(text or ""):
-        out.append(_esc(text[last:m.start()]))
-        out.append(_link(jira_browse(m.group(0)), m.group(0)))
-        last = m.end()
-    out.append(_esc((text or "")[last:]))
-    return "".join(out)
-
-
 def counts_recorded(c: dict | None) -> bool:
     """Whether the bot holds any case verdict for this sign-off. A plan whose
-    cases are all "not run" has none: printing ``0 passed · N not run`` under
-    a pass states an unknown as a fact."""
+    cases are all "not run" has none."""
     c = c or {}
     return bool(c.get("passed") or c.get("failed") or c.get("skipped"))
 
 
-def results_line(c: dict | None) -> str:
-    """``Results: N passed · N failed · N not run``, all three always, zeros
-    included. Cases a UAT run skipped as already passed count as passed. No
-    verdict at all: ``Results: not recorded``, never a row of zeros."""
-    c = c or {}
-    if not counts_recorded(c):
-        return f"Results: {NOT_RECORDED}"
-    passed = int(c.get("passed") or 0) + int(c.get("skipped") or 0)
-    return (f"Results: {passed} passed · {int(c.get('failed') or 0)} failed · "
-            f"{int(c.get('not_run') or 0)} not run")
-
-
 def _is_hand(t: str) -> bool:
     return str(t).lower().startswith("hand-tested")
-
-
-def _kinds_line(kinds) -> str:
-    found = [k for k in TESTED_KINDS if k in set(kinds or [])]
-    return "Tested by: " + (" + ".join(found) if found else NOT_RECORDED)
-
-
-def tested_kinds_from_testers(testers: list[str] | None, counts: dict | None = None,
-                              counts_source: str | None = None) -> list[str]:
-    """The kinds for an entry stored before ``tested_by`` existed, from its
-    ``testers`` labels. A person's name counts as hand-tested only when the
-    bot holds verdicts (their marks); with none it was the signer, named as a
-    guess (the Dec 10 drafts), so it says nothing about who tested."""
-    marks = counts_recorded(counts) and counts_source != "signoff"
-    out = []
-    for t in testers or []:
-        t = str(t or "")
-        if t in ("Swarm", "local runner"):
-            out.append(t)
-        elif _is_hand(t):
-            out.append("hand-tested")
-        elif t and t != "earlier checklist marks" and marks:
-            out.append("hand-tested")
-    return out
-
-
-def tested_line(f: dict) -> str:
-    """``Tested by:`` Swarm, local runner, hand-tested, or a combination
-    joined by ``+``. Never a name or an email; ``not recorded`` when no
-    verdict says where it came from."""
-    if "tested_by" in f:
-        return _kinds_line(f.get("tested_by"))
-    return _kinds_line(tested_kinds_from_testers(f.get("testers"), f.get("counts"),
-                                                 f.get("counts_source")))
 
 
 def _cut(text: str, limit: int) -> str:
@@ -244,34 +197,9 @@ def _cut(text: str, limit: int) -> str:
     return cut.rstrip(" ,;:-—–") + "…"
 
 
-def short_title(title: Any) -> str:
-    return _cut(re.sub(r"\s+", " ", str(title or "")).strip(), TITLE_MAX)
-
-
-def short_deploy_note(note: Any) -> str | None:
-    """The channel's one short line for a sign-off past the deploy check:
-    where the fix was missing, "(proceed anyway)", and the reason capped at
-    ``REASON_MAX``. No who, no timestamp: the Jira comment has the full line.
-    Reads the comment line every sign-off route stores (``comment_line`` plus
-    "Reason: ...")."""
-    text = re.sub(r"\s+", " ", str(note or "")).strip()
-    if not text:
-        return None
-    m = re.search(r"\bReason:\s*(.*)$", text)
-    reason = (m.group(1).strip() if m else "").rstrip(".")
-    head = text[:m.start()] if m else text
-    missing = [e for e in ("integ", "staging", "prod")
-               if re.search(rf"\bnot on [^;]*?\b{e}\b", head, re.I)]
-    if missing:
-        line = f"Signed off before the fix was on {' / '.join(missing)} (proceed anyway)"
-    elif re.search(r"couldn.t confirm|not confirmed|could not", head, re.I):
-        line = "Signed off before the deploy was confirmed (proceed anyway)"
-    else:
-        line = "Signed off past the deploy check (proceed anyway)"
-    reason = _EMAIL.sub("", reason).strip(" :;,-")
-    if reason:
-        line += f": {_cut(reason, REASON_MAX)}"
-    return line
+def full_title(title: Any) -> str:
+    """The ticket title on one line, whole (Ram, Dec 14: never cut)."""
+    return re.sub(r"\s+", " ", str(title or "")).strip()
 
 
 # Lines of a fail note that are not the issue: the verdict header and the
@@ -323,47 +251,41 @@ def scrub_emails(text: str) -> str:
     return _EMAIL.sub("(email removed)", text)
 
 
-def links_line(f: dict) -> str:
-    """``Jira: <comment> · Video: <video or —> · Bugs: <keys or none>``."""
-    key = f["ticket_key"]
-    jira = _link(f["comment_url"], "comment") if f.get("comment_url") else "—"
-    v = f.get("video") or {}
-    if v.get("url"):
-        video = _link(v["url"], "video")
-    elif v.get("attached"):
-        video = _link(f.get("comment_url") or jira_browse(key), "video")
-    else:
-        video = "—"
-    bugs = sorted({str(b) for b in f.get("bugs") or [] if b})
-    bug_text = ", ".join(_link(jira_browse(b), b) for b in bugs) if bugs else "none"
-    return f"Jira: {jira} · Video: {video} · Bugs: {bug_text}"
+def render(f: dict, *, update: bool = False, rich: bool = True) -> str:
+    """The Slack message for one sign-off (see the module docstring).
 
-
-def render(f: dict, *, update: bool = False, standalone: bool = False) -> str:
-    """The Slack message for one sign-off, in the one fixed format (see the
-    module docstring). ``update``: a later sign-off of a ticket already in
-    the channel; the same block with ``Update: `` in front, threaded or not
-    (``standalone`` is kept for callers and changes nothing: the block names
-    the ticket either way)."""
-    del standalone
+    ``rich``: Slack link syntax, bold key and italic reason, for
+    ``chat.postMessage``. Otherwise the plain form, which reads the same in a
+    Workflow Builder post and when pasted by hand.
+    ``update``: a later sign-off of a ticket already in the channel that is
+    *not* threaded under it, so it says ``Update: `` in front. A threaded
+    reply needs no prefix: the thread says what it is about."""
     key = f["ticket_key"]
     outcome = f.get("outcome")
     mark, words = OUTCOMES.get(outcome, ("❔", str(outcome or "Signed off")))
-    title = short_title(f.get("title"))
-    head = f"{mark} {_link(jira_browse(key), key)}"
+    text = _esc if rich else _plain
+    title = full_title(f.get("title"))
+    head = f"{mark} *{_link(jira_browse(key), key)}*" if rich else f"{mark} {key}"
     if title:
-        head += f" {_esc(title)}"
-    head += f" — {words}"
+        head += f" · {text(title)}"
     if update:
         head = "Update: " + head
-    lines = [head]
+    status = [text(words)]
+    if str(f.get("deploy_note") or "").strip():
+        status.append(DEPLOY_UNCONFIRMED)
+    bugs = sorted({str(b) for b in f.get("bugs") or [] if b})
+    if bugs:
+        keys = [_link(jira_browse(b), b) if rich else _plain(b) for b in bugs]
+        status.append(("Bug " if len(bugs) == 1 else "Bugs ") + ", ".join(keys))
+    notes = f.get("comment_url") or jira_browse(key)
+    status.append(_link(notes, "QA notes") if rich else f"QA notes: {notes}")
+    lines = [head, " · ".join(status)]
     if outcome in FAIL_OUTCOMES:
         reason = flat_reason(f.get("reason"))
-        lines.append(f"Reason: {_esc(reason) if reason else NOT_RECORDED}")
-    lines += [results_line(f.get("counts")), tested_line(f), links_line(f)]
-    deploy = short_deploy_note(f.get("deploy_note"))
-    if deploy:
-        lines.append(f"⚠️ {_link_keys(deploy)}")
+        if reason:
+            # An underscore inside (user_id) would end the italics early.
+            italic = rich and "_" not in reason
+            lines.append(f"_{_esc(reason)}_" if italic else (_esc(reason) if rich else _plain(reason)))
     return scrub_emails("\n".join(lines))
 
 
@@ -692,29 +614,63 @@ class SlackPoster(Protocol):
     async def post(self, channel: str, text: str, thread_ts: str | None = None) -> dict: ...
 
 
-class SlackChatPoster:
-    """``chat.postMessage`` as the configured token. Needs ``chat:write``."""
+def bot_token() -> str | None:
+    """The token results are posted with: ``RESULTS_SLACK_BOT_TOKEN``, or its
+    older name ``RESULTS_SLACK_TOKEN``. Never ``SLACK_USER_TOKEN``: that is a
+    person's token for reading Slack links, and posting with it would post as
+    them (and, with no chat:write, fail instead of using the webhook)."""
+    for value in (settings.results_slack_bot_token, settings.results_slack_token):
+        if (value or "").strip():
+            return value.strip()
+    return None
 
-    def __init__(self, token: str | None = None):
-        self.token = token or settings.results_slack_token or settings.slack_user_token
+
+class SlackChatPoster:
+    """``chat.postMessage`` as the bot token. Needs ``chat:write`` (and
+    ``chat:write.public`` when the bot is not in the channel). ``rich``: Slack
+    renders its links, and a reply can thread."""
+
+    rich = True
+
+    def __init__(self, token: str | None = None, *, transport: Any = None):
+        self.token = token or bot_token()
+        self._transport = transport
 
     async def post(self, channel: str, text: str, thread_ts: str | None = None) -> dict:
         import httpx
 
         if not self.token:
-            raise RuntimeError("no Slack token is set (RESULTS_SLACK_TOKEN or SLACK_USER_TOKEN)")
+            raise RuntimeError("no Slack bot token is set (RESULTS_SLACK_BOT_TOKEN)")
         body = {"channel": channel, "text": text, "mrkdwn": True,
                 "unfurl_links": False, "unfurl_media": False}
         if thread_ts:
             body["thread_ts"] = thread_ts
-        async with httpx.AsyncClient(timeout=20.0) as client:
-            r = await client.post("https://slack.com/api/chat.postMessage", json=body,
-                                  headers={"Authorization": f"Bearer {self.token}"})
-        data = r.json()
-        if not data.get("ok"):
-            needed = f" (needs {data['needed']})" if data.get("needed") else ""
-            raise RuntimeError(f"Slack refused the message: {data.get('error')}{needed}")
-        return {"ts": data.get("ts"), "channel": data.get("channel") or channel}
+        headers = {"Authorization": f"Bearer {self.token}"}
+        async with httpx.AsyncClient(timeout=20.0, transport=self._transport) as client:
+            try:
+                r = await client.post("https://slack.com/api/chat.postMessage", json=body, headers=headers)
+            except httpx.TimeoutException as e:
+                raise RuntimeError(
+                    f"Slack did not answer ({type(e).__name__}); the message may still have "
+                    f"arrived: check the channel before retrying") from None
+            try:
+                data = r.json()
+            except ValueError:
+                raise RuntimeError(f"Slack's answer was not JSON (HTTP {r.status_code})") from None
+            if not data.get("ok"):
+                needed = f" (needs {data['needed']})" if data.get("needed") else ""
+                raise RuntimeError(f"Slack refused the message: {data.get('error')}{needed}")
+            out = {"ts": data.get("ts"), "channel": data.get("channel") or channel, "permalink": None}
+            # The link the card shows. Best effort: the message is already posted.
+            try:
+                p = await client.get("https://slack.com/api/chat.getPermalink", headers=headers,
+                                     params={"channel": out["channel"], "message_ts": out["ts"]})
+                pdata = p.json()
+                if pdata.get("ok"):
+                    out["permalink"] = pdata.get("permalink")
+            except Exception as e:  # noqa: BLE001 — the post stands without its link
+                logger.warning("results message posted; its permalink was not read (%s)", type(e).__name__)
+        return out
 
 
 def webhook_url() -> str | None:
@@ -754,9 +710,12 @@ class SlackWebhookPoster:
     """An incoming webhook (classic /services/ or Workflow Builder /triggers/): ``POST {"text": ...}``. Slack answers 200 with the
     body ``ok`` (or JSON ``{"ok": true}`` for a trigger); anything else (a 4xx/5xx, a redirect, a 200 with another body)
     is a failure. There is no message ts, so nothing can be threaded, and the
-    channel is the one the webhook was made for. ``needs_channel`` is False."""
+    channel is the one the webhook was made for. ``needs_channel`` is False.
+    ``rich`` is False: a Workflow Builder post shows Slack link syntax
+    literally, so the plain form is posted."""
 
     needs_channel = False
+    rich = False
 
     def __init__(self, url: str | None = None, *, transport: Any = None):
         self.url = url or webhook_url()
@@ -811,7 +770,7 @@ def default_poster() -> SlackPoster:
 def transport() -> str | None:
     """Which way post mode would post: "token", "webhook" or None. Never the
     URL or the token."""
-    if settings.results_slack_token or settings.slack_user_token:
+    if bot_token():
         return "token"
     return "webhook" if webhook_url() else None
 
@@ -861,27 +820,32 @@ async def _prior_posted(db, entry: dict) -> list[dict]:
     return sorted(rows, key=lambda r: r.get("seq") or 0)
 
 
-async def message_for(db, entry: dict) -> dict:
-    """``{"text", "update", "thread_ts"}`` for an entry as of now."""
+def _thread_ts(prior: list[dict], channel: str | None) -> str | None:
+    """The ts of the ticket's first message in this channel, to reply under.
+    A message in another channel (the setting changed) cannot be a thread
+    parent here."""
+    for p in prior:
+        posted = p.get("posted") or {}
+        if posted.get("ts") and (not channel or not posted.get("channel") or posted["channel"] == channel):
+            # A reply posted under a thread records thread_ts: its parent.
+            return posted.get("thread_ts") or posted["ts"]
+    return None
+
+
+async def message_for(db, entry: dict, *, rich: bool = True) -> dict:
+    """``{"text", "update", "thread_ts"}`` for an entry as of now. ``rich``:
+    posted by the token (links render, replies thread); otherwise nothing
+    can thread and the plain form is used."""
     prior = await _prior_posted(db, entry)
-    thread_ts = next(((p.get("posted") or {}).get("ts") for p in prior
-                      if (p.get("posted") or {}).get("ts")), None)
+    thread_ts = _thread_ts(prior, settings.results_slack_channel) if rich else None
     update = bool(prior)
-    # No thread to reply in (a webhook has no ts): the update says what it is
-    # about on its own.
-    standalone = update and not thread_ts
     facts = entry["facts"]
-    if "signed_by" not in facts and not facts.get("testers"):
-        # Stored before the message named the signer (the Dec 10 drafts):
-        # every sign-off route is a person's, the QA actor's.
-        signer = await signer_name(db)
-        if signer:
-            facts = {**facts, "testers": [signer], "signed_by": signer}
     m = re.match(r"pass_ticket:(\w+):", str(entry.get("signoff_id") or ""))
     if facts.get("outcome") == "passed" and m and m.group(1) in PASS_TICKET_OUTCOMES:
         # Stored before pass-ticket's targets had their own outcomes.
         facts = {**facts, "outcome": PASS_TICKET_OUTCOMES[m.group(1)]}
-    return {"text": render(facts, update=update, standalone=standalone),
+    # In a thread the reply needs no "Update: "; standalone it says what it is.
+    return {"text": render(facts, update=update and not thread_ts, rich=rich),
             "update": update, "thread_ts": thread_ts}
 
 
@@ -917,7 +881,7 @@ async def post_entry(db, entry_id: str, *, poster: SlackPoster | None = None, au
         raise _err(409, "busy", f"another results message for {entry['ticket_key']} is being posted")
     try:
         entry = await _set(db, entry, "posting", expect=allowed)
-        msg = await message_for(db, entry)
+        msg = await message_for(db, entry, rich=getattr(poster, "rich", True))
         try:
             result = await poster.post(channel, msg["text"], msg["thread_ts"])
         except Exception as e:  # noqa: BLE001 — said on the card; the draft stays
@@ -925,7 +889,8 @@ async def post_entry(db, entry_id: str, *, poster: SlackPoster | None = None, au
             logger.warning("results message for %s not posted: %s", entry["ticket_key"], reason)
             return await _set(db, entry, "post_failed", expect=("posting",), extra={"error": reason})
         return await _set(db, entry, "posted", expect=("posting",), extra={
-            "error": None, "posted": {"at": utcnow(), "channel": channel or None, "ts": result.get("ts"),
+            "error": None, "posted": {"at": utcnow(), "channel": result.get("channel") or channel or None,
+                                      "ts": result.get("ts"), "permalink": result.get("permalink"),
                                       "thread_ts": msg["thread_ts"], "update": msg["update"],
                                       "text": msg["text"], "by_hand": False}})
     finally:
@@ -961,7 +926,8 @@ async def mark_posted(db, entry_id: str, *, confirm: bool, permalink: str | None
     if link and parsed is None:
         raise _err(422, "bad_permalink", "that is not a Slack message link")
     actor = await case_result_repository.human_actor(db)
-    msg = await message_for(db, entry)
+    # What the person copied from the card: the plain, unthreaded form.
+    msg = await message_for(db, entry, rich=False)
     return await _set(db, entry, "posted_by_hand", expect=OPEN_STATES, by=actor.get("email"), extra={
         "error": None, "posted": {"at": utcnow(), "by": actor, "by_hand": True, "permalink": link,
                                   "channel": (parsed or {}).get("channel_id"),
@@ -998,7 +964,10 @@ async def view(db, key: str) -> dict:
             if r["state"] in POSTED_STATES and posted.get("text"):
                 item.update(text=posted["text"], update=posted.get("update"))
             else:
-                msg = await message_for(db, r)
+                # Unposted, the card is what a person copies into Slack's
+                # composer, which shows link syntax literally: the plain form.
+                # A post by the token re-renders it rich.
+                msg = await message_for(db, r, rich=False)
                 item.update(text=msg["text"], update=msg["update"])
             out["current"] = item
         else:

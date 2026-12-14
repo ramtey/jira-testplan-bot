@@ -248,16 +248,23 @@ class Settings(BaseSettings):
     # sign-off. off: nothing is built. draft (default): it is stored and shown
     # on the ticket page to copy and mark posted by hand; nothing goes to
     # Slack. post: it is also posted once to RESULTS_SLACK_CHANNEL (a channel
-    # id; DMs are refused) with RESULTS_SLACK_TOKEN, or SLACK_USER_TOKEN when
-    # unset; the token needs chat:write. A failed post stays a draft.
+    # id; DMs are refused) with RESULTS_SLACK_BOT_TOKEN (chat.postMessage, so
+    # links render and a later sign-off threads under the first). A failed
+    # post stays a draft.
     results_slack_mode: str = "draft"
     results_slack_channel: str = ""
     # Shown on the ticket page card ("Results for #<name>"); display only.
     results_slack_channel_name: str = ""
+    # A Slack app's bot token (xoxb-) with chat:write (plus chat:write.public
+    # when the bot is not a member of the channel). Never SLACK_USER_TOKEN:
+    # that would post as a person, and its scopes are for reading links.
+    results_slack_bot_token: str | None = None
+    # The older name of the same token; RESULTS_SLACK_BOT_TOKEN wins.
     results_slack_token: str | None = None
-    # Slack incoming-webhook URL (a secret: hooks.slack.com/services/...), used
-    # only when no token is set; a token wins. It posts to the channel the
-    # webhook was made for, cannot thread, and is never logged or shown.
+    # Slack webhook URL (a secret: hooks.slack.com/services/... or a Workflow
+    # Builder /triggers/... URL), used only when no token is set; a token
+    # wins. It posts to the channel the webhook was made for, as plain text
+    # (no links), cannot thread, and is never logged or shown.
     results_slack_webhook_url: str | None = None
 
     @field_validator("results_slack_mode")
