@@ -28,8 +28,10 @@ Loom host would mean a browser agent; build it only if someone asks.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -51,12 +53,47 @@ class VideoError(RuntimeError):
     """The video could not be prepared or published."""
 
 
+# web-record.sh never overwrites: a rerun of X.mp4 is X-<YYYYmmddTHHMMSSZ>[-N].mp4.
+_RERUN_STAMP = re.compile(r"-(\d{8}T\d{6}Z)(?:-(\d+))?$")
+
+
+def _wrong_build(video: Path) -> bool:
+    """True when web-record.sh saw the build change during this take (exit 6).
+
+    The verdict sits in ``<take>.mp4.image.json``; a narrated cut is judged by
+    the take it was cut from (its name minus ``-narrated``).
+    """
+    raw = video.with_name(video.name.replace("-narrated", ""))
+    for candidate in {video, raw}:
+        try:
+            verdict = json.loads(candidate.with_name(candidate.name + ".image.json").read_text()).get("verdict")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if verdict == "changed":
+            return True
+    return False
+
+
+def _latest_takes(videos: list[Path]) -> list[Path]:
+    """Keep only the newest take of each name: X.mp4 is superseded by X-<stamp>.mp4."""
+    newest: dict[str, tuple[tuple[str, int], Path]] = {}
+    for video in videos:
+        stem = video.stem.replace("-narrated", "")
+        m = _RERUN_STAMP.search(stem)
+        base = (stem[:m.start()] if m else stem) + ("-narrated" if "-narrated" in video.stem else "")
+        rank = (m.group(1), int(m.group(2) or 1)) if m else ("", 0)
+        if base not in newest or rank > newest[base][0]:
+            newest[base] = (rank, video)
+    return sorted(v for _, v in newest.values())
+
+
 def sources(evidence_dir: str | None) -> list[Path]:
     """The recordings a run's video is made from, in order.
 
     A narrated cut, when there is one, is already the finished video. Otherwise
     every raw ``*walkthrough*.mp4`` part is used, in file-name order (the
-    runner numbers its files).
+    runner numbers its files). A take superseded by a timestamped rerun, and a
+    take whose build changed mid-recording (web-record.sh exit 6), are left out.
     """
     if not evidence_dir:
         return []
@@ -65,8 +102,9 @@ def sources(evidence_dir: str | None) -> list[Path]:
         return []
     videos = sorted(p for p in root.glob("*.mp4") if "walkthrough" in p.name and p.name != FINAL_NAME
                     and "-bug-" not in p.name.lower() and "\n" not in p.name and "\r" not in p.name
-                    and not p.is_symlink() and p.is_file())
-    narrated = [p for p in videos if "narrated" in p.name]
+                    and not p.is_symlink() and p.is_file() and not _wrong_build(p))
+    videos = _latest_takes(videos)
+    narrated = sorted((p for p in videos if "narrated" in p.name), key=lambda p: (p.stat().st_mtime, p.name))
     return narrated[-1:] if narrated else videos
 
 
@@ -94,7 +132,7 @@ def find_local_walkthrough(ticket_key: str, *, max_age_days: int = LOCAL_MAX_AGE
     for folder in [root, *sorted(p for p in root.glob("run-*") if p.is_dir())]:
         for video in folder.glob("*.mp4"):
             name = video.name.lower()
-            if "walkthrough" not in name or "narrated" not in name or "bug" in name:
+            if "walkthrough" not in name or "narrated" not in name or "bug" in name or _wrong_build(video):
                 continue
             mtime = video.stat().st_mtime
             if mtime >= cutoff and (best is None or mtime > best[0]):

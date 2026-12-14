@@ -27,7 +27,7 @@ When your prompt starts with `mode: headless`, nobody is watching and nobody can
 1. **Never ask.** `AskUserQuestion` is not available. Where the workflow says ask, record the case as Not Run with the reason instead.
 2. **Shell calls are matched literally.** The allowlist names each script by absolute path. Call scripts exactly as `bash <scripts_dir>/<script> …`, using the `scripts_dir` from your prompt; never `~/`, never a relative path. **One command per Bash call**: no `;`, `&&` or pipes chaining an allowed script to anything else. `evidence_dir` already exists; don't `mkdir` it. Timestamps come from the scripts' output or your own clock reading of tool results; you don't need `date`.
 3. **A denial is a result, not an obstacle.** If a call that chained several commands is denied, run each allowed part on its own once; that is using the allowlist as written, not routing around it. If a single command is denied, do not try another route to the same effect: record every case that needed it as Not Run `permission_denied` with the tool name, and continue with the cases that don't. One denied call never ends the run by itself.
-4. **Recording** goes through the wrappers only: `bash <scripts>/sim-record.sh start <udid> <out.mp4>` / `stop <out.mp4>`, and `bash <scripts>/video-tools.sh normalize|contact-sheet|volume …`. `bash <scripts>/web-record.sh <steps.json> <out.mp4>` records a **web** walkthrough (Step 4.6, "Web"). No bare `ffmpeg`, `kill` or `node`. If a walkthrough or bug video cannot be recorded, write `NN-skXXXX-walkthrough-MISSING.md` in `evidence_dir` with the reason (one of Step 4.6's allowed reasons) and put it first under "Video" in `run-report.md`, so a missing video is visible at review, never silent.
+4. **Recording** goes through the wrappers only: `bash <scripts>/sim-record.sh start <udid> <out.mp4>` / `stop <out.mp4>`, and `bash <scripts>/video-tools.sh normalize|contact-sheet|volume …`. `bash <scripts>/web-record.sh <steps.json> <out.mp4>` records a **web** walkthrough (Step 4.6, "Web"); it never overwrites earlier evidence, so use the path it prints (`out: …`), not the one you passed. No bare `ffmpeg`, `kill` or `node`. If a walkthrough or bug video cannot be recorded, write `NN-skXXXX-walkthrough-MISSING.md` in `evidence_dir` with the reason (one of Step 4.6's allowed reasons) and put it first under "Video" in `run-report.md`, so a missing video is visible at review, never silent.
 5. **Preflight failures stop a surface, not the run.** No booted simulator, or a web session older than ~8h → every case on that surface is Not Run `blocked_environment` naming the check. You do not boot devices or refresh the stored web session. Signing in to the app under test **as a case step**, with the credentials the plan or its test data names, is part of running the case and is fine.
 6. **Unit-test coverage (Step 5.5)** only with commands that are allowlisted. Otherwise the case is Not Run `deferred_to_ci` with "suite not run headless".
 7. **Steps 1, 6 and 8 do not apply.** The plan comes from `get_uat_run`; results go through `record_case_result`, never `mark-passed.sh`; you never post to Jira.
@@ -245,6 +245,27 @@ video keeps everything up to the failure, and the timing file's last entry names
 it. Put `{"hold": 2500}` after each visible change so it can be watched. Not the
 Playwright MCP — it has no recording tool — and never the shared {{QA_RUNNER_PLAYWRIGHT_PROFILE}}
 browser.
+
+**It never overwrites evidence.** If `<out>.mp4` (or its sidecars) already
+exists, it writes `<name>-<YYYYmmddTHHMMSSZ>.mp4` instead and prints the real
+path as `out: <path>` and in the closing `recorded -> <path>` line. Every
+ledger, narration, `video_ts` and report line uses that printed path.
+
+**It checks the build.** Just before and just after recording it reads the
+deployed image of the app under test (the first `goto` host that has a
+configured target), from Grafana, into
+`<out>.image.json`, and prints one line. Copy that line into `run-report.md`
+under "Video":
+- `image check: unchanged (<image>)`: the same image at the start and the end
+  of the take (two reads, not a watch over the whole take).
+- `image check: could not read (<reason>)`: no answer about the build. Report it
+  as "could not read", never as unchanged or as the build you expected.
+- `IMAGE CHANGED MID-RUN: <before> -> <after>` with **exit 6**: the target
+  switched builds during the take, so this run is not evidence for either
+  build. The video and `<out>.image.json` are kept. Put the line first in
+  `run-report.md`, record the cases this take was evidence for as Not Run
+  `wrong_build` naming both images (not passed or failed), and rerun only once
+  a fresh take reports `unchanged`.
 
 **Web, when the driver can't run** (interactive only: no stored session, or the
 signed-in session lives only in the T3 browser): `preview_recording_start` on

@@ -270,3 +270,186 @@ def test_sim_signin_probe_reads_the_configured_markers(tmp_path, screen, code, s
                        capture_output=True, text=True, timeout=60, env=env)
     assert (r.returncode, r.stderr) == (code, "")
     assert says in r.stdout
+
+
+# --- web-record.sh: the deployed-image check and never-overwrite (n26) -------
+# SK-3261: integ files-ui flipped builds mid-run and nothing in the runner
+# noticed. web-record.sh reads the image before and after; a stub Grafana
+# stands in for the real one, and fake node/ffmpeg stand in for the recorder.
+
+WEB_RECORD = SCRIPTS / "web-record.sh"
+IMG_A, IMG_B = "registry.example.com/forms/files-ui:dev-7bfc9ba", "registry.example.com/forms/files-ui:reskin-68a088d"
+needs_jq = pytest.mark.skipif(not (shutil.which("jq") and shutil.which("curl")), reason="needs jq and curl")
+
+
+class _Grafana(BaseHTTPRequestHandler):
+    images: list = []
+    series: bool = True
+    clusters: list = ["integ-west"]
+    queries: list = []
+
+    def do_GET(self):  # noqa: N802 - http.server's name
+        from urllib.parse import parse_qs, urlparse
+        u = urlparse(self.path)
+        if u.path == "/flip":
+            type(self).images = [IMG_B]
+            status, body = 200, {}
+        elif self.headers.get("Authorization") != "Bearer test-token":
+            status, body = 401, {"message": "invalid API key"}
+        elif u.path == "/api/datasources/proxy/uid/prom-uid/api/v1/query":
+            type(self).queries.append(parse_qs(u.query)["query"][0])
+            result = [{"metric": {"cluster": c, "container": "files-ui", "image": img}, "value": [0, "1"]}
+                      for img in self.images for c in self.clusters] if self.series else []
+            status, body = 200, {"status": "success", "data": {"resultType": "vector", "result": result}}
+        else:
+            status, body = 404, {"message": "not found"}
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *_):
+        pass
+
+
+@pytest.fixture
+def grafana():
+    _Grafana.images, _Grafana.series, _Grafana.clusters, _Grafana.queries = [IMG_A], True, ["integ-west"], []
+    server = HTTPServer(("127.0.0.1", 0), _Grafana)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_address[1]}"
+    server.shutdown()
+
+
+def _recorder_env(tmp_path: Path, grafana_url: str, **extra: str) -> dict:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    # node web-record.cjs <steps> <video-dir> <timing>: leave a video, maybe flip the build mid-run.
+    (bin_dir / "node").write_text('#!/bin/sh\nprintf webm > "$3/v.webm"; echo "[]" > "$4"\n'
+                                  '[ -n "$FAKE_FLIP_URL" ] && curl -s "$FAKE_FLIP_URL" >/dev/null\n'
+                                  'exit "${FAKE_NODE_EXIT:-0}"\n')
+    (bin_dir / "ffmpeg").write_text('#!/bin/sh\n[ -n "$FAKE_FFMPEG_FAIL" ] && exit 1\n'
+                                    'for a; do last="$a"; done; printf mp4 > "$last"\n')
+    (bin_dir / "ffprobe").write_text("#!/bin/sh\necho 1.5\n")
+    for f in bin_dir.iterdir():
+        f.chmod(0o755)
+    (tmp_path / "token").write_text("test-token\n")
+    (tmp_path / "ev").mkdir(exist_ok=True)
+    (tmp_path / "ev/steps.json").write_text(json.dumps(
+        [{"options": {"slowMo": 0}}, {"goto": "https://login.example.com/oauth?x=1"},
+         {"goto": "https://App.example.com/files?x=1"}, {"hold": 100}]))
+    return {"PATH": f"{bin_dir}:{os.environ['PATH']}", "HOME": str(tmp_path),
+            "QA_RUNNER_ENV_FILE": str(tmp_path / "none"), "UAT_EVIDENCE_ROOT": str(tmp_path / "ev"),
+            "QA_RUNNER_GRAFANA_URL": grafana_url, "QA_RUNNER_GRAFANA_PROM_UID": "prom-uid",
+            "QA_RUNNER_GRAFANA_TOKEN_FILE": str(tmp_path / "token"),
+            "QA_RUNNER_IMAGE_TARGETS": "other.example.com=c9/ns/x, app.example.com=integ-west/integ-forms/files-ui",
+            **extra}
+
+
+def _record(tmp_path: Path, env: dict, out: str = "01-sk1-walkthrough.mp4") -> subprocess.CompletedProcess:
+    ev = tmp_path / "ev"
+    return subprocess.run(["bash", str(WEB_RECORD), str(ev / "steps.json"), str(ev / out)],
+                          capture_output=True, text=True, timeout=60, env=env)
+
+
+def _image_json(tmp_path: Path, out: str = "01-sk1-walkthrough.mp4") -> dict:
+    return json.loads((tmp_path / "ev" / f"{out}.image.json").read_text())
+
+
+@needs_jq
+def test_web_record_image_unchanged(tmp_path, grafana):
+    r = _record(tmp_path, _recorder_env(tmp_path, grafana))
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert f"image check: unchanged ({IMG_A})" in r.stdout
+    assert "test-token" not in r.stdout + r.stderr
+    got = _image_json(tmp_path)
+    assert got["verdict"] == "unchanged" and got["host"] == "app.example.com"
+    for read in (got["before"], got["after"]):
+        assert read["ok"] and read["images"] == [IMG_A] and read["target"] == "integ-west/integ-forms/files-ui"
+        assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", read["read_at"])
+    assert _Grafana.queries == ['kube_pod_container_info{cluster="integ-west",namespace="integ-forms",'
+                                'container="files-ui"}'] * 2
+
+
+@needs_jq
+@pytest.mark.parametrize("step_exit", ["0", "3"])
+def test_web_record_image_changed_mid_run_exits_6_and_keeps_evidence(tmp_path, grafana, step_exit):
+    env = _recorder_env(tmp_path, grafana, FAKE_FLIP_URL=f"{grafana}/flip", FAKE_NODE_EXIT=step_exit)
+    r = _record(tmp_path, env)
+    assert r.returncode == 6, r.stdout + r.stderr
+    assert f"IMAGE CHANGED MID-RUN: {IMG_A} -> {IMG_B}" in r.stdout
+    assert "unchanged" not in r.stdout
+    got = _image_json(tmp_path)
+    assert got["verdict"] == "changed"
+    assert (got["before"]["image"], got["after"]["image"]) == (IMG_A, IMG_B)
+    assert (tmp_path / "ev/01-sk1-walkthrough.mp4").stat().st_size > 0
+
+
+@needs_jq
+@pytest.mark.parametrize("change, says", [
+    ({"QA_RUNNER_GRAFANA_URL": "http://127.0.0.1:9"}, "Grafana unreachable"),
+    ({"QA_RUNNER_IMAGE_TARGETS": "other.example.com=c9/ns/x"}, "no container configured for login.example.com"),
+    ({"QA_RUNNER_GRAFANA_TOKEN_FILE": ""}, "no Grafana token"),
+    ({"QA_RUNNER_GRAFANA_PROM_UID": "wrong"}, "Grafana answered HTTP 404"),
+    ({"series": False}, "no kube_pod_container_info series"),
+    ({"QA_RUNNER_IMAGE_TARGETS": "app.example.com=integ-forms/files-ui", "clusters": True}, "matches several clusters"),
+])
+def test_web_record_unreadable_image_is_could_not_read_never_unchanged(tmp_path, grafana, change, says):
+    change = dict(change)
+    if change.pop("series", True) is False:
+        _Grafana.series = False
+    if change.pop("clusters", False):
+        _Grafana.clusters = ["integ-west", "staging-east"]
+    r = _record(tmp_path, _recorder_env(tmp_path, grafana, **change))
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "image check: could not read (" in r.stdout and says in r.stdout
+    assert "unchanged" not in r.stdout and "IMAGE CHANGED" not in r.stdout
+    got = _image_json(tmp_path)
+    assert got["verdict"] == "could not read"
+    assert not got["before"]["ok"] and not got["after"]["ok"] and says in got["before"]["error"]
+
+
+@needs_jq
+def test_web_record_rerun_never_overwrites_evidence(tmp_path, grafana):
+    env = _recorder_env(tmp_path, grafana)
+    first = _record(tmp_path, env)
+    assert first.returncode == 0, first.stderr
+    ev = tmp_path / "ev"
+    orig = ev / "01-sk1-walkthrough.mp4"
+    assert f"out: {orig.resolve()}" in first.stdout
+    orig.write_bytes(b"good evidence")
+    _Grafana.images = [IMG_B]
+    second = _record(tmp_path, env)
+    assert second.returncode == 0, second.stderr
+    m = re.search(r"^out: (.+-(\d{8}T\d{6}Z)\.mp4)$", second.stdout, re.M)
+    assert m, second.stdout
+    new = Path(m.group(1))
+    assert new.exists() and Path(f"{new}.timing.json").exists() and Path(f"{new}.image.json").exists()
+    assert f"recorded -> {new}" in second.stdout
+    assert orig.read_bytes() == b"good evidence"
+    assert _image_json(tmp_path)["after"]["images"] == [IMG_A]  # the first run's reads stay
+    # A leftover sidecar alone also counts as taken.
+    (ev / "02-sk1-walkthrough.mp4.image.json").write_text("{}")
+    third = _record(tmp_path, env, "02-sk1-walkthrough.mp4")
+    assert third.returncode == 0 and "02-sk1-walkthrough-" in third.stdout
+    assert (ev / "02-sk1-walkthrough.mp4.image.json").read_text() == "{}"
+
+
+@needs_jq
+def test_web_record_a_failed_transcode_after_a_build_change_is_still_exit_6(tmp_path, grafana):
+    env = _recorder_env(tmp_path, grafana, FAKE_FLIP_URL=f"{grafana}/flip", FAKE_FFMPEG_FAIL="1")
+    r = _record(tmp_path, env)
+    assert r.returncode == 6, r.stdout + r.stderr
+    assert f"IMAGE CHANGED MID-RUN: {IMG_A} -> {IMG_B}" in r.stdout
+    assert _image_json(tmp_path)["verdict"] == "changed"
+
+
+@needs_jq
+def test_web_record_checks_the_configured_host_not_a_sign_in_page_opened_first(tmp_path, grafana):
+    r = _record(tmp_path, _recorder_env(tmp_path, grafana))
+    assert _image_json(tmp_path)["host"] == "app.example.com", r.stdout
+    env = _recorder_env(tmp_path, grafana, QA_RUNNER_IMAGE_TARGETS="")
+    r = _record(tmp_path, env, "02-sk1-walkthrough.mp4")
+    assert "no container configured for login.example.com" in r.stdout

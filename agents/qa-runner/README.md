@@ -35,8 +35,17 @@ URLs (X-Amz-*, signature), Authorization/Bearer tokens, session tokens and
 API keys are masked. Screenshots and videos cannot be redacted; keep secrets
 off the screen.
 
+`scripts/web-record.sh` never overwrites a file: a rerun into a taken name
+writes `<name>-<UTC stamp>.mp4` and prints the path it used. It also reads the
+deployed image of the app under test from Grafana before and after each take
+(`scripts/deployed-image.sh`, settings in `qa-runner.env`) into
+`<out>.mp4.image.json`; a build switch mid-take prints `IMAGE CHANGED MID-RUN`
+and exits 6, and an unreadable image says `could not read`, never `unchanged`.
+The published UAT video (`uat_video.sources()`) skips a take a rerun
+superseded and a take whose build changed.
+
 ## Checks
 
 `shellcheck` runs over `agents/**/*.sh` in the pre-push hook and CI, and
 `tests/test_qa_runner_scripts.py` pins `fetch-plan.sh`'s exit codes against a
-stub bot.
+stub bot and `web-record.sh`'s image check against a stub Grafana.
