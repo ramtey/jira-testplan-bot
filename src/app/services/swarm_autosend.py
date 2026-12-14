@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from typing import Any
 
 from fastapi import HTTPException
@@ -255,6 +256,17 @@ def read_prompt(channel: str, limit: int = 10) -> str:
     )
 
 
+def headless_env(base: dict | None = None) -> dict[str, str]:
+    """The environment for every ``claude -p`` the bot starts.
+
+    CLAUDE_HEADLESS=1 makes Ram's global Stop hook (require-links.py) exit at
+    once: a headless answer has nobody to read links, and the hook pushing
+    the model into another turn after its JSON is what made the swarm reads
+    need stream-json to find the answer at all.
+    """
+    return {**(os.environ if base is None else base), "CLAUDE_HEADLESS": "1"}
+
+
 def _claude_cmd(prompt: str, allowed: str, denied: tuple[str, ...] = ()) -> list[str]:
     # stream-json (needs --verbose) keeps every assistant message: Ram's Stop
     # hook (require-links.py) can push the model into another turn after its
@@ -319,7 +331,8 @@ def run_headless(cmd: list[str], *, cwd: str, timeout: int = 300) -> dict:
 
     try:
         with open("/dev/null") as devnull:  # without it claude -p waits on stdin
-            proc = subprocess.run(cmd, cwd=cwd, stdin=devnull, capture_output=True, text=True, timeout=timeout)
+            proc = subprocess.run(cmd, cwd=cwd, stdin=devnull, capture_output=True, text=True,
+                                  timeout=timeout, env=headless_env())
     except (OSError, subprocess.TimeoutExpired) as e:
         return {"ok": False, "error": f"{type(e).__name__}: {e}"[:300]}
     if proc.returncode != 0:

@@ -238,6 +238,26 @@ def test_the_dm_read_allows_only_the_read_tool_and_denies_writes():
     assert CH in cmd[2]
 
 
+def test_every_headless_claude_runs_with_claude_headless_set(monkeypatch):
+    """The global Stop hook skips when CLAUDE_HEADLESS=1; without it the hook
+    pushed a prose turn after the JSON answer."""
+    import subprocess
+
+    seen = {}
+
+    def fake_run(cmd, **kw):
+        seen.update(kw)
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(
+            {"is_error": False, "result": '{"ok": true, "messages": []}'}), stderr="")
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setenv("TPB_TEST_KEEP", "kept")
+    monkeypatch.delenv("CLAUDE_HEADLESS", raising=False)
+    out = swarm_autosend.read_dm(CH, cwd="/tmp")
+    assert out["ok"] is True
+    assert seen["env"]["CLAUDE_HEADLESS"] == "1"
+    assert seen["env"]["TPB_TEST_KEEP"] == "kept"  # the rest of the environment is passed on
+
+
 def test_the_answer_is_read_from_claude_json_output():
     outer = {"is_error": False, "total_cost_usd": 0.01, "permission_denials": [],
              "result": '```json\n{"ok": true, "messages": []}\n```'}

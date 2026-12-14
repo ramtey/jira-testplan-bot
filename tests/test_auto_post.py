@@ -227,6 +227,17 @@ async def test_an_empty_plan_is_not_posted():
     h.post_one.assert_not_awaited()
 
 
+async def test_a_no_post_plan_is_never_posted_by_the_sweep():
+    # POST /tickets/{key}/plan?no_post=1 saves the run with this trigger: the
+    # sweep must not post it (or update the live comment with it) either.
+    row = {**_row(), "trigger": auto_post.PLAN_TRIGGER_NO_POST}
+    with _Harness(rows=[row]) as h:
+        out = await auto_post.auto_post_own_plan(h.jira, "SK-1", trigger=auto_post.TRIGGER_SWEEP)
+    assert (out.action, out.reason, out.plan_id) == (auto_post.SKIPPED, auto_post.SKIP_NO_POST, 7)
+    h.post_one.assert_not_awaited()
+    h.jira.get_comments.assert_not_awaited()
+
+
 async def test_a_plan_comment_the_store_missed_is_not_overwritten():
     with _Harness() as h, patch.object(
         auto_post, "_comment_marker_kind", return_value=auto_post.PlanCommentKind.single

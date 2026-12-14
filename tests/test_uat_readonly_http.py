@@ -130,6 +130,28 @@ def test_the_leg_env_carries_the_method_list(tmp_path, monkeypatch):
     assert captured["UAT_HTTP_ALLOWED_METHODS"] == "GET,HEAD"
 
 
+def test_the_leg_runs_claude_with_claude_headless_set(tmp_path, monkeypatch):
+    """The global Stop hook skips when CLAUDE_HEADLESS=1 (no extra prose turn)."""
+    captured = {}
+
+    class Stop(Exception):
+        pass
+
+    def popen(cmd, **kw):
+        captured["cmd"], captured["env"] = cmd, kw["env"]
+        raise Stop
+
+    monkeypatch.setattr(uat_run_cmd.subprocess, "Popen", popen)
+    monkeypatch.setattr(uat_run_cmd, "_mcp_command", lambda: "/bin/true")
+    monkeypatch.delenv("CLAUDE_HEADLESS", raising=False)
+    run = {"run_id": 7, "ticket_key": "SK-3174", "evidence_dir": str(tmp_path / "ev")}
+    with pytest.raises(Stop):
+        uat_run_cmd.run_leg(run, "skyslope-mcp", _profile(tmp_path, **READ_ONLY), wall_clock_min=1, budget_usd=None)
+    assert captured["cmd"][:2] == ["claude", "-p"]
+    assert captured["env"]["CLAUDE_HEADLESS"] == "1"
+    assert captured["env"]["MCP_TIMEOUT"]
+
+
 def test_a_read_only_profile_routes_the_repos_cases(monkeypatch):
     """The SK-3174 security case was no_runner_profile before the profile existed."""
     case = {"id": "security_negative_tests:2",

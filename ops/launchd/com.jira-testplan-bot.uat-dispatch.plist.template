@@ -16,6 +16,18 @@
   <key>WorkingDirectory</key>
   <string>__REPO__</string>
 
+  <!-- A leg (or anything it runs) calling `brew install` must never clean up
+       or autoremove: on 2026-12-11 that deleted python@3.13 and with it idb
+       and sim_signin. PATH is not set here: uat-dispatch.sh sources
+       runner-path.sh, which runner-tools-check.sh checks. -->
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOMEBREW_NO_INSTALL_CLEANUP</key>
+    <string>1</string>
+    <key>HOMEBREW_NO_AUTOREMOVE</key>
+    <string>1</string>
+  </dict>
+
   <!-- Every 5 minutes. Queued runs start within one interval of the watcher
        queueing them; waiting runs are rechecked on their own schedule
        (UAT_BUILD_RECHECK_MIN). Outside WATCH_ACTIVE_DAYS/HOURS a tick does

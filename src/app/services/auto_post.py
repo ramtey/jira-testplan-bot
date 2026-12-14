@@ -88,6 +88,12 @@ SKIP_STALE_PLAN = "stale_plan"
 # closed, or merged code that differs): src/app/pr_state_recheck.py.
 SKIP_GROUNDING_MOVED = "grounding_moved"
 SKIP_COVERAGE_REVIEW = "coverage_review"
+# The newest own plan was generated with POST /tickets/{key}/plan?no_post=1
+# (workers generating plans for mapping). Its run's trigger says so, and no
+# automatic door posts it: not the generate queue, not the sweep. A person
+# can still post it with the Post button.
+SKIP_NO_POST = "no_post"
+PLAN_TRIGGER_NO_POST = "api_no_post"
 # Not an auto-post outcome: a plan generated before its ticket reached
 # testing. History only, so "nothing logged" never has to be explained.
 SKIP_NOT_IN_TESTING = "not_in_testing"
@@ -613,6 +619,11 @@ async def _decide_and_post(
             )
         return AutoPostOutcome(key, SKIPPED, SKIP_NO_OWN_PLAN)
     plan_id = seen["plan_id"] = row["plan_id"]
+    if row.get("trigger") == PLAN_TRIGGER_NO_POST:
+        return AutoPostOutcome(
+            key, SKIPPED, SKIP_NO_POST,
+            f"plan {plan_id} was generated with no_post, so it is never auto-posted", plan_id,
+        )
 
     live = await plan_repository.list_live_plans_for_ticket(db, ticket_key=key)
     own_live = [p for run, p in live if len(run.ticket_keys or []) == 1]

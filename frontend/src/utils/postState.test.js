@@ -158,3 +158,10 @@ test('a plan whose grounding PR moved is not offered for posting as it is', () =
   assert.match(s.hint, /Regenerate the plan/)
   assert.doesNotMatch(s.hint, /as it is/)
 })
+
+test('a no_post plan says why it was not auto-posted and how to post it', () => {
+  const s = at({ last_auto_post: { action: 'skipped', reason: 'no_post', detail: 'plan 9 was generated with no_post, so it is never auto-posted', plan_id: 9 } })
+  assert.equal(s.warning, 'Not auto-posted')
+  assert.match(s.hint, /no_post/)
+  assert.match(s.hint, /Post it by hand/)
+})

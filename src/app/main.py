@@ -696,19 +696,30 @@ async def generate_multi_ticket_test_plan(request: MultiTicketGenerateRequest):
 
 
 @app.post("/tickets/{ticket_key}/plan")
-async def generate_plan_for_ticket(ticket_key: str, background_tasks: BackgroundTasks):
+async def generate_plan_for_ticket(
+    ticket_key: str,
+    background_tasks: BackgroundTasks,
+    no_post: bool = Query(False, description="Generate only: never auto-post this plan to Jira."),
+):
     """Generate a test plan from a ticket *key* alone — the automation door.
 
     Fetches the ticket's context server-side (dev info, comments, parent,
     children, linked issues, bounce history) and runs the identical pipeline
     the browser flow uses. Comma-separate keys for a unified multi-ticket
     plan.
+
+    ``?no_post=1`` generates without queueing an auto-post, and the run is
+    saved with a trigger the watcher's sweep also refuses to post
+    (auto_post.SKIP_NO_POST): for workers generating plans to map, not to
+    test, on a ticket that may already be In Testing.
     """
     keys = [k.strip().upper() for k in ticket_key.split(",") if k.strip()]
     if not keys:
         raise HTTPException(status_code=400, detail="No ticket key supplied.")
     try:
-        plan = await plan_service.generate_for_tickets(keys, trigger="api")
+        plan = await plan_service.generate_for_tickets(
+            keys, trigger=auto_post.PLAN_TRIGGER_NO_POST if no_post else "api"
+        )
     except NonTestableIssueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except SourceLookupUnavailableError as e:
@@ -722,7 +733,9 @@ async def generate_plan_for_ticket(ticket_key: str, background_tasks: Background
     except LLMError as e:
         raise HTTPException(status_code=503, detail=str(e))
     # A batch plan is never auto-posted; only a plan for one ticket is.
-    if len(keys) == 1:
+    if no_post:
+        logger.info("auto-post: %s not queued; generated with no_post", ",".join(keys))
+    elif len(keys) == 1:
         queued = await auto_post.queue_if_in_testing(background_tasks, keys[0], plan)
         if queued:
             plan["auto_post"] = queued

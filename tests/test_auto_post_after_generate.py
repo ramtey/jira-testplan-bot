@@ -147,6 +147,32 @@ def test_a_batch_plan_from_the_key_door_is_never_queued():
     q.assert_not_awaited()
 
 
+def test_the_key_door_queues_a_single_ticket_plan_by_default():
+    client = TestClient(main.app)
+    with patch.object(main.plan_service, "generate_for_tickets", AsyncMock(return_value=dict(PLAN))) as gen, \
+         patch.object(main.auto_post, "queue_if_in_testing", AsyncMock(return_value={"action": "queued"})) as q:
+        response = client.post("/tickets/sk-1/plan")
+    assert response.status_code == 200, response.text
+    assert response.json()["auto_post"] == {"action": "queued"}
+    assert gen.await_args.kwargs["trigger"] == "api"
+    assert q.await_args.args[1] == "SK-1"
+
+
+@pytest.mark.parametrize("flag", ["1", "true"])
+def test_no_post_generates_only_and_never_queues(flag):
+    # Workers generating plans for mapping: nothing may reach Jira. The run's
+    # trigger carries the choice so the sweep refuses it too (test_auto_post).
+    client = TestClient(main.app)
+    with patch.object(main.plan_service, "generate_for_tickets", AsyncMock(return_value=dict(PLAN))) as gen, \
+         patch.object(main.auto_post, "queue_if_in_testing", AsyncMock()) as q:
+        response = client.post(f"/tickets/SK-1/plan?no_post={flag}")
+    assert response.status_code == 200, response.text
+    assert "auto_post" not in response.json()
+    q.assert_not_awaited()
+    assert gen.await_args.args[0] == ["SK-1"]
+    assert gen.await_args.kwargs["trigger"] == auto_post.PLAN_TRIGGER_NO_POST
+
+
 # --- AUTO_POST_ON_QUEUE: the watcher posts what it generated -----------------
 
 

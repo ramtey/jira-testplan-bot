@@ -29,6 +29,7 @@ from rich.console import Console
 from typing_extensions import Annotated
 
 from ...app.config import settings
+from ...app.services.swarm_autosend import headless_env
 from ...app.services.uat_runs import RunRefused, load_profiles
 from ...uat_mcp import server as uat_mcp
 
@@ -498,7 +499,7 @@ def run_leg(run: dict, leg: str, profile: dict, *, wall_clock_min: int, budget_u
            "--mcp-config", str(mcp_config), "--strict-mcp-config",
            "--allowedTools", f"mcp__{MCP_NAME}",
            "--output-format", "stream-json", "--verbose"]
-    proc_env = {**os.environ, "MCP_TIMEOUT": os.environ.get("MCP_TIMEOUT") or MCP_TIMEOUT_MS}
+    proc_env = {**headless_env(), "MCP_TIMEOUT": os.environ.get("MCP_TIMEOUT") or MCP_TIMEOUT_MS}
     web = _web_login(profile)
     if web:
         cmd.insert(cmd.index("--allowedTools") + 2, f"mcp__{UAT_BROWSER}")

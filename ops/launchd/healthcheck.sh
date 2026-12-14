@@ -1,7 +1,7 @@
 #!/bin/sh
 # One health check of backend + frontend, run by launchd every minute.
 #
-# Notifies (macOS notification) when something goes down and again when it
+# Notifies (macOS notification, notify.sh) when something goes down and again when it
 # recovers — on state changes only, never every minute. A service must fail
 # two checks in a row before it counts as down, so a launchd restart or a
 # reload blip doesn't page. Every transition is logged with a timestamp, which
@@ -11,9 +11,9 @@ exec >>"$HOME/Library/Logs/jira-testplan-health.log" 2>&1
 STATE_DIR="$HOME/Library/Application Support/jira-testplan-bot"
 mkdir -p "$STATE_DIR"
 now() { date '+%Y-%m-%d %H:%M:%S'; }
-notify() {
-  /usr/bin/osascript -e "display notification \"$2\" with title \"Test Plan Bot\" subtitle \"$1\" sound name \"Basso\"" >/dev/null 2>&1 || true
-}
+HERE="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=ops/launchd/notify.sh
+. "$HERE/notify.sh"
 
 # check NAME URL -> sets REASON, returns 0 if healthy
 check() {
@@ -51,3 +51,6 @@ run() {
 
 run backend  http://127.0.0.1:8000/health
 run frontend http://127.0.0.1:5173/
+
+# The UAT runner's tools on the dispatcher's launchd PATH (alerts on change).
+"$HERE/runner-tools-check.sh" || true

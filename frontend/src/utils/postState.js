@@ -49,6 +49,12 @@ const describeMiss = (last) => {
       }
     case 'coverage_review':
       return { warning: 'Replacement needs review', hint: last.detail }
+    case 'no_post':
+      // Generated with POST /tickets/{key}/plan?no_post=1 (mapping, not testing).
+      return {
+        warning: 'Not auto-posted',
+        hint: 'Not auto-posted: this plan was generated with no_post. Post it by hand if it belongs on the ticket.',
+      }
     case 'empty_plan':
       return { warning: 'Not auto-posted', hint: 'Not auto-posted: the plan has no cases.' }
     case 'plan_comment_exists':

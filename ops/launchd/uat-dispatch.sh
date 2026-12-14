@@ -5,12 +5,10 @@
 # The `cd` matters: settings read `.env` relative to the working directory.
 set -eu
 
-# launchd hands this /usr/bin:/bin:/usr/sbin:/sbin. The runner is `claude`
-# (installed under ~/.local/bin by its installer), the results formatter needs
-# node (Homebrew), and the simulator needs xcrun (/usr/bin). Without these
-# every leg fails with "command not found" and nothing says why.
-PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-export PATH
+# launchd hands this /usr/bin:/bin:/usr/sbin:/sbin; runner-path.sh adds where
+# claude, node, npx, pnpm and idb live (healthcheck.sh checks the same PATH).
+# shellcheck source=ops/launchd/runner-path.sh
+. "$(dirname "$0")/runner-path.sh"
 
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$REPO"
