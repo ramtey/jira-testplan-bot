@@ -12,6 +12,9 @@ app = typer.Typer(
     help="Generate structured QA test plans from Jira tickets using AI",
     no_args_is_help=True,
     add_completion=False,
+    # A crash must never print local variables: they include the loaded
+    # settings (database URI, API keys) on any command that reads them.
+    pretty_exceptions_show_locals=False,
 )
 
 # Global console for rich output
