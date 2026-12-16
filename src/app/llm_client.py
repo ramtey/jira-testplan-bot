@@ -4605,6 +4605,10 @@ TICKET INFORMATION
         # keep their ids (see services/plan_revision.render_previous_plan).
         if testing_context.get("previous_plan"):
             prompt += f"\n{testing_context['previous_plan']}\n"
+        # Earlier tickets' failures on the same files, bounded and cited (see
+        # services/regression_history.py). Hints for the regression checklist.
+        if testing_context.get("regression_history"):
+            prompt += f"\n{testing_context['regression_history']}\n"
 
         if _is_voice_ticket(summary, description):
             prompt += VOICE_TESTING_GUIDANCE

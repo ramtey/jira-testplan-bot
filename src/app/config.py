@@ -196,6 +196,12 @@ class Settings(BaseSettings):
     # (src/app/services/plan_revision.py). Evals that replay a ticket turn it
     # off, or the plan under test would be shown the answer it is scored on.
     regenerate_in_place: bool = True
+    # Show the generator earlier tickets' failures and regression checks on the
+    # files this ticket changes (src/app/services/regression_history.py).
+    regression_history_enabled: bool = True
+    # ISO timestamp: hide history recorded after it. The bounce replay sets it
+    # per ticket, or a rewound plan would see the failure it is scored on.
+    regression_history_as_of: str | None = None
 
     # `output_config.effort` for the plan-writing call ("low", "medium",
     # "high"), or unset for the model's default. The generate call is about

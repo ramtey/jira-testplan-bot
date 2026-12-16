@@ -518,6 +518,8 @@ async def phase_replay(rows, limit):
                 profiles=held,
             )]
             settings.exploration_as_of = cutoff.isoformat() if EVAL_EXPLORATION else None
+            # Earlier tickets' failures, as they stood at the bounce.
+            settings.regression_history_as_of = cutoff.isoformat()
             plan = await generate_single(
                 GenerateTestPlanRequest(**prompt_payload(serialized)))
             plan["_rewound_to"] = cutoff.isoformat()

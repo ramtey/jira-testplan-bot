@@ -90,7 +90,7 @@ from ..source_grounding import (
     scope_to_ticket,
     spec_only_notice,
 )
-from . import plan_revision, run_tracker
+from . import plan_revision, regression_history, run_tracker
 from . import progress_key as progress_key_service
 from .batch_plan_host import choose_batch_host_for_tickets
 from .test_plan_generator import (
@@ -433,6 +433,31 @@ async def _load_seed_regressions(ticket_key: str, parent_key: str) -> list[dict]
     except Exception:
         logger.exception("find_seed_regression_tests failed; continuing without seeds")
         return []
+
+
+async def _load_regression_history(request, seed_regressions: list[dict]) -> dict | None:
+    """Earlier tickets' "this broke here before" checks on the same files.
+
+    Mongo reads only, run beside the other pre-plan reads. Best-effort: a
+    failed read leaves the plan as it would have been without history, and
+    the plan records why (``summary.error``) instead of looking like a ticket
+    with no history.
+    """
+    if not settings.regression_history_enabled:
+        return None
+    try:
+        return await regression_history.retrieve(
+            get_db(),
+            ticket_key=request.ticket_key,
+            development_info=request.development_info,
+            exclude_bug_lens_keys=[
+                k for s in seed_regressions or [] for k in (s.get("source_ticket_keys") or [])],
+            as_of=settings.regression_history_as_of,
+        )
+    except Exception as exc:  # noqa: BLE001 — degrade the hint, not the plan
+        logger.exception("regression history lookup failed for %s", request.ticket_key)
+        return {"items": [], "block": "",
+                "summary": {"offered": [], "error": f"history could not be read ({type(exc).__name__})"}}
 
 
 async def _borrow_sibling_sources(ticket_key: str, parent_key: str | None,
@@ -804,6 +829,11 @@ async def generate_single(
     filtered_dev_info, provenance = await _scope_sources_to_ticket(
         filtered_dev_info, provenance, request.ticket_key)
     request = request.model_copy(update={"development_info": filtered_dev_info})
+    # Recorded so a later ticket's regression-history lookup matches this plan
+    # on the files it changed, and prefers it when it bounced.
+    regression_history.record_changed_files(provenance, filtered_dev_info)
+    if request.bounce_history:
+        provenance["bounce_count"] = len(request.bounce_history)
 
     parent_key =(request.parent_info or {}).get("key")
     parent_key_clean = (
@@ -923,7 +953,7 @@ async def generate_single(
             + [f.get("patch") or "" for pr in ((request.development_info or {}).get("pull_requests") or [])
                if isinstance(pr, dict) for f in (pr.get("files_changed") or []) if isinstance(f, dict)]
         )
-        images, (resolved_slack, slack_gaps), deliverable, (deployments, deploy_state, repo_evidence), flag_state, exploration, source_index = await asyncio.gather(
+        images, (resolved_slack, slack_gaps), deliverable, (deployments, deploy_state, repo_evidence), flag_state, exploration, source_index, history = await asyncio.gather(
             llm_usage.timed("images", _download_images(request.image_urls)),
             llm_usage.timed("slack", resolve_slack_messages_in_text(request.description, request.comments)),
             llm_usage.timed("classify_deliverable", classify_deliverable(
@@ -938,6 +968,7 @@ async def generate_single(
             llm_usage.timed("flag_state", _read_flag_state(request)),
             llm_usage.timed("exploration", _explore_code(request, llm)),
             llm_usage.timed("read_sources", _read_sources(request.development_info)),
+            llm_usage.timed("regression_history", _load_regression_history(request, seed_regressions)),
         )
         # Sources the ticket points at that we could not read. Recorded on the
         # plan and handed to the generator so it writes around nothing in
@@ -1045,6 +1076,10 @@ async def generate_single(
                 body=previous["body"],
                 checked_ids=previous["checked_ids"],
             )
+        if history is not None:
+            provenance["regression_history"] = history["summary"]
+            if history["block"]:
+                testing_context["regression_history"] = history["block"]
 
         test_plan = await llm_usage.timed("generate", llm.generate_test_plan(
             ticket_key=request.ticket_key,
@@ -1399,6 +1434,14 @@ async def generate_single(
                     copy_only_audit["budget"],
                     copy_only_audit["variant_count"],
                 )
+
+        if provenance.get("regression_history", {}).get("offered"):
+            # Which offered checks the plan kept, and which a later check moved
+            # out (rule AO, the anchor check): history is a hint, not a pass.
+            provenance["regression_history"]["reused"] = regression_history.count_reused(
+                test_plan.regression_checklist)
+            provenance["regression_history"]["reused_moved_out"] = regression_history.count_reused(
+                out_of_uat.get("regression_low_confidence") or [])
 
         response = {
             "ticket_key": request.ticket_key,

@@ -69,7 +69,7 @@ _PRIORITY_RE = re.compile(r"^(\s*(?:🔴|🟡|🟢)\s*)")
 _ASSUMPTION_RE = re.compile(r"^\s*(?:⚠️\s*)?Unverified\b[^:]{0,80}:\s*", re.I)
 _AT_RISK_RE = re.compile(r"\bat risk via\b", re.I)
 _CHAIN_RE = re.compile(r"\b(?:Call\s+)?(?:Chain|Via|Call path)\s*(?:\([^)]*\))?\s*:\s*(.+?)(?=\.\s+(?:Steps|Runs as|"
-                       r"Expected|Check)\b|\.\s*$|$)", re.I | re.S)
+                       r"Expected|Check|From history)\b|\.\s*$|$)", re.I | re.S)
 _STEPS_RE = re.compile(r"\b(?:Steps|Runs as)\s*:", re.I)
 
 # --- declarations ----------------------------------------------------------------
