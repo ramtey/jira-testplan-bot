@@ -28,6 +28,7 @@ import typer
 from rich.console import Console
 from typing_extensions import Annotated
 
+from ...app import account_guard
 from ...app.config import settings
 from ...app.services.swarm_autosend import headless_env
 from ...app.services.uat_runs import RunRefused, load_profiles
@@ -145,6 +146,8 @@ def build_prompt(run: dict, leg: str, profile: dict) -> str:
             lines.append(f"ios_login: {login['label']} ({account}) is signed in on the simulator. "
                          "Never sign out. Landing on Login mid-run is not_run blocked_environment "
                          f"'needs sign-in as {login['label']}'; never type credentials.")
+    accounts, _ = guard_accounts()
+    lines += account_guard.prompt_lines(accounts)
     lines += [
         "",
         f"Your run, cases and build answers come from the {MCP_NAME} tools, not from the tracker:",
@@ -577,7 +580,8 @@ def _rotate(stream: Path) -> None:
 
 
 # Context keys the dispatcher uses that the runner has no use for.
-PROMPT_SKIP_CONTEXT = frozenset({"apk_source", "android_port", "android_keep_running", "android_build"})
+PROMPT_SKIP_CONTEXT = frozenset({"apk_source", "android_port", "android_keep_running", "android_build",
+                                 "android_signed_out_markers"})
 
 
 def _leg_android(profile: dict) -> dict | None:
@@ -814,6 +818,10 @@ def _preflight_android(run: dict, profile: dict) -> tuple[dict | None, dict | No
     except (android.AndroidError, subprocess.TimeoutExpired, OSError) as e:
         _stop_android(profile)
         return {"code": "blocked_environment", "detail": f"preflight: {e}"}, None
+    unhealthy = android_health(booted["serial"], droid["package"], profile)
+    if unhealthy:
+        _stop_android(profile)
+        return {"code": "blocked_environment", "detail": f"preflight: {unhealthy}"}, None
     shown = " ".join(x for x in (version.get("version_name"), f"({version['version_code']})"
                                  if version.get("version_code") else None) if x)
     build = f"{droid['package']} {shown or 'version unknown'} from {apk.describe()}"
@@ -838,6 +846,77 @@ def _stop_android(profile: dict) -> None:
         problem = f"{type(e).__name__}: {e}"
     if problem:
         console.print(f"  [yellow]emulator not stopped: {problem}[/yellow]")
+
+
+# Seconds the app gets to draw its first screen before the health probe reads it.
+ANDROID_SETTLE_S = 6
+
+
+def android_health(serial: str, package: str, profile: dict) -> str | None:
+    """Prove the runner could drive the installed app: it launches, its screen
+    can be read, and (when the profile names what its sign-in screen shows,
+    context.android_signed_out_markers) it is not signed out. A problem, or None.
+    A signed-out app would fail every case with 'needs sign-in'; this closes
+    the leg once, as environment, before a runner is paid to find out."""
+    try:
+        r = android.adb(serial, "shell", "monkey", "-p", package, "-c", "android.intent.category.LAUNCHER", "1",
+                        timeout=30)
+        if r.returncode != 0 or "No activities found" in (r.stdout or ""):
+            return f"{package} did not launch on {serial}: {' '.join((r.stdout or r.stderr or '').split())[-160:]}"
+        time.sleep(ANDROID_SETTLE_S)
+        elements = android.describe(serial)
+    except (android.AndroidError, subprocess.TimeoutExpired, OSError) as e:
+        return f"{serial}: the app's screen cannot be read ({e}), so the runner could not drive it"
+    if not elements:
+        return f"{serial}: {package} launched but its screen shows no elements"
+    for marker in (profile.get("context") or {}).get("android_signed_out_markers") or []:
+        if android.find(elements, text=str(marker)) or android.find(elements, desc=str(marker)):
+            return f"needs sign-in on Android: {package} opened on its sign-in screen ({marker!r} on screen)"
+    return None
+
+
+# ------------------------------------------------------------ shared account guard
+
+
+def guard_accounts() -> tuple[list[dict], str | None]:
+    """(protected accounts, config problem)."""
+    try:
+        return account_guard.load_accounts(), None
+    except account_guard.GuardConfigError as e:
+        return [], f"protected accounts: {e}"
+
+
+def guarded_accounts(profile: dict, accounts: list[dict]) -> list[dict]:
+    """The protected accounts this leg's runner is signed in as and that have
+    a read path: the ones it could change and we can check."""
+    labels = {x["label"] for x in _logins(profile)}
+    return [a for a in accounts if a.get("read") and a["read"]["login"] in labels]
+
+
+def guard_snapshot(accounts: list[dict]) -> dict:
+    if not accounts:
+        return {}
+    scripts = str(BOT_ROOT / "agents" / "qa-runner" / "scripts")
+    return account_guard.snapshot(accounts, reader=lambda a: account_guard.run_reader(
+        account_guard.read_command(a, scripts, session_file)))
+
+
+def _guard_after(run: dict, leg: str, accounts: list[dict], before: dict, before_file: Path | None,
+                 info: dict) -> None:
+    """Read the accounts again, compare, and put the result on the leg."""
+    after = guard_snapshot(accounts)
+    account_guard.save_values(run["evidence_dir"], f"{leg}-after", after)
+    result = account_guard.verify(before, after)
+    info["account_guard"] = {**result, "before": account_guard.public(before),
+                             "after": account_guard.public(after)}
+    line = account_guard.summary_line(result, before_file)
+    if line:
+        console.print(f"  [bold red]{line}[/bold red]")
+        info["detail"] = "; ".join(x for x in (info.get("detail"), line) if x)
+    for u in result["unverified"]:
+        console.print(f"  [yellow]account {u['alias']} not checked: {u['why']}[/yellow]")
+    if result["checked"] and not result["changed"]:
+        console.print(f"  [dim]accounts unchanged: {', '.join(result['checked'])}[/dim]")
 
 
 def run_pending_legs(run: dict, profiles: dict, legs: list[str] | None = None) -> dict:
@@ -868,7 +947,8 @@ def run_pending_legs(run: dict, profiles: dict, legs: list[str] | None = None) -
             continue
         profile = profiles.get(name) or {}
         console.print(f"\n[bold]Leg {name}[/bold]")
-        problem = (_check_profile(name, profile) or _check_logins(name, profile)
+        accounts, guard_problem = guard_accounts()
+        problem = (_check_profile(name, profile) or _check_logins(name, profile) or guard_problem
                    or _preflight_device(profile) or _preflight_login(profile))
         if problem:
             console.print(f"  [red]{problem}[/red]")
@@ -883,12 +963,17 @@ def run_pending_legs(run: dict, profiles: dict, legs: list[str] | None = None) -
                          {"exit_code": -1, "missing_code": droid_problem["code"],
                           "detail": droid_problem["detail"]})
             continue
+        guarded = guarded_accounts(profile, accounts)
+        before = guard_snapshot(guarded)
+        before_file = account_guard.save_values(run["evidence_dir"], f"{name}-before", before) if guarded else None
         try:
             info = run_leg(run, name, ready or profile, wall_clock_min=settings.uat_leg_wall_clock_min,
                            budget_usd=run.get("budget_usd") or settings.uat_run_budget_usd)
         finally:
             if ready:
                 _stop_android(profile)
+        if guarded:
+            _guard_after(run, name, guarded, before, before_file, info)
         rep = info.pop("replayed")
         if rep["sent"] or rep["refused"] or rep["still_spooled"]:
             console.print(f"  spool replay: {rep['sent']} sent, {len(rep['refused'])} refused, "

@@ -687,6 +687,7 @@ Each of these is stated once. The workflow steps above are the detail; these are
 - **NEVER** open a Playwright context against `localhost:5173`, or screenshot any dev tool into a case-labeled filename.
 - **NEVER** shoot an expired share link's error page as if it were the feature — that case is BLOCKED.
 - **NEVER** modify application code. You test what's already built; a needed code change is a finding, not a task.
+- **NEVER** change a persistent setting on a shared test login: {{QA_RUNNER_PROTECTED_ACCOUNTS}}. People, other runners and Swarm sign in as them, and a changed field breaks their next test with nothing to show why. A case whose steps would change one is Not Run `permission_denied: would change <account> <field>` unless the plan gives the exact value to put back and you put it back in the same case. If one changed anyway, restore it and say so in the report. In headless runs the dispatcher reads these fields before and after the leg and flags any change; the full list is `~/.config/jira-testplan-bot/protected-accounts.json`.
 - **ALWAYS** gate on the build carrying the ticket's change before running a single case. Old-build captures have shipped as "PASS" before.
 - **ALWAYS** write every PNG under `~/uat-walkthroughs/skXXXX/` (lowercase), never inside the repo.
 - **ALWAYS** run `verify-captures.sh` and resolve its findings before `mark-gap.sh` (or `mark-passed.sh` on a ticket with no run).

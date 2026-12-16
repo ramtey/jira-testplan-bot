@@ -376,6 +376,7 @@ def test_preflight_installs_and_hands_the_build_to_the_leg(tmp_path, monkeypatch
     monkeypatch.setattr(android, "boot", lambda avd, port, **k: {"serial": android.serial_for(port), "booted_here": True})
     monkeypatch.setattr(android, "reset_settings", lambda serial: {})
     monkeypatch.setattr(android, "install", lambda serial, path, pkg: {"version_name": "2.2.2-integ", "version_code": "101"})
+    monkeypatch.setattr(uat_run_cmd, "android_health", lambda serial, pkg, prof: None)
     run = {"evidence_dir": str(tmp_path), "builds": [{"repo": "acme/app", "merge_commit": MERGE}]}
     problem, ready = uat_run_cmd._preflight_android(run, profile(tmp_path))
     assert problem is None

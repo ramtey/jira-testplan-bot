@@ -81,6 +81,8 @@ class LegInfo(BaseModel):
     # What the runner's transcript says about cases it never recorded (its
     # last message, its last output): the reason those cases are filled with.
     missing_detail: str | None = None
+    # Shared-account guard (n35): fields checked before/after, fingerprints only.
+    account_guard: dict[str, Any] | None = None
 
 
 class CancelRequest(BaseModel):

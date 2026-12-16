@@ -1149,6 +1149,8 @@ async def finalize_leg(db: AsyncIOMotorDatabase, run: UatRun, leg: str, info: di
         "session_id": info.get("session_id"), "duration_s": info.get("duration_s"),
         "budget_alert": info.get("budget_alert"),
     }
+    if info.get("account_guard") is not None:
+        fields["account_guard"] = info["account_guard"]
     await uat_run_repository.update_leg(db, run.id, leg, fields)
     run = await uat_run_repository.get(db, run.id)
     if all(l.get("status") in ("finished", "failed") for l in run.legs.values()):

@@ -21,7 +21,7 @@ from ...app import android_apk
 from ...app.config import settings
 from ...app.services.uat_runs import RunRefused, load_profiles
 from ...uat_mcp import android
-from .uat_run_cmd import _check_profile, _leg_android, _stop_android
+from .uat_run_cmd import _check_profile, _leg_android, _stop_android, android_health
 
 console = Console()
 
@@ -77,6 +77,10 @@ def uat_android_check(
         android.reset_settings(booted["serial"])
         version = android.install(booted["serial"], got.path, droid["package"])
         console.print(f"installed: {droid['package']} {version.get('version_name')} ({version.get('version_code')})")
+        unhealthy = android_health(booted["serial"], droid["package"], profile)
+        if unhealthy:
+            raise android.AndroidError(f"health: {unhealthy} (a leg would close blocked_environment)")
+        console.print("health: app launched, screen readable, not on a sign-in screen")
         os.environ[android.ENV_SERIAL] = booted["serial"]
         os.environ[android.ENV_PACKAGE] = droid["package"]
         launched = android.tool_call("android_app", {"action": "launch"}, str(out_dir))

@@ -235,3 +235,35 @@ class SlackClient:
             )
         except Exception:
             return user_id
+
+
+async def read_channel_history(channel_id: str, *, oldest: float, token: str | None = None,
+                               limit: int = 400) -> tuple[list[dict], str | None]:
+    """(messages oldest first, error) from conversations.history. Read-only.
+
+    Needs a token with channels:history (settings.slack_user_token). The bot
+    token is chat:write only, so with no user token this returns the reason
+    instead of trying. Never raises."""
+    token = token or settings.slack_user_token
+    if not token:
+        return [], "no Slack user token (SLACK_USER_TOKEN) with channels:history is configured"
+    out: list[dict] = []
+    cursor = None
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            while len(out) < limit:
+                params = {"channel": channel_id, "oldest": f"{oldest:.6f}", "limit": "200"}
+                if cursor:
+                    params["cursor"] = cursor
+                r = await client.get("https://slack.com/api/conversations.history",
+                                     headers={"Authorization": f"Bearer {token}"}, params=params)
+                data = r.json() if r.status_code == 200 else {"ok": False, "error": f"HTTP {r.status_code}"}
+                if not data.get("ok"):
+                    return out, f"conversations.history: {data.get('error')}"
+                out.extend(data.get("messages") or [])
+                cursor = (data.get("response_metadata") or {}).get("next_cursor")
+                if not cursor:
+                    break
+    except (httpx.HTTPError, ValueError) as e:
+        return out, f"conversations.history: {type(e).__name__}"
+    return sorted(out, key=lambda m: float(m.get("ts") or 0)), None

@@ -441,6 +441,11 @@ class Settings(BaseSettings):
     # is a backend effect is recorded not_run backend_unchecked, never passed.
     uat_backend_logs_mcp: str = ""
     uat_backend_logs_grafana_url: str = ""
+    # Shared test logins runners must leave as found (n35, app/account_guard.py):
+    # their protected fields go into every runner prompt, and where a read path
+    # exists the dispatcher compares them before and after each leg. Local only,
+    # never in the repo (it names real accounts); missing file: no guard.
+    uat_protected_accounts_file: str = "~/.config/jira-testplan-bot/protected-accounts.json"
     # The deploy-state environment runners test against, as the names repos
     # use for it, in order: "integ,integ-west" means each repo's "integ" if it
     # has one, else its "integ-west". Unset works only for repos that deploy to

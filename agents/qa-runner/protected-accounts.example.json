@@ -1,0 +1,22 @@
+{
+  "_comment": "Copy to ~/.config/jira-testplan-bot/protected-accounts.json and use your team's real logins there. Never commit the filled-in file. read.login is a runner login label (its saved web session is what account-read.sh opens); an account with no read is covered by the runner prompt rule only. match is a regex for the path of the GET the app makes on load that returns the profile.",
+  "accounts": [
+    {
+      "alias": "shared-agent",
+      "who": "integ agent login",
+      "fields": ["licenseNumber"],
+      "read": {
+        "login": "forms-integ",
+        "base_url": "https://forms.example.com",
+        "match": "/users/api/user-profiles/[^/]+$",
+        "root": "result"
+      }
+    },
+    {
+      "alias": "shared-broker",
+      "who": "integ broker login",
+      "fields": ["licenseNumber"],
+      "never_touch": ["its unsent e-sign draft"]
+    }
+  ]
+}

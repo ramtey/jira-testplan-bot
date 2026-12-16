@@ -14,6 +14,7 @@ from .attachment_types import (
 )
 from .bug_lens_routes import router as bug_lens_router
 from .escaped_bugs_routes import router as escaped_bugs_router
+from .smoke_flakes_routes import router as smoke_flakes_router
 from .config import settings
 from .db import crud
 from .db.models.run import Run as RunModel
@@ -116,6 +117,7 @@ app.include_router(runs_router)
 app.include_router(workflow_router)
 app.include_router(uat_router)
 app.include_router(escaped_bugs_router)
+app.include_router(smoke_flakes_router)
 
 # Configure CORS for frontend communication
 app.add_middleware(

@@ -412,3 +412,13 @@ def no_real_simulator_settings(monkeypatch: pytest.MonkeyPatch):
         return subprocess.CompletedProcess(cmd, 1, "", "simctl is blocked in tests")
 
     monkeypatch.setattr(sim_settings, "RUN", _blocked)
+
+
+@pytest.fixture(autouse=True)
+def no_real_protected_accounts(tmp_path_factory, monkeypatch: pytest.MonkeyPatch):
+    """The shared-account guard's file is local and names real logins: tests
+    get none unless they write their own and point the setting at it."""
+    from src.app.config import settings
+
+    missing = tmp_path_factory.mktemp("guard") / "protected-accounts.json"
+    monkeypatch.setattr(settings, "uat_protected_accounts_file", str(missing))
