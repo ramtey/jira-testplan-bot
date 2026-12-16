@@ -32,7 +32,7 @@ from ...app.config import settings
 from ...app.services.swarm_autosend import headless_env
 from ...app.services.uat_runs import RunRefused, load_profiles
 from ...uat_mcp import server as uat_mcp
-from ...uat_mcp import sim_settings
+from ...uat_mcp import android, sim_settings
 
 console = Console()
 
@@ -99,11 +99,28 @@ def build_prompt(run: dict, leg: str, profile: dict) -> str:
         f"evidence_dir: {run['evidence_dir']}",
     ]
     for k, v in (profile.get("context") or {}).items():
+        if k in PROMPT_SKIP_CONTEXT:
+            continue
         lines.append(f"{k}: {v}")
     if profile.get("http_allowed_methods"):
         methods = ", ".join(m.upper() for m in profile["http_allowed_methods"])
         lines.append(f"http_allowed_methods: {methods} (read-only leg: a case that needs any other "
                      "method is not_run permission_denied, and nothing else may write to the environment)")
+    droid = _leg_android(profile)
+    if droid:
+        lines.append(f"android: this leg drives an Android emulator through the {MCP_NAME} android_* tools "
+                     "(android_describe, android_tap, android_type, android_swipe, android_key, android_app, "
+                     "android_screenshot, android_settings, android_record). There is no iOS simulator and no "
+                     "adb: never Bash adb, never ios-simulator tools. "
+                     f"The app under test is {droid['package']}; use android_app launch/restart, and report the "
+                     "versionName/versionCode it answers as observed_build. Screenshots: android_screenshot's "
+                     "`path` is the evidence. Accessibility cases: android_settings (font_scale, dark_mode), "
+                     "reset: true after the last one. Walkthrough: android_record start/stop, then "
+                     "video-tools.sh normalize the WebM it answers with to NN-walkthrough-<leg>.mp4 portrait. "
+                     "Landing on the app's Login screen mid-run is not_run blocked_environment 'needs sign-in "
+                     "on Android'; never type credentials the plan does not give.")
+        if droid.get("build"):
+            lines.append(f"android_build: {droid['build']} (installed by the dispatcher; do not reinstall)")
     if _leg_udid(profile):
         lines.append(f"sim_settings: use the {MCP_NAME} sim_settings tool for Dynamic Type, Increase Contrast "
                      "and light/dark (never Bash `xcrun simctl ui`); assert on the values it reads back, and "
@@ -228,6 +245,16 @@ def _check_profile(name: str, profile: dict) -> str | None:
         return f"profile {name}: cwd {profile['cwd']} does not exist"
     if not Path(os.path.expanduser(profile["settings"])).is_file():
         return f"profile {name}: settings {profile['settings']} does not exist"
+    droid = _leg_android(profile)
+    if droid:
+        if _leg_udid(profile):
+            return f"profile {name} names both a simulator and an Android AVD; a leg drives one device"
+        if not droid["package"]:
+            return f"profile {name}: android_avd needs context.android_package (the app under test)"
+        if not (5554 <= droid["port"] <= 5682 and droid["port"] % 2 == 0):
+            return f"profile {name}: android_port must be an even port from 5554 to 5682"
+        if not isinstance((profile.get("context") or {}).get("apk_source"), dict):
+            return f"profile {name}: android_avd needs context.apk_source (where its build comes from)"
     methods = profile.get("http_allowed_methods")
     if methods is not None:
         bad = [m for m in methods if not isinstance(m, str) or m.upper() not in HTTP_METHODS]
@@ -468,6 +495,11 @@ def _mcp_servers(profile: dict, env_vars: dict) -> dict:
     for name, surface in INHERITED_SERVERS.items():
         if surface not in surfaces or (name == "playwright" and web) or not cwd:
             continue
+        if name == "ios-simulator" and _leg_android(profile):
+            # An Android leg's device is its emulator, driven through the
+            # android_* tools. The iOS simulator server would reach every
+            # simulator on the machine, runner-only ones included.
+            continue
         spec = _inherited_server(name, cwd)
         if spec:
             servers[name] = spec
@@ -488,6 +520,25 @@ def _rotate(stream: Path) -> None:
     while (old := stream.with_name(f"{stream.stem}.{n}{stream.suffix}")).exists():
         n += 1
     stream.rename(old)
+
+
+# Context keys the dispatcher uses that the runner has no use for.
+PROMPT_SKIP_CONTEXT = frozenset({"apk_source", "android_port", "android_keep_running", "android_build"})
+
+
+def _leg_android(profile: dict) -> dict | None:
+    """The leg's own Android emulator, when its profile names an AVD: avd,
+    port, serial, package, and the build the dispatcher installed."""
+    ctx = profile.get("context") or {}
+    avd = str(ctx.get("android_avd") or "").strip()
+    if not avd:
+        return None
+    try:
+        port = int(ctx.get("android_port") or android.DEFAULT_PORT)
+    except (TypeError, ValueError):
+        port = android.DEFAULT_PORT
+    return {"avd": avd, "port": port, "serial": android.serial_for(port),
+            "package": str(ctx.get("android_package") or "").strip(), "build": ctx.get("android_build")}
 
 
 def _leg_udid(profile: dict) -> str:
@@ -533,6 +584,12 @@ def run_leg(run: dict, leg: str, profile: dict, *, wall_clock_min: int, budget_u
     udid = _leg_udid(profile)
     if udid:
         env_vars[sim_settings.ENV_UDID] = udid
+    droid = _leg_android(profile)
+    if droid:
+        env_vars[android.ENV_SERIAL] = droid["serial"]
+        env_vars[android.ENV_PACKAGE] = droid["package"]
+        if android.tool_path("adb"):
+            env_vars[android.ENV_ADB] = android.tool_path("adb")
     mcp_config = evidence / f"mcp-{leg}.json"
     mcp_config.write_text(json.dumps(_mcp_servers(profile, env_vars), indent=1))
     stream = evidence / f"stream-{leg}.jsonl"
@@ -652,6 +709,76 @@ def _preflight_driver(udid: str) -> str | None:
             f"{(r.stderr or r.stdout).strip()[-200:]}")
 
 
+def _leg_build(run: dict, profile: dict) -> tuple[str | None, str | None]:
+    """(repo, merge commit) of the run's build for the profile's repos."""
+    repos = profile.get("repos") or []
+    for b in run.get("builds") or []:
+        if b.get("repo") in repos:
+            return b.get("repo"), b.get("merge_commit")
+    return (repos[0] if repos else None), None
+
+
+def _android_log(run: dict) -> Path:
+    return Path(run["evidence_dir"]) / "android-emulator.log"
+
+
+def _preflight_android(run: dict, profile: dict) -> tuple[dict | None, dict | None]:
+    """Boot the leg's own emulator, pull the build to test and install it.
+
+    (problem, ready): problem is {"code", "detail"} for finalize (a Not Run
+    code: waiting_for_build when the change is not built yet, otherwise
+    blocked_environment); ready is the profile with the installed build in
+    its context, for the leg. Never touches another emulator: boot and stop
+    check the AVD on the profile's own port by name.
+    """
+    droid = _leg_android(profile)
+    if not droid:
+        return None, None
+    from ...app import android_apk
+    from ...app.github_client import GitHubClient
+
+    repo, merge = _leg_build(run, profile)
+    source = (profile.get("context") or {}).get("apk_source") or {}
+    try:
+        apk = asyncio.run(android_apk.pull(source, repo=repo, merge_commit=merge, package=droid["package"],
+                                           github=GitHubClient() if settings.github_token else None))
+    except android_apk.ApkUnavailable as e:
+        # A wait names its repo first, as the run's waiting reason reads it.
+        detail = e.detail if e.code == "waiting_for_build" else f"preflight: {e.detail}"
+        return {"code": e.code, "detail": detail}, None
+    try:
+        booted = android.boot(droid["avd"], droid["port"], log=_android_log(run))
+        android.reset_settings(booted["serial"])
+        version = android.install(booted["serial"], apk.path, droid["package"])
+    except (android.AndroidError, subprocess.TimeoutExpired, OSError) as e:
+        _stop_android(profile)
+        return {"code": "blocked_environment", "detail": f"preflight: {e}"}, None
+    shown = " ".join(x for x in (version.get("version_name"), f"({version['version_code']})"
+                                 if version.get("version_code") else None) if x)
+    build = f"{droid['package']} {shown or 'version unknown'} from {apk.describe()}"
+    console.print(f"  [dim]{droid['serial']} ({droid['avd']}): installed {build}[/dim]")
+    ctx = {**(profile.get("context") or {}), "android_build": build}
+    return None, {**profile, "context": ctx}
+
+
+def _stop_android(profile: dict) -> None:
+    """Shut the leg's own emulator down after the leg, unless the profile keeps
+    it running. Never raises; the dispatcher's log says what happened."""
+    droid = _leg_android(profile)
+    if not droid or (profile.get("context") or {}).get("android_keep_running"):
+        return
+    try:
+        android.reset_settings(droid["serial"])
+    except (android.AndroidError, subprocess.TimeoutExpired, OSError):
+        pass
+    try:
+        problem = android.stop(droid["avd"], droid["port"])
+    except (android.AndroidError, subprocess.TimeoutExpired, OSError) as e:
+        problem = f"{type(e).__name__}: {e}"
+    if problem:
+        console.print(f"  [yellow]emulator not stopped: {problem}[/yellow]")
+
+
 def run_pending_legs(run: dict, profiles: dict, legs: list[str] | None = None) -> dict:
     """Run every pending leg of `run` (or just `legs`), close each, return the run.
 
@@ -688,8 +815,19 @@ def run_pending_legs(run: dict, profiles: dict, legs: list[str] | None = None) -
                          {"exit_code": -1, "missing_code": "blocked_environment",
                           "detail": f"preflight: {problem}"})
             continue
-        info = run_leg(run, name, profile, wall_clock_min=settings.uat_leg_wall_clock_min,
-                       budget_usd=run.get("budget_usd") or settings.uat_run_budget_usd)
+        droid_problem, ready = _preflight_android(run, profile)
+        if droid_problem:
+            console.print(f"  [red]{droid_problem['detail']}[/red]")
+            view = _post(f"/uat-runs/{run['run_id']}/legs/{name}/finalize",
+                         {"exit_code": -1, "missing_code": droid_problem["code"],
+                          "detail": droid_problem["detail"]})
+            continue
+        try:
+            info = run_leg(run, name, ready or profile, wall_clock_min=settings.uat_leg_wall_clock_min,
+                           budget_usd=run.get("budget_usd") or settings.uat_run_budget_usd)
+        finally:
+            if ready:
+                _stop_android(profile)
         rep = info.pop("replayed")
         if rep["sent"] or rep["refused"] or rep["still_spooled"]:
             console.print(f"  spool replay: {rep['sent']} sent, {len(rep['refused'])} refused, "

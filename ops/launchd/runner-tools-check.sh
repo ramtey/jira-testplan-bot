@@ -15,14 +15,24 @@
 #   runner-tools-check.sh            # check, alert on a change
 #   runner-tools-check.sh --print    # also print where each tool resolves
 #
+# Android legs (n33): when a runner profile names an android_avd, adb and the
+# emulator are checked too, and that AVD must exist (`emulator -list-avds`).
+#
 # Overrides (tests): TPB_STATE_DIR, TPB_DISPATCH_PLIST, TPB_RUNNER_TOOLS,
-# TPB_REPO, TPB_NOTIFY_LOG (see notify.sh).
+# TPB_REPO, TPB_PROFILES, TPB_NOTIFY_LOG (see notify.sh).
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="${TPB_REPO:-$(cd "$HERE/../.." && pwd)}"
 STATE_DIR="${TPB_STATE_DIR:-$HOME/Library/Application Support/jira-testplan-bot}"
 PLIST="${TPB_DISPATCH_PLIST:-$HOME/Library/LaunchAgents/com.jira-testplan-bot.uat-dispatch.plist}"
 TOOLS="${TPB_RUNNER_TOOLS:-claude node npx pnpm idb testplan-uat-mcp}"
+PROFILES="${TPB_PROFILES:-${UAT_RUNNER_PROFILES_FILE:-$HOME/.config/jira-testplan-bot/uat-runner-profiles.json}}"
+# The AVDs Android profiles name (one per line; none when no profile does).
+AVDS=""
+if [ -f "$PROFILES" ]; then
+  AVDS=$(sed -n 's/.*"android_avd"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$PROFILES" | sort -u)
+fi
+[ -n "$AVDS" ] && TOOLS="$TOOLS adb emulator"
 STATE="$STATE_DIR/health-runner-tools"
 PRINT=0
 [ "${1:-}" = "--print" ] && PRINT=1
@@ -46,9 +56,29 @@ for tool in $TOOLS; do
   if [ -z "$where" ] && [ "$tool" = "testplan-uat-mcp" ] && [ -x "$REPO/.venv/bin/testplan-uat-mcp" ]; then
     where="$REPO/.venv/bin/testplan-uat-mcp"
   fi
+  # src/uat_mcp/android.tool_path looks in the SDK first: ANDROID_HOME, then
+  # Homebrew's android-commandlinetools, then Android Studio's.
+  if [ "$tool" = "adb" ] || [ "$tool" = "emulator" ]; then
+    sub=platform-tools; [ "$tool" = "emulator" ] && sub=emulator
+    for sdk in ${TPB_ANDROID_SDKS:-"${ANDROID_HOME:-}" /opt/homebrew/share/android-commandlinetools "$HOME/Library/Android/sdk"}; do
+      if [ -n "$sdk" ] && [ -x "$sdk/$sub/$tool" ]; then where="$sdk/$sub/$tool"; break; fi
+    done
+  fi
   [ "$PRINT" = 1 ] && printf '%-17s %s\n' "$tool" "${where:-MISSING}"
+  [ "$tool" = "emulator" ] && EMULATOR="$where"
   [ -z "$where" ] && missing="${missing:+$missing }$tool"
 done
+if [ -n "$AVDS" ] && [ -n "${EMULATOR:-}" ]; then
+  have=$("$EMULATOR" -list-avds 2>/dev/null || true)
+  for avd in $AVDS; do
+    if printf '%s\n' "$have" | grep -qx "$avd"; then
+      [ "$PRINT" = 1 ] && printf '%-17s %s\n' "avd:$avd" "present"
+    else
+      [ "$PRINT" = 1 ] && printf '%-17s %s\n' "avd:$avd" "MISSING"
+      missing="${missing:+$missing }avd:$avd"
+    fi
+  done
+fi
 [ "$PRINT" = 1 ] && printf 'PATH %s\n' "$PATH"
 
 prev=$(cat "$STATE" 2>/dev/null || true)

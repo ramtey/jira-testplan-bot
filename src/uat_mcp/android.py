@@ -1,0 +1,593 @@
+"""The Android emulator of an Android UAT leg (n33): booting it, installing the
+build, and the tools the runner drives it with.
+
+The runner's allowlist has no adb. It drives the app through the testplan-uat
+server's ``android_*`` tools, which act on the leg's own emulator only: the
+serial comes from UAT_ANDROID_SERIAL, which the dispatcher sets from the leg's
+profile, never from a tool argument. Other emulators on the machine (a QA
+thread's, a developer's) are never listed, read or touched: every adb call
+here passes ``-s <serial>``, and the dispatcher boots, checks and stops only
+the emulator on the profile's own console port, after confirming by name that
+it is the profile's AVD.
+
+Profile context keys (``UAT_RUNNER_PROFILES_FILE``)::
+
+    "android_avd": "tpb_runner_android",      # the leg's own AVD (required)
+    "android_port": 5584,                      # its console port; serial emulator-5584
+    "android_package": "com.example.app.integ",  # the app under test
+    "apk_source": {...}                        # where its build comes from (android_apk)
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import time
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Callable
+
+ENV_SERIAL = "UAT_ANDROID_SERIAL"
+ENV_PACKAGE = "UAT_ANDROID_PACKAGE"
+ENV_ADB = "UAT_ADB"
+DEFAULT_PORT = 5584
+SDK_DEFAULTS = ("/opt/homebrew/share/android-commandlinetools", "~/Library/Android/sdk")
+# Android's own defaults: every leg starts and ends at these.
+DEFAULTS = {"font_scale": "1.0", "dark_mode": "no"}
+FONT_SCALES = ("0.85", "1.0", "1.15", "1.3", "1.5", "1.8", "2.0")
+KEYS = {"back": "KEYCODE_BACK", "home": "KEYCODE_HOME", "enter": "KEYCODE_ENTER",
+        "tab": "KEYCODE_TAB", "delete": "KEYCODE_DEL", "app_switch": "KEYCODE_APP_SWITCH",
+        "escape": "KEYCODE_ESCAPE", "search": "KEYCODE_SEARCH"}
+ELEMENT_LIMIT = 200
+
+Runner = Callable[..., subprocess.CompletedProcess]
+# Resolved at call time, so tests keep every call off real devices.
+RUN: Runner = subprocess.run
+POPEN = subprocess.Popen
+
+
+class AndroidError(Exception):
+    """A step on the leg's emulator failed; the message says which and why."""
+
+
+# ---------------------------------------------------------------- tools on disk
+
+
+def sdk_root() -> Path | None:
+    for raw in (os.environ.get("ANDROID_HOME"), os.environ.get("ANDROID_SDK_ROOT"), *SDK_DEFAULTS):
+        if raw and Path(os.path.expanduser(raw)).is_dir():
+            return Path(os.path.expanduser(raw))
+    return None
+
+
+def tool_path(name: str) -> str | None:
+    """adb or emulator: UAT_ADB (adb only), then the SDK, then PATH. The SDK
+    comes first because Homebrew's `emulator` shim and the SDK's can differ."""
+    if name == "adb" and os.environ.get(ENV_ADB):
+        return os.environ[ENV_ADB]
+    root = sdk_root()
+    sub = {"adb": "platform-tools", "emulator": "emulator"}[name]
+    if root and (root / sub / name).exists():
+        return str(root / sub / name)
+    return shutil.which(name)
+
+
+def serial_for(port: int) -> str:
+    return f"emulator-{int(port)}"
+
+
+def leg_serial() -> str:
+    return os.environ.get(ENV_SERIAL, "").strip()
+
+
+def leg_package() -> str:
+    return os.environ.get(ENV_PACKAGE, "").strip()
+
+
+def adb(serial: str, *args: str, timeout: int = 60, run: Runner | None = None,
+        text: bool = True) -> subprocess.CompletedProcess:
+    """One adb call, always on `serial`. There is no form of this without -s."""
+    if not serial:
+        raise AndroidError("no emulator serial for this leg")
+    exe = tool_path("adb")
+    if not exe:
+        raise AndroidError("adb is not installed (Android SDK platform-tools)")
+    return (run or RUN)([exe, "-s", serial, *args], capture_output=True, text=text, timeout=timeout)
+
+
+# ---------------------------------------------------------------- dispatcher side
+
+
+def avd_name(serial: str, run: Runner | None = None) -> str | None:
+    """The AVD the emulator at `serial` runs, or None when none answers there."""
+    try:
+        r = adb(serial, "emu", "avd", "name", timeout=15, run=run)
+    except (subprocess.TimeoutExpired, AndroidError):
+        return None
+    lines = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip() and ln.strip() != "OK"]
+    return lines[0] if r.returncode == 0 and lines else None
+
+
+def list_avds(run: Runner | None = None) -> list[str]:
+    exe = tool_path("emulator")
+    if not exe:
+        return []
+    try:
+        r = (run or RUN)([exe, "-list-avds"], capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        return []
+    return [ln.strip() for ln in (r.stdout or "").splitlines()
+            if ln.strip() and not ln.startswith(("INFO", "WARNING", "ERROR"))]
+
+
+def boot(avd: str, port: int, *, log: Path, timeout_s: int = 300, run: Runner | None = None,
+         popen=None, sleep: Callable[[float], None] = time.sleep) -> dict:
+    """Start `avd` on `port` unless it already runs there, and wait for Android
+    to finish booting. Returns {"serial", "booted_here"}; raises AndroidError.
+
+    Refuses when another AVD holds the port: that emulator belongs to someone
+    else and is never touched.
+    """
+    serial = serial_for(port)
+    running = avd_name(serial, run)
+    if running and running != avd:
+        raise AndroidError(f"port {port} is held by AVD {running}, not {avd}; that emulator is not this "
+                           "leg's and was left alone. Give the profile another android_port.")
+    booted_here = False
+    if not running:
+        exe = tool_path("emulator")
+        if not exe:
+            raise AndroidError("the Android emulator is not installed (sdkmanager emulator)")
+        if avd not in list_avds(run):
+            raise AndroidError(f"AVD {avd} does not exist (avdmanager create avd -n {avd} ...)")
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with log.open("a") as out, open(os.devnull) as devnull:
+            # Its own session: it outlives this process until stop() kills it.
+            (popen or POPEN)([exe, "-avd", avd, "-port", str(port), "-no-window", "-no-audio",
+                              "-no-boot-anim", "-no-snapshot-save"],
+                             stdin=devnull, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+        booted_here = True
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            r = adb(serial, "shell", "getprop", "sys.boot_completed", timeout=15, run=run)
+            if r.returncode == 0 and r.stdout.strip() == "1":
+                break
+        except subprocess.TimeoutExpired:
+            pass
+        if time.monotonic() > deadline:
+            raise AndroidError(f"emulator {avd} on {serial} did not finish booting within {timeout_s // 60} min"
+                               + (f" (log: {log})" if booted_here else ""))
+        sleep(3)
+    if avd_name(serial, run) != avd:
+        raise AndroidError(f"{serial} answered but is not AVD {avd}; left alone")
+    # Animations off: taps land on settled screens and screenshots match them.
+    for key in ("window_animation_scale", "transition_animation_scale", "animator_duration_scale"):
+        adb(serial, "shell", "settings", "put", "global", key, "0", timeout=15, run=run)
+    return {"serial": serial, "booted_here": booted_here}
+
+
+def stop(avd: str, port: int, run: Runner | None = None,
+         sleep: Callable[[float], None] = time.sleep) -> str | None:
+    """Kill the emulator on `port` if, and only if, it is `avd`. A problem, or None."""
+    serial = serial_for(port)
+    running = avd_name(serial, run)
+    if running is None:
+        return None
+    if running != avd:
+        return f"{serial} runs {running}, not {avd}: left running"
+    try:
+        adb(serial, "emu", "kill", timeout=30, run=run)
+    except subprocess.TimeoutExpired:
+        return f"{serial} did not answer emu kill within 30 s"
+    # emu kill returns before the emulator exits; the next leg's boot must not
+    # find it half gone.
+    for _ in range(30):
+        if avd_name(serial, run) is None:
+            return None
+        sleep(1)
+    return f"{serial} still answers 30 s after emu kill"
+
+
+def package_version(serial: str, package: str, run: Runner | None = None) -> dict:
+    r = adb(serial, "shell", "dumpsys", "package", package, timeout=30, run=run)
+    name = re.search(r"versionName=(\S+)", r.stdout or "")
+    code = re.search(r"versionCode=(\d+)", r.stdout or "")
+    return {"version_name": name.group(1) if name else None, "version_code": code.group(1) if code else None}
+
+
+def install(serial: str, apk: Path, package: str | None, run: Runner | None = None) -> dict:
+    """Install `apk`, replacing whatever build is there. A build signed with
+    another key cannot replace it (SK-3462 moved integ from the debug key to the
+    upload key), so that one is uninstalled first: on the leg's own emulator,
+    never anyone else's. Returns the installed version; raises AndroidError."""
+    r = adb(serial, "install", "-r", "-d", str(apk), timeout=600, run=run)
+    out = f"{r.stdout or ''}{r.stderr or ''}"
+    if r.returncode != 0 and "INSTALL_FAILED_UPDATE_INCOMPATIBLE" in out and package:
+        adb(serial, "uninstall", package, timeout=120, run=run)
+        r = adb(serial, "install", "-r", "-d", str(apk), timeout=600, run=run)
+        out = f"{r.stdout or ''}{r.stderr or ''}"
+    if r.returncode != 0 or "Success" not in out:
+        tail = " ".join(out.split())[-300:]
+        raise AndroidError(f"adb install of {apk.name} failed: {tail}")
+    return package_version(serial, package, run) if package else {}
+
+
+def reset_settings(serial: str, run: Runner | None = None) -> dict:
+    return apply_settings(serial, dict(DEFAULTS), run)
+
+
+# ---------------------------------------------------------------- runner tools
+
+
+def apply_settings(serial: str, changes: dict, run: Runner | None = None) -> dict:
+    errors = {}
+    for key, value in changes.items():
+        if key == "font_scale":
+            r = adb(serial, "shell", "settings", "put", "system", "font_scale", value, timeout=15, run=run)
+        else:
+            r = adb(serial, "shell", "cmd", "uimode", "night", value, timeout=15, run=run)
+        if r.returncode != 0:
+            errors[key] = (r.stderr or r.stdout or "").strip()[-200:] or f"exit {r.returncode}"
+    current = read_settings(serial, run)
+    mismatched = {k: v for k, v in changes.items() if k not in errors and current.get(k) != v}
+    out = {"requested": changes, "current": current}
+    if errors or mismatched:
+        out["error"] = "not_applied"
+        out["failed"] = {**errors, **{k: f"reads back {current.get(k)!r}" for k in mismatched}}
+    return out
+
+
+def read_settings(serial: str, run: Runner | None = None) -> dict:
+    fs = adb(serial, "shell", "settings", "get", "system", "font_scale", timeout=15, run=run).stdout.strip()
+    night = adb(serial, "shell", "cmd", "uimode", "night", timeout=15, run=run).stdout.strip()
+    try:
+        fs = str(float(fs)) if fs not in ("", "null") else "1.0"
+    except ValueError:
+        fs = "unknown"
+    m = re.search(r"Night mode:\s*(\w+)", night)
+    return {"font_scale": fs, "dark_mode": m.group(1) if m else "unknown"}
+
+
+_BOUNDS = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
+
+
+def parse_ui(xml_text: str) -> list[dict]:
+    """The on-screen elements worth acting on: anything with text, a content
+    description or a resource id, or that is clickable, with its centre."""
+    start = xml_text.find("<?xml")
+    start = start if start >= 0 else xml_text.find("<hierarchy")
+    end = xml_text.rfind("</hierarchy>")
+    if start < 0 or end < 0:
+        raise AndroidError("the UI dump was empty (the screen may be changing; try again)")
+    root = ET.fromstring(xml_text[start:end + len("</hierarchy>")])
+    out = []
+    for node in root.iter("node"):
+        a = node.attrib
+        text, desc, rid = a.get("text", ""), a.get("content-desc", ""), a.get("resource-id", "")
+        clickable = a.get("clickable") == "true"
+        if not (text or desc or rid or clickable):
+            continue
+        m = _BOUNDS.match(a.get("bounds", ""))
+        if not m:
+            continue
+        x1, y1, x2, y2 = map(int, m.groups())
+        if x2 <= x1 or y2 <= y1:
+            continue
+        el = {"text": text, "desc": desc, "id": rid.split(":id/", 1)[-1] if rid else "",
+              "class": a.get("class", "").rsplit(".", 1)[-1], "x": (x1 + x2) // 2, "y": (y1 + y2) // 2,
+              "bounds": [x1, y1, x2, y2]}
+        for flag in ("clickable", "checked", "selected", "focused"):
+            if a.get(flag) == "true":
+                el[flag] = True
+        if a.get("enabled") == "false":
+            el["enabled"] = False
+        if a.get("password") == "true":
+            el["password"] = True
+            el["text"] = ""
+        out.append({k: v for k, v in el.items() if v != ""})
+    for i, el in enumerate(out):
+        el["i"] = i
+    return out
+
+
+def describe(serial: str, run: Runner | None = None) -> list[dict]:
+    last = ""
+    for _ in range(3):
+        r = adb(serial, "exec-out", "uiautomator", "dump", "/dev/tty", timeout=30, run=run)
+        last = (r.stdout or "") + (r.stderr or "")
+        if "</hierarchy>" in last:
+            return parse_ui(last)
+        time.sleep(1)
+    raise AndroidError(f"uiautomator dump failed: {' '.join(last.split())[-200:]}")
+
+
+def find(elements: list[dict], *, text: str | None = None, desc: str | None = None,
+         resource_id: str | None = None) -> list[dict]:
+    """Exact matches first; a case-insensitive substring only when none is exact."""
+    def value(el, key):
+        return str(el.get(key) or "")
+    want = [(k, v) for k, v in (("text", text), ("desc", desc), ("id", resource_id)) if v]
+    if not want:
+        return []
+    exact = [el for el in elements if all(value(el, k) == v for k, v in want)]
+    if exact:
+        return exact
+    return [el for el in elements if all(v.lower() in value(el, k).lower() for k, v in want)]
+
+
+def escape_text(text: str) -> str:
+    """`adb shell input text` goes through the device shell: spaces become %s
+    and shell metacharacters are escaped."""
+    out = []
+    for ch in text:
+        if ch == " ":
+            out.append("%s")
+        elif ch in "\\'\"`$&|;<>()*~!?#[]{}%":
+            out.append("\\" + ch)
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _safe_label(label: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", label or "").strip("-.")[:80] or "screen"
+
+
+def screenshot(serial: str, evidence: Path, label: str, run: Runner | None = None) -> dict:
+    r = adb(serial, "exec-out", "screencap", "-p", timeout=30, run=run, text=False)
+    data = r.stdout or b""
+    if r.returncode != 0 or not data.startswith(b"\x89PNG"):
+        raise AndroidError("screencap returned no image")
+    path = _unique(evidence / f"{_safe_label(label)}.png")
+    path.write_bytes(data)
+    out = {"path": str(path), "bytes": len(data)}
+    # A smaller JPEG for the runner to look at; the PNG is the evidence.
+    preview = path.with_suffix(".preview.jpg")
+    sips = shutil.which("sips")
+    if sips:
+        try:
+            p = (run or RUN)([sips, "-s", "format", "jpeg", "-s", "formatOptions", "70", "-Z", "1000",
+                              str(path), "--out", str(preview)], capture_output=True, timeout=30)
+            if p.returncode == 0 and preview.exists():
+                out["preview"] = str(preview)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return out
+
+
+def _unique(path: Path) -> Path:
+    if not path.exists():
+        return path
+    n = 2
+    while (cand := path.with_name(f"{path.stem}-{n}{path.suffix}")).exists():
+        n += 1
+    return cand
+
+
+class Recorder:
+    """The emulator's own screen recorder (console `screenrecord`), which writes
+    a WebM on this machine and has no three-minute cap like the device's.
+    One recording at a time per leg."""
+
+    def __init__(self) -> None:
+        self.path: Path | None = None
+
+    def start(self, serial: str, evidence: Path, label: str, run: Runner | None = None) -> dict:
+        if self.path:
+            return {"error": "already_recording", "path": str(self.path)}
+        path = _unique(evidence / f"{_safe_label(label)}.webm")
+        r = adb(serial, "emu", "screenrecord", "start", "--time-limit", "1800", str(path), timeout=30, run=run)
+        if r.returncode != 0 or "KO" in (r.stdout or ""):
+            return {"error": "not_started", "message": " ".join(((r.stdout or "") + (r.stderr or "")).split())[-200:]}
+        self.path = path
+        return {"recording": str(path)}
+
+    def stop(self, serial: str, run: Runner | None = None) -> dict:
+        if not self.path:
+            return {"error": "not_recording"}
+        path, self.path = self.path, None
+        adb(serial, "emu", "screenrecord", "stop", timeout=60, run=run)
+        for _ in range(20):
+            if path.exists() and path.stat().st_size > 0:
+                break
+            time.sleep(0.5)
+        if not path.exists() or not path.stat().st_size:
+            return {"error": "empty", "message": f"{path} was not written"}
+        return {"path": str(path), "bytes": path.stat().st_size,
+                "next": "normalize it to MP4 with video-tools.sh normalize <path> <evidence_dir>/NN-walkthrough-<leg>.mp4 portrait"}
+
+
+RECORDER = Recorder()
+
+
+def tool_call(name: str, args: dict, evidence: str, run: Runner | None = None) -> dict:
+    """One android_* tool call, on this leg's emulator only."""
+    serial = leg_serial()
+    if not serial:
+        return {"error": "no_emulator",
+                "message": "This leg has no Android emulator. Record the case as not_run blocked_environment."}
+    unknown = sorted(set(args) - set(TOOL_ARGS.get(name, ())))
+    if unknown:
+        return {"error": "bad_arguments",
+                "message": f"unknown argument(s): {', '.join(unknown)} (the emulator is always this leg's own)"}
+    ev = Path(evidence)
+    try:
+        if name == "android_describe":
+            els = describe(serial, run)
+            return {"elements": els[:ELEMENT_LIMIT], "count": len(els),
+                    **({"truncated": True} if len(els) > ELEMENT_LIMIT else {})}
+        if name == "android_screenshot":
+            return screenshot(serial, ev, args.get("label") or "screen", run)
+        if name == "android_tap":
+            return _tap(serial, args, run)
+        if name == "android_type":
+            text = args.get("text")
+            if not isinstance(text, str) or not text:
+                return {"error": "bad_arguments", "message": "text is required"}
+            r = adb(serial, "shell", "input", "text", escape_text(text), timeout=60, run=run)
+            if r.returncode != 0:
+                return {"error": "not_typed", "message": (r.stderr or r.stdout).strip()[-200:]}
+            if args.get("submit"):
+                adb(serial, "shell", "input", "keyevent", KEYS["enter"], timeout=15, run=run)
+            return {"typed": len(text), "submitted": bool(args.get("submit"))}
+        if name == "android_swipe":
+            return _swipe(serial, args, run)
+        if name == "android_key":
+            key = KEYS.get(str(args.get("key") or ""))
+            if not key:
+                return {"error": "bad_arguments", "message": f"key must be one of: {', '.join(KEYS)}"}
+            adb(serial, "shell", "input", "keyevent", key, timeout=15, run=run)
+            return {"pressed": args["key"]}
+        if name == "android_app":
+            return _app(serial, str(args.get("action") or ""), run)
+        if name == "android_settings":
+            return _settings(serial, args, run)
+        if name == "android_record":
+            action = args.get("action")
+            if action == "start":
+                return RECORDER.start(serial, ev, args.get("label") or "walkthrough", run)
+            if action == "stop":
+                return RECORDER.stop(serial, run)
+            return {"error": "bad_arguments", "message": "action must be start or stop"}
+    except AndroidError as e:
+        return {"error": "android_failed", "message": str(e)}
+    except subprocess.TimeoutExpired as e:
+        return {"error": "timeout", "message": f"the emulator did not answer within {e.timeout} s"}
+    return {"error": "unknown_tool", "message": name}
+
+
+def _tap(serial: str, args: dict, run: Runner | None) -> dict:
+    if args.get("x") is not None and args.get("y") is not None:
+        x, y = int(args["x"]), int(args["y"])
+        target = {"x": x, "y": y}
+    else:
+        if not (args.get("text") or args.get("desc") or args.get("resource_id")):
+            return {"error": "bad_arguments", "message": "pass x and y, or text, desc or resource_id"}
+        matches = find(describe(serial, run), text=args.get("text"), desc=args.get("desc"),
+                       resource_id=args.get("resource_id"))
+        if not matches:
+            return {"error": "not_found", "message": "no element on screen matches; call android_describe"}
+        idx = int(args.get("index") or 0)
+        if len(matches) > 1 and args.get("index") is None:
+            return {"error": "ambiguous", "message": f"{len(matches)} elements match; pass index",
+                    "matches": matches[:10]}
+        if idx >= len(matches):
+            return {"error": "bad_arguments", "message": f"index {idx} but only {len(matches)} match"}
+        target = matches[idx]
+        x, y = target["x"], target["y"]
+    if args.get("long_press"):
+        adb(serial, "shell", "input", "swipe", str(x), str(y), str(x), str(y), "800", timeout=15, run=run)
+    else:
+        adb(serial, "shell", "input", "tap", str(x), str(y), timeout=15, run=run)
+    time.sleep(0.4)
+    return {"tapped": target, "long_press": bool(args.get("long_press"))}
+
+
+def _swipe(serial: str, args: dict, run: Runner | None) -> dict:
+    direction = args.get("direction")
+    if direction:
+        size = adb(serial, "shell", "wm", "size", timeout=15, run=run).stdout
+        m = re.findall(r"(\d+)x(\d+)", size or "")
+        w, h = map(int, m[-1]) if m else (1080, 2400)
+        cx, cy = w // 2, h // 2
+        dx, dy = {"up": (0, -h // 3), "down": (0, h // 3), "left": (-w // 3, 0), "right": (w // 3, 0)}.get(
+            direction, (None, None))
+        if dx is None:
+            return {"error": "bad_arguments", "message": "direction must be up, down, left or right "
+                                                         "(up scrolls the content further down the page)"}
+        x1, y1, x2, y2 = cx - dx // 2, cy - dy // 2, cx + dx // 2, cy + dy // 2
+    elif all(args.get(k) is not None for k in ("x1", "y1", "x2", "y2")):
+        x1, y1, x2, y2 = (int(args[k]) for k in ("x1", "y1", "x2", "y2"))
+    else:
+        return {"error": "bad_arguments", "message": "pass direction, or x1, y1, x2, y2"}
+    ms = str(int(args.get("duration_ms") or 300))
+    adb(serial, "shell", "input", "swipe", str(x1), str(y1), str(x2), str(y2), ms, timeout=15, run=run)
+    time.sleep(0.4)
+    return {"swiped": [x1, y1, x2, y2]}
+
+
+def _app(serial: str, action: str, run: Runner | None) -> dict:
+    package = leg_package()
+    if not package:
+        return {"error": "no_package", "message": "this leg names no app package"}
+    if action not in ("launch", "stop", "restart"):
+        return {"error": "bad_arguments", "message": "action must be launch, stop or restart"}
+    if action in ("stop", "restart"):
+        adb(serial, "shell", "am", "force-stop", package, timeout=15, run=run)
+    if action in ("launch", "restart"):
+        r = adb(serial, "shell", "monkey", "-p", package, "-c", "android.intent.category.LAUNCHER", "1",
+                timeout=30, run=run)
+        if r.returncode != 0 or "No activities found" in (r.stdout or ""):
+            return {"error": "not_launched", "message": " ".join((r.stdout or r.stderr or "").split())[-200:]}
+        time.sleep(2)
+    return {"package": package, "action": action, **package_version(serial, package, run)}
+
+
+def _settings(serial: str, args: dict, run: Runner | None) -> dict:
+    if args.get("reset"):
+        if any(args.get(k) is not None for k in DEFAULTS):
+            return {"error": "bad_arguments", "message": "reset cannot be combined with other settings"}
+        return reset_settings(serial, run)
+    changes = {}
+    if args.get("font_scale") is not None:
+        if str(args["font_scale"]) not in FONT_SCALES:
+            return {"error": "bad_arguments", "message": f"font_scale must be one of {', '.join(FONT_SCALES)}"}
+        changes["font_scale"] = str(args["font_scale"])
+    if args.get("dark_mode") is not None:
+        if args["dark_mode"] not in ("yes", "no"):
+            return {"error": "bad_arguments", "message": "dark_mode must be yes or no"}
+        changes["dark_mode"] = args["dark_mode"]
+    if not changes:
+        return {"error": "bad_arguments", "message": "pass font_scale, dark_mode, or reset: true"}
+    return apply_settings(serial, changes, run)
+
+
+TOOL_ARGS = {
+    "android_describe": (),
+    "android_screenshot": ("label",),
+    "android_tap": ("x", "y", "text", "desc", "resource_id", "index", "long_press"),
+    "android_type": ("text", "submit"),
+    "android_swipe": ("direction", "x1", "y1", "x2", "y2", "duration_ms"),
+    "android_key": ("key",),
+    "android_app": ("action",),
+    "android_settings": ("font_scale", "dark_mode", "reset"),
+    "android_record": ("action", "label"),
+}
+
+TOOL_SPECS = {
+    "android_describe": ("The on-screen elements of this leg's Android emulator (text, content description, "
+                         "resource id, class, centre x/y, flags). Use it to find what to tap and to assert on "
+                         "exact strings; it is cheaper than a screenshot.",
+                         {}),
+    "android_screenshot": ("Save a PNG of the emulator screen under the evidence directory (`path`: use it as "
+                           "screenshot evidence) plus a smaller `preview` JPEG you can Read to look at it.",
+                           {"label": {"type": "string", "description": "File name, e.g. happy_path-2-saved"}}),
+    "android_tap": ("Tap an element by text, desc or resource_id (exact match first, then substring; "
+                    "`ambiguous` lists the matches: pass index), or at x/y. long_press holds for 0.8 s.",
+                    {"x": {"type": "integer"}, "y": {"type": "integer"}, "text": {"type": "string"},
+                     "desc": {"type": "string"}, "resource_id": {"type": "string"},
+                     "index": {"type": "integer"}, "long_press": {"type": "boolean"}}),
+    "android_type": ("Type text into the focused field (tap it first). submit: true presses Enter after.",
+                     {"text": {"type": "string"}, "submit": {"type": "boolean"}}),
+    "android_swipe": ("Swipe by direction (up scrolls further down the content) or from x1,y1 to x2,y2.",
+                      {"direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
+                       "x1": {"type": "integer"}, "y1": {"type": "integer"}, "x2": {"type": "integer"},
+                       "y2": {"type": "integer"}, "duration_ms": {"type": "integer"}}),
+    "android_key": ("Press a system key.", {"key": {"type": "string", "enum": list(KEYS)}}),
+    "android_app": ("Launch, stop or restart the app under test (the leg's package only). Answers with the "
+                    "installed versionName/versionCode: report it as observed_build.",
+                    {"action": {"type": "string", "enum": ["launch", "stop", "restart"]}}),
+    "android_settings": ("Accessibility settings on this leg's emulator: font_scale and dark_mode, read back "
+                         "in `current` (assert on those). reset: true restores 1.0 / no after the last case "
+                         "that changed one.",
+                         {"font_scale": {"type": "string", "enum": list(FONT_SCALES)},
+                          "dark_mode": {"type": "string", "enum": ["yes", "no"]},
+                          "reset": {"type": "boolean"}}),
+    "android_record": ("Start or stop recording the emulator screen (WebM under the evidence directory). "
+                       "Stop answers with the file; normalize it to MP4 with video-tools.sh.",
+                       {"action": {"type": "string", "enum": ["start", "stop"]},
+                        "label": {"type": "string", "description": "File name for start, e.g. 01-walkthrough-forms-android"}}),
+}

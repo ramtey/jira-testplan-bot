@@ -46,5 +46,28 @@
         "surface": "web"
       }
     ]
+  },
+  "android": {
+    "repos": [
+      "your-org/android-app"
+    ],
+    "surfaces": [
+      "mobile"
+    ],
+    "agent": "qa-runner",
+    "cwd": "/abs/path/to/android-app",
+    "settings": "/abs/path/to/.config/jira-testplan-bot/uat-runner-settings.json",
+    "context": {
+      "scripts_dir": "/abs/path/to/.claude/agents/qa-runner/scripts",
+      "android_avd": "tpb_runner_android",
+      "android_port": 5584,
+      "android_package": "com.example.app.integ",
+      "apk_source": {
+        "kind": "bitrise",
+        "app_slug": "<Bitrise app slug>",
+        "workflow": "integ",
+        "branch": "develop"
+      }
+    }
   }
 }

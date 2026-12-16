@@ -60,6 +60,34 @@ and response saved under the evidence directory with secrets redacted), and on
 a leg whose profile names `context.simulator_udid`, `sim_settings` (Dynamic
 Type, Increase Contrast, light/dark on that simulator only, read back; the
 command restores large / disabled / light before and after the leg).
+
+### Android legs
+
+A profile whose context names `android_avd` is an Android leg (example in
+`runner-profiles.example.json`). Before the leg the command boots that AVD on
+`android_port` (default 5584, serial `emulator-<port>`) with no window, pulls
+the build from `apk_source` and installs it; after the leg it shuts that
+emulator down (`android_keep_running: true` keeps it). It only ever talks to
+the emulator on its own port, and only after `adb emu avd name` says it is the
+profile's AVD: another AVD on the port closes the leg `blocked_environment`
+and is left alone. Make the AVD once, e.g.
+`avdmanager create avd -n tpb_runner_android -k "system-images;android-36;google_apis;arm64-v8a" -d pixel_8`.
+
+`apk_source` is `{"kind": "bitrise", "app_slug", "workflow", "branch"}` (the
+newest successful build; it must contain the ticket's merge commit, else the
+cases wait for a build) or `{"kind": "file", "path"}` (a fixed APK, its build
+unverified). Bitrise needs a personal access token once:
+`security add-generic-password -s tpb-ci:bitrise -a bitrise -w` (it prompts),
+or `BITRISE_API_TOKEN`. Without it the leg closes `blocked_environment`
+"needs login". APKs are cached in `~/Library/Caches/jira-testplan-bot/apk`.
+
+The runner drives the app with the `testplan-uat` server's `android_*` tools
+(`android_describe`, `android_tap`, `android_type`, `android_swipe`,
+`android_key`, `android_app`, `android_screenshot`, `android_settings`,
+`android_record`), bound to that emulator through `UAT_ANDROID_SERIAL`; it has
+no adb and no iOS simulator server. `testplan uat-android-check <profile>
+[--apk PATH]` runs the same boot, install, launch and screenshot with no run.
+
 Every result is written to `<evidence>/results.jsonl` before it is sent; if the
 backend is down the tool answers `spooled`, and `finish_run` and the command
 replay it. The backend dedupes on the result's `client_id`.

@@ -20,11 +20,15 @@ Environment:
                             refused before a request is sent.
     UAT_SIMULATOR_UDID      the leg's own simulator (mobile legs only). The
                             sim_settings tool acts on it and nothing else.
+    UAT_ANDROID_SERIAL      the leg's own Android emulator (Android legs only).
+    UAT_ANDROID_PACKAGE     the app under test there. The android_* tools act
+                            on that emulator and app and nothing else.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import re
@@ -37,9 +41,9 @@ from urllib.parse import urlparse
 import httpx
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
-from mcp.types import TextContent, Tool
+from mcp.types import ImageContent, TextContent, Tool
 
-from . import sim_settings
+from . import android, sim_settings
 from .redact import redact
 
 app = Server("testplan-uat")
@@ -251,7 +255,7 @@ async def list_tools() -> list[Tool]:
                 "required": ["method", "url"],
             },
         ),
-    ] + _sim_tools()
+    ] + _sim_tools() + _android_tools()
 
 
 def _sim_tools() -> list[Tool]:
@@ -281,6 +285,29 @@ def _sim_tools() -> list[Tool]:
     )]
 
 
+def _android_tools() -> list[Tool]:
+    """android_*, on a leg that has an Android emulator only."""
+    if not android.leg_serial():
+        return []
+    return [Tool(name=name, description=desc + " Acts on this leg's own emulator only.",
+                 inputSchema={"type": "object", "properties": props})
+            for name, (desc, props) in android.TOOL_SPECS.items()]
+
+
+def _android_answer(name: str, res: dict) -> list:
+    """The tool's JSON, plus the screenshot itself for android_screenshot so the
+    runner sees the screen without another call."""
+    out: list = _text(res)
+    preview = res.get("preview") if name == "android_screenshot" else None
+    if preview:
+        try:
+            data = Path(preview).read_bytes()
+        except OSError:
+            return out
+        out.append(ImageContent(type="image", data=base64.b64encode(data).decode(), mimeType="image/jpeg"))
+    return out
+
+
 def _text(obj: Any) -> list[TextContent]:
     return [TextContent(type="text", text=obj if isinstance(obj, str) else json.dumps(obj, indent=1))]
 
@@ -294,7 +321,7 @@ def _configured(env: dict) -> str | None:
 
 
 @app.call_tool()
-async def call_tool(name: str, arguments: Any) -> list[TextContent]:
+async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageContent]:
     env = _env()
     problem = _configured(env)
     if problem:
@@ -314,6 +341,9 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent]:
         return _text(await _http(env, args))
     if name == "sim_settings":
         return _text(await asyncio.to_thread(sim_settings.tool_call, args))
+    if name in android.TOOL_SPECS:
+        res = await asyncio.to_thread(android.tool_call, name, args, env["evidence"])
+        return _android_answer(name, res)
     raise ValueError(f"Unknown tool: {name}")
 
 
