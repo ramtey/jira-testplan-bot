@@ -217,6 +217,20 @@ def find_pipeline_files(tree: Iterable[str], repo_name: str) -> list[str]:
     return sorted(p for p in tree if pat.search(p) and p.endswith((".yaml", ".yml")))
 
 
+def find_sibling_pipelines(tree: Iterable[str], repo_name: str) -> list[str]:
+    """Pipelines for the repo's other apps: ``<team>/pipelines/<repo>-<app>/values.yaml``.
+
+    n40 / SK-3463: skyslope/agent-calculator ships four images, each with its
+    own pipeline (``agent-calculator`` builds apps/server,
+    ``agent-calculator-web`` apps/web, and so on). The values directory named
+    exactly for the repo is only the API; a web change runs in
+    ``agent-calculator-web``. Read from the tree, so a repo whose name matches
+    still never needs a code search.
+    """
+    pat = re.compile(rf"(?:^|/)pipelines/{re.escape(repo_name)}(?:-[^/]+)?/values\.ya?ml$")
+    return sorted(p for p in tree if pat.search(p))
+
+
 def names_repo(text: str, repo_name: str) -> bool:
     """Whether a pipeline file is triggered by ``repo_name`` (not just near it)."""
     return bool(re.search(rf"(?:repoName|repo|repository|repo_name)\s*:\s*[\"']?(?:[\w.-]+/)?"
@@ -380,6 +394,43 @@ async def _services_by_trigger(github, code: str, deploy_repos: list[str],
                                    "values_dir": posixpath.dirname(posixpath.dirname(vpath))}
 
 
+def _add_sibling_services(code: str, drepo: str, tree: list[str], paths: list[str],
+                          texts: dict[str, str], out: dict) -> None:
+    """Add a repo's other apps (``<repo>-web``, ``<repo>-admin``) as deploy
+    sources, and say which image the name-matched source is.
+
+    Only pipelines that the repo's pushes trigger (``repoName: <repo>``)
+    count: ``<repo>-foo`` may be another repo's service. With fewer than two
+    images found nothing changes, since a repo's one image carries all of it.
+    A pipeline that could not be read is an error, never "not deployed".
+    """
+    name = short_name(code)
+    svcs: list[tuple[dict, dict, str]] = []
+    for p in paths:
+        if p not in texts:
+            out["errors"].append(f"could not read {drepo}/{p}, a pipeline that may deploy {code}")
+            continue
+        if not names_repo(texts[p], name):
+            continue
+        for svc in parse_service_pipeline(texts[p], p):
+            values = find_deploy_values(tree, svc["service"])
+            if values and all(s["service"] != svc["service"] for s, _, _ in svcs):
+                svcs.append((svc, values, p))
+    if len(svcs) < 2:
+        return
+    srcs = out["deploy_sources"].setdefault(code, {})
+    services = out["deploy_services"].setdefault(code, {})
+    by_path = {v: k for k, v in srcs.items()}
+    for svc, values, p in svcs:
+        info = {**svc, "pipeline": f"{drepo}/{p}"}
+        for env, vpath in values.items():
+            source = f"{drepo}/{vpath}"
+            label = by_path.get(source) or f"{env} ({svc['service']})"
+            if srcs.setdefault(label, source) != source:
+                continue
+            services[label] = {**info, "values_dir": posixpath.dirname(posixpath.dirname(vpath))}
+
+
 async def discover_deployments(github, pull_requests: list[dict] | None, *,
                                configured_sources: dict | None = None,
                                deployments_repos: Iterable[str] = ()) -> dict:
@@ -429,6 +480,7 @@ async def discover_deployments(github, pull_requests: list[dict] | None, *,
                                  "there were not checked")
             continue
         pipeline_paths: dict[str, list[str]] = {}
+        sibling_paths: dict[str, list[str]] = {}
         for code in code_repos:
             name = short_name(code)
             if code not in configured_sources:
@@ -442,11 +494,17 @@ async def discover_deployments(github, pull_requests: list[dict] | None, *,
                         key = env if srcs.get(env, f"{drepo}/{path}") == f"{drepo}/{path}" \
                             else f"{env} ({short_name(drepo)})"
                         srcs.setdefault(key, f"{drepo}/{path}")
+                    siblings = find_sibling_pipelines(tree, name)
+                    if any(posixpath.basename(posixpath.dirname(p)) != name for p in siblings):
+                        sibling_paths[code] = siblings[:8]
             paths = find_pipeline_files(tree, name)
             if paths:
                 pipeline_paths[code] = paths[:4]
-        wanted = sorted({p for ps in pipeline_paths.values() for p in ps})
+        wanted = sorted({p for ps in pipeline_paths.values() for p in ps}
+                        | {p for ps in sibling_paths.values() for p in ps})
         texts = await github.fetch_files_at_ref(drepo, None, wanted) if wanted else {}
+        for code, paths in sibling_paths.items():
+            _add_sibling_services(code, drepo, tree, paths, texts, out)
         for code, paths in pipeline_paths.items():
             for p in paths:
                 if p not in texts:
