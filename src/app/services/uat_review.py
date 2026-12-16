@@ -243,6 +243,7 @@ async def approve(db: AsyncIOMotorDatabase, run: UatRun, *, next_step: str | Non
     on ``review.deploy_check``, so the results comment says when a warning was
     active.
     """
+    _refuse_signed_off(run)
     resuming = run.status == "approved" and run.tracker.get("outcome") != "posted"
     if run.status != "awaiting_review" and not resuming:
         raise RunRefused("not_awaiting_review", f"run {run.id} is {run.status}")
@@ -291,6 +292,18 @@ async def approve(db: AsyncIOMotorDatabase, run: UatRun, *, next_step: str | Non
                        attestation=recorded if pending_label else None)
 
 
+def _refuse_signed_off(run: UatRun) -> None:
+    """A run a ticket sign-off closed (``uat_gap.close_for_signoff``) is never
+    posted by the bot: the sign-off already wrote the QA note and moved the
+    ticket, so posting would add a second results comment."""
+    signoff = (run.review or {}).get("signoff")
+    if signoff:
+        raise RunRefused(
+            "signed_off",
+            f"run {run.id} was closed as reviewed through {signoff.get('source')} "
+            f"({signoff.get('outcome')}); that sign-off already posted to the ticket")
+
+
 async def _deploy_check(ticket_key: str) -> dict:
     """The uat deploy check, reusing the panel's read when it is fresh."""
     return await deploy_check.check(ticket_key, "uat", use_cache=True)
@@ -312,6 +325,7 @@ async def repost(db: AsyncIOMotorDatabase, run: UatRun, *, jira: JiraClient | No
     """
     if run.status != "approved":
         raise RunRefused("not_approved", f"run {run.id} is {run.status}; only an approved run can be re-posted")
+    _refuse_signed_off(run)
     if (run.review or {}).get("human_tested") and not (run.tracker or {}).get("human_tested_label_added"):
         raise RunRefused("human_tested_confirmation_required",
                          "Finish the hand-tested sign-off in the review panel before re-posting.",

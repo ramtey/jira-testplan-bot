@@ -1,0 +1,162 @@
+"""gap-list.sh and mark-gap.sh: a hand qa-runner fills the automatic run's gaps (n34).
+
+gap-list.sh's exit codes are a contract the runner acts on (0 test these,
+3 nothing for a worker, 4 bot unreachable, 5 gap closed, 6 no run), and none
+of them may lead to testing the whole plan in parallel again. Pinned against
+a stub bot, alongside mark-gap.sh's payload and refusals.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "agents/qa-runner/scripts"
+
+needs_tools = pytest.mark.skipif(not (shutil.which("jq") and shutil.which("curl") and shutil.which("bash")),
+                                 reason="the gap scripts need bash, curl and jq")
+
+
+def _gap(run_id=235, status="awaiting_review", worker=("edge_cases:0",), blocked=("happy_path:1",),
+         key="SK-1"):
+    gap = ([{"id": c, "title": f"Case {c}", "code": "permission_denied", "detail": "simctl ui denied",
+             "worker_can_try": True, "why_not": None} for c in worker]
+           + [{"id": c, "title": f"Case {c}", "code": "wrong_build", "detail": "web build only",
+               "worker_can_try": False, "why_not": "the environment does not run the fix yet"} for c in blocked])
+    return {"run_id": run_id, "ticket_key": key, "covered_keys": [], "status": status,
+            "open": status == "awaiting_review", "plan_id": 900, "plan_version": 2,
+            "progress_key": f"{key}:1-1-0-0", "evidence_dir": "/e", "counts": {}, "total_cases": 3,
+            "covered": 3 - len(gap), "gap": gap, "worker_case_ids": list(worker),
+            "blocked_case_ids": list(blocked)}
+
+
+GETS = {
+    "/tickets/SK-1/uat-gap": (200, _gap()),
+    "/tickets/SK-2/uat-gap": (200, _gap(worker=(), key="SK-2")),
+    "/tickets/SK-3/uat-gap": (200, _gap(status="approved", key="SK-3")),
+    "/tickets/SK-4/uat-gap": (404, {"detail": {"error": "no_run", "message": "no UAT run for SK-4"}}),
+    "/uat-runs/235/gap": (200, _gap()),
+    "/uat-runs/77/gap": (200, _gap(run_id=77, key="SK-9")),
+}
+POSTS: list[dict] = []
+
+
+class _Stub(BaseHTTPRequestHandler):
+    def _send(self, status, body):
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):  # noqa: N802
+        self._send(*GETS.get(self.path, (404, {"detail": "Not Found"})))
+
+    def do_POST(self):  # noqa: N802
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path != "/uat-runs/235/gap/results":
+            return self._send(404, {"detail": "Not Found"})
+        POSTS.append(body)
+        if body["case_id"] == "happy_path:0":
+            return self._send(409, {"detail": {"error": "case_covered", "message": "run 235 already has a pass"}})
+        if body.get("client_id") == "seen":
+            return self._send(200, {"recorded": False, "duplicate": True, "result_id": 5})
+        self._send(200, {"recorded": True, "duplicate": False, "result_id": 6})
+
+    def log_message(self, *_):
+        pass
+
+
+@pytest.fixture(scope="module")
+def bot_url():
+    server = HTTPServer(("127.0.0.1", 0), _Stub)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_address[1]}"
+    server.shutdown()
+
+
+def _sh(bot_url: str, script: str, *args: str) -> subprocess.CompletedProcess:
+    env = {"PATH": os.environ["PATH"], "HOME": os.environ.get("HOME", "/tmp"), "TEST_PLAN_BOT_URL": bot_url}
+    return subprocess.run(["bash", str(SCRIPTS / script), *args], capture_output=True, text=True,
+                          timeout=30, env=env)
+
+
+@needs_tools
+def test_gap_list_names_only_the_cases_to_test(bot_url):
+    r = _sh(bot_url, "gap-list.sh", "sk-1")
+    assert r.returncode == 0, r.stderr
+    assert "TEST [edge_cases:0]" in r.stdout and "SKIP [happy_path:1]" in r.stdout
+    assert "the environment does not run the fix yet" in r.stdout
+    assert "GAP RUN: 235 — test only: edge_cases:0" in r.stderr
+
+
+@needs_tools
+@pytest.mark.parametrize("key,args,code,said", [
+    ("SK-2", (), 3, "NOTHING FOR A WORKER"),
+    ("SK-3", (), 5, "GAP CLOSED: run 235 is approved"),
+    ("SK-4", (), 6, "NO RUN: no UAT run for SK-4"),
+    ("SK-5", (), 4, "backend predates it"),
+    ("SK-1", ("--run", "77"), 1, "run 77 is on SK-9, not SK-1"),
+])
+def test_gap_list_exit_codes(bot_url, key, args, code, said):
+    r = _sh(bot_url, "gap-list.sh", key, *args)
+    assert r.returncode == code, (r.stdout, r.stderr)
+    assert said in r.stderr
+
+
+@needs_tools
+def test_gap_list_json_is_the_payload(bot_url):
+    r = _sh(bot_url, "gap-list.sh", "SK-1", "--run", "235", "--json")
+    assert r.returncode == 0 and json.loads(r.stdout)["worker_case_ids"] == ["edge_cases:0"]
+
+
+@needs_tools
+def test_mark_gap_posts_evidence_and_reports_refusals(bot_url):
+    POSTS.clear()
+    r = _sh(bot_url, "mark-gap.sh", "--run", "235", "--case", "edge_cases:0", "--status", "passed",
+            "--evidence", "screenshot", "/e/03-large-text.png", "--evidence", "assertion", "wraps at AX5",
+            "--worker", "W → QA · SK-1")
+    assert r.returncode == 0, r.stderr
+    assert "recorded: edge_cases:0 passed on run 235 (result 6)" in r.stdout
+    sent = POSTS[-1]
+    assert sent["evidence"] == [{"kind": "screenshot", "ref": "/e/03-large-text.png"},
+                                {"kind": "assertion", "text": "wraps at AX5"}]
+    assert sent["worker"] == "W → QA · SK-1" and sent["client_id"].startswith("gap-235-edge_cases:0-passed-")
+
+    r = _sh(bot_url, "mark-gap.sh", "--run", "235", "--case", "happy_path:0", "--status", "passed",
+            "--evidence", "assertion", "x")
+    assert r.returncode == 1 and "REFUSED (409 case_covered)" in r.stderr
+
+    r = _sh(bot_url, "mark-gap.sh", "--run", "235", "--case", "edge_cases:0", "--status", "passed",
+            "--evidence", "assertion", "x", "--client-id", "seen")
+    assert r.returncode == 0 and "already recorded: result 5" in r.stdout
+
+
+@needs_tools
+@pytest.mark.parametrize("args,said", [
+    (("--status", "passed"), "needs at least one --evidence"),
+    (("--status", "not_run"), "a not_run needs --code and --detail"),
+    (("--status", "passed", "--evidence", "photo", "x"), "evidence kind must be"),
+])
+def test_mark_gap_refuses_before_sending(bot_url, args, said):
+    POSTS.clear()
+    r = _sh(bot_url, "mark-gap.sh", "--run", "235", "--case", "edge_cases:0", *args)
+    assert r.returncode == 1 and said in r.stderr and POSTS == []
+
+
+@needs_tools
+def test_mark_gap_not_run_dry_run_sends_nothing(bot_url):
+    POSTS.clear()
+    r = _sh(bot_url, "mark-gap.sh", "--run", "235", "--case", "edge_cases:0", "--status", "not_run",
+            "--code", "missing_fixture", "--detail", "needs a mixed-case office", "--dry-run")
+    assert r.returncode == 0 and POSTS == []
+    assert json.loads(r.stdout)["not_run"] == {"code": "missing_fixture", "detail": "needs a mixed-case office"}

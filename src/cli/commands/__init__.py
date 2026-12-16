@@ -11,7 +11,8 @@ from .setup_cmd import setup
 from .timings_cmd import timings
 from .uat_android_cmd import uat_android_check
 from .uat_dispatch_cmd import uat_dispatch
+from .uat_gap_cmd import uat_gap_cmd, uat_signoff_cmd
 from .uat_run_cmd import uat_run
 from .watch_cmd import watch
 
-__all__ = ["auto_intake_cmd", "auto_post_status", "config_app", "escaped_bugs", "health", "fetch", "generate", "setup", "timings", "uat_android_check", "uat_dispatch", "uat_run", "watch"]
+__all__ = ["auto_intake_cmd", "auto_post_status", "config_app", "escaped_bugs", "health", "fetch", "generate", "setup", "timings", "uat_android_check", "uat_dispatch", "uat_gap_cmd", "uat_run", "uat_signoff_cmd", "watch"]

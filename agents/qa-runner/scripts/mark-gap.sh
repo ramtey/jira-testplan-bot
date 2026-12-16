@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Record one gap result onto the ticket's automatic UAT run (leg "gap").
+# Use it instead of mark-passed.sh whenever you were started for a run's gap.
+#
+#   mark-gap.sh --run 235 --case edge_cases:0 --status passed \
+#     --evidence screenshot /path/03-sk3268-large-text.png \
+#     --evidence assertion "Title wraps at AX5; no truncation"
+#   mark-gap.sh --run 235 --case happy_path:2 --status not_run \
+#     --code missing_fixture --detail "needs a broker account with a mixed-case office"
+#
+#   --run       the run id from gap-list.sh                       (required)
+#   --case      a TEST case id from gap-list.sh                   (required)
+#   --status    passed | failed | not_run                         (required)
+#   --evidence  <kind> <ref-or-text>, repeatable; kinds: screenshot,
+#               video_ts, http, log, unit_test (a path/ref) or assertion
+#               (text). A pass or failure needs at least one.
+#   --code / --detail   the Not Run code and why (not_run only)
+#   --worker    who tested, shown on the result (default "qa-runner (gap)")
+#   --client-id a stable id so a retry is not recorded twice (default:
+#               run-case-status-evidence hash)
+#   --dry-run   print the JSON, send nothing
+#
+# Exit: 0 recorded (or already recorded); 1 refused (the bot says why: a case
+# the run already covered, one no worker can clear, a run not awaiting review,
+# missing evidence); 4 the bot could not be asked.
+
+BOT_URL="${TEST_PLAN_BOT_URL:-http://localhost:8000}"
+RUN=""; CASE=""; STATUS=""; CODE=""; DETAIL=""; WORKER=""; CLIENT_ID=""; DRY=0
+EVIDENCE='[]'
+
+usage() { sed -n '4,28p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 1; }
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --run)       RUN="${2:-}"; shift 2 ;;
+    --case)      CASE="${2:-}"; shift 2 ;;
+    --status)    STATUS="${2:-}"; shift 2 ;;
+    --code)      CODE="${2:-}"; shift 2 ;;
+    --detail)    DETAIL="${2:-}"; shift 2 ;;
+    --worker)    WORKER="${2:-}"; shift 2 ;;
+    --client-id) CLIENT_ID="${2:-}"; shift 2 ;;
+    --dry-run)   DRY=1; shift ;;
+    --evidence)
+      [[ $# -ge 3 ]] || { echo "Error: --evidence needs <kind> <ref-or-text>" >&2; exit 1; }
+      kind="$2"; val="$3"; shift 3
+      [[ "$kind" =~ ^(screenshot|video_ts|http|log|unit_test|assertion)$ ]] || {
+        echo "Error: evidence kind must be screenshot, video_ts, http, log, unit_test or assertion, got '$kind'" >&2; exit 1; }
+      if [[ "$kind" == "assertion" ]]; then
+        EVIDENCE=$(jq -c --arg k "$kind" --arg v "$val" '. + [{kind: $k, text: $v}]' <<< "$EVIDENCE")
+      else
+        EVIDENCE=$(jq -c --arg k "$kind" --arg v "$val" '. + [{kind: $k, ref: $v}]' <<< "$EVIDENCE")
+      fi ;;
+    -h|--help) usage ;;
+    *) echo "Unknown argument: $1" >&2; usage ;;
+  esac
+done
+
+[[ "$RUN" =~ ^[0-9]+$ ]] || { echo "Error: --run must be a numeric run id" >&2; exit 1; }
+[[ "$CASE" =~ ^[a-z_]+:[0-9]+$ ]] || { echo "Error: --case must be <section>:<index>, as gap-list.sh prints it" >&2; exit 1; }
+[[ "$STATUS" =~ ^(passed|failed|not_run)$ ]] || { echo "Error: --status must be passed, failed or not_run" >&2; exit 1; }
+if [[ "$STATUS" == "not_run" ]]; then
+  [[ -n "$CODE" && -n "$DETAIL" ]] || { echo "Error: a not_run needs --code and --detail" >&2; exit 1; }
+elif [[ "$EVIDENCE" == "[]" ]]; then
+  echo "Error: a $STATUS result needs at least one --evidence" >&2; exit 1
+fi
+if [[ -z "$CLIENT_ID" ]]; then
+  CLIENT_ID="gap-$RUN-$CASE-$STATUS-$(printf '%s%s%s' "$EVIDENCE" "$CODE" "$DETAIL" | shasum -a 256 | cut -c1-16)"
+fi
+
+PAYLOAD=$(jq -cn --arg c "$CASE" --arg s "$STATUS" --argjson e "$EVIDENCE" --arg id "$CLIENT_ID" \
+  --arg w "$WORKER" --arg code "$CODE" --arg detail "$DETAIL" '
+  {case_id: $c, status: $s, evidence: $e, client_id: $id}
+  + (if $w != "" then {worker: $w} else {} end)
+  + (if $s == "not_run" then {not_run: {code: $code, detail: $detail}} else {} end)')
+
+if [[ $DRY -eq 1 ]]; then
+  printf '%s\n' "$PAYLOAD"
+  echo "(dry run — nothing sent)" >&2
+  exit 0
+fi
+
+RESPONSE=$(curl -sS --max-time 30 -w '\n%{http_code}' -X POST "$BOT_URL/uat-runs/$RUN/gap/results" \
+  -H 'Content-Type: application/json' -d "$PAYLOAD" 2>&1) || {
+  echo "UNREACHABLE: cannot reach the Test Plan Bot at $BOT_URL; nothing recorded. Retry the same command." >&2; exit 4; }
+CODE_HTTP=$(printf '%s' "$RESPONSE" | tail -n1)
+BODY=$(printf '%s' "$RESPONSE" | sed '$d')
+
+if [[ "$CODE_HTTP" == "200" ]]; then
+  if [[ "$(printf '%s' "$BODY" | jq -r '.duplicate')" == "true" ]]; then
+    echo "already recorded: result $(printf '%s' "$BODY" | jq -r '.result_id') on run $RUN"
+  else
+    echo "recorded: $CASE $STATUS on run $RUN (result $(printf '%s' "$BODY" | jq -r '.result_id'))"
+  fi
+  exit 0
+fi
+ERR=$(printf '%s' "$BODY" | jq -r '.detail.error? // empty' 2>/dev/null || true)
+if [[ -z "$ERR" && "$CODE_HTTP" == "404" ]]; then
+  echo "UNREACHABLE: $BOT_URL has no gap route; the backend predates it (restart it). Nothing recorded." >&2
+  exit 4
+fi
+echo "REFUSED ($CODE_HTTP ${ERR:-error}): $(printf '%s' "$BODY" | jq -r '.detail.message? // .detail? // .' 2>/dev/null || printf '%s' "$BODY")" >&2
+exit 1

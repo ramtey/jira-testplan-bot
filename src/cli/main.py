@@ -61,6 +61,8 @@ app.command(name="timings")(commands.timings)
 app.command(name="uat-run")(commands.uat_run)
 app.command(name="uat-dispatch")(commands.uat_dispatch)
 app.command(name="uat-android-check")(commands.uat_android_check)
+app.command(name="uat-gap")(commands.uat_gap_cmd)
+app.command(name="uat-signoff")(commands.uat_signoff_cmd)
 app.command(name="escaped-bugs")(commands.escaped_bugs)
 
 

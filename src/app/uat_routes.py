@@ -20,8 +20,8 @@ from .models import TestedBy
 from .repositories import uat_run_repository
 from .config import settings
 from .services import (
-    results_slack, swarm_handoff, qa_router, uat_bug_drafts, uat_dispatch, uat_review, uat_runs, uat_video,
-    walkthrough_audit,
+    results_slack, swarm_handoff, qa_router, uat_bug_drafts, uat_dispatch, uat_gap, uat_review, uat_runs,
+    uat_video, walkthrough_audit,
 )
 from .services.uat_runs import RunRefused
 
@@ -50,6 +50,18 @@ class RunnerResultRequest(BaseModel):
     attempts: int = 1
     started_at: str | None = None
     finished_at: str | None = None
+
+
+class GapResultRequest(RunnerResultRequest):
+    # Who tested it, as shown on the result ("qa-runner (gap)" when unset).
+    worker: str | None = Field(default=None, max_length=80)
+
+
+class SignoffRequest(BaseModel):
+    outcome: str  # pass | fail
+    source: str = Field(default="pass-ticket", max_length=60)
+    notes: str | None = None
+    dry_run: bool = False
 
 
 class LegInfo(BaseModel):
@@ -148,6 +160,50 @@ async def runs_for_ticket(ticket_key: str):
          "finished_at": r.finished_at.isoformat() if r.finished_at else None,
          "tracker_outcome": (r.tracker or {}).get("outcome")}
         for r in runs]}
+
+
+@router.get("/uat-runs/{run_id}/gap")
+async def run_gap(run_id: int):
+    """The cases this run left uncovered; ``worker_case_ids`` is what a gap worker tests."""
+    db = get_db()
+    return await uat_gap.gap(db, await _run(db, run_id))
+
+
+@router.get("/tickets/{ticket_key}/uat-gap")
+async def ticket_gap(ticket_key: str):
+    """The gap of the ticket's run awaiting review (else its newest run)."""
+    db = get_db()
+    run = await uat_gap.run_for_gap(db, ticket_key)
+    if run is None:
+        raise HTTPException(status_code=404, detail={
+            "error": "no_run", "message": f"no UAT run for {ticket_key.upper()}"})
+    return await uat_gap.gap(db, run)
+
+
+@router.post("/uat-runs/{run_id}/gap/results")
+async def record_gap_result(run_id: int, request: GapResultRequest):
+    """A gap worker's result for an uncovered case, written onto this run (leg ``gap``)."""
+    db = get_db()
+    run = await _run(db, run_id)
+    payload = request.model_dump()
+    worker = payload.pop("worker", None)
+    try:
+        return await uat_gap.record_gap_result(db, run, payload=payload, worker=worker)
+    except RunRefused as e:
+        raise _refused(e)
+
+
+@router.post("/tickets/{ticket_key}/uat-runs/signoff")
+async def signoff(ticket_key: str, request: SignoffRequest):
+    """The ticket was passed or failed (pass-ticket): close its run awaiting review
+    as reviewed, without posting. ``dry_run`` writes nothing."""
+    db = get_db()
+    try:
+        return await uat_gap.close_for_signoff(db, ticket_key=ticket_key, outcome=request.outcome,
+                                               source=request.source, notes=request.notes,
+                                               dry_run=request.dry_run)
+    except RunRefused as e:
+        raise _refused(e)
 
 
 @router.get("/tickets/{ticket_key}/deploy-check")

@@ -794,6 +794,32 @@ def _check_evidence(evidence: Any) -> list[dict]:
             and (e.get("ref") or e.get("text"))]
 
 
+def validate_result(payload: dict) -> tuple[str, list[dict], dict | None]:
+    """``(status, evidence, not_run)`` of an agent result, or RunRefused.
+
+    A pass or failure needs evidence; a Not Run needs a known code and a detail.
+    Shared by dispatcher legs and the gap worker (``uat_gap``).
+    """
+    status = payload.get("status")
+    if status not in ("passed", "failed", "not_run"):
+        raise RunRefused("bad_status", "status must be passed, failed or not_run", status=422)
+    evidence = _check_evidence(payload.get("evidence"))
+    not_run = None
+    if status in ("passed", "failed") and not evidence:
+        raise RunRefused("evidence_required",
+                         f"a {status} result needs evidence: at least one item with kind "
+                         f"({', '.join(sorted(EVIDENCE_KINDS))}) and a ref or text", status=422)
+    if status == "not_run":
+        nr = payload.get("not_run") or {}
+        if nr.get("code") not in NOT_RUN_CODES or not (nr.get("detail") or "").strip():
+            raise RunRefused("reason_required",
+                             "a not_run result needs not_run.code (one of "
+                             f"{', '.join(sorted(NOT_RUN_CODES))}) and a non-empty not_run.detail",
+                             status=422)
+        not_run = {"code": nr["code"], "detail": nr["detail"].strip()}
+    return status, evidence, not_run
+
+
 async def record_result(db: AsyncIOMotorDatabase, run: UatRun, *, leg: str, payload: dict) -> dict:
     """Record one runner result on `run`. Idempotent on ``client_id``.
 
@@ -821,23 +847,7 @@ async def record_result(db: AsyncIOMotorDatabase, run: UatRun, *, leg: str, payl
     if route.get("leg") != leg:
         where = route.get("leg") or f"no leg ({(route.get('not_run') or {}).get('code')})"
         raise RunRefused("wrong_leg", f"{case_id} is routed to {where}, not {leg}", status=422)
-    status = payload.get("status")
-    if status not in ("passed", "failed", "not_run"):
-        raise RunRefused("bad_status", "status must be passed, failed or not_run", status=422)
-    evidence = _check_evidence(payload.get("evidence"))
-    not_run = None
-    if status in ("passed", "failed") and not evidence:
-        raise RunRefused("evidence_required",
-                         f"a {status} result needs evidence: at least one item with kind "
-                         f"({', '.join(sorted(EVIDENCE_KINDS))}) and a ref or text", status=422)
-    if status == "not_run":
-        nr = payload.get("not_run") or {}
-        if nr.get("code") not in NOT_RUN_CODES or not (nr.get("detail") or "").strip():
-            raise RunRefused("reason_required",
-                             "a not_run result needs not_run.code (one of "
-                             f"{', '.join(sorted(NOT_RUN_CODES))}) and a non-empty not_run.detail",
-                             status=422)
-        not_run = {"code": nr["code"], "detail": nr["detail"].strip()}
+    status, evidence, not_run = validate_result(payload)
     actor = {"kind": "agent", "name": run.legs[leg].get("agent"), "leg": leg, "run_id": run.id}
     try:
         row = await _record(

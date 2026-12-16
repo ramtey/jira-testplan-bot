@@ -368,6 +368,7 @@ export default function UatReviewPanel({ ticketKey }) {
   let statusChip
   if (view.status === 'running') statusChip = <Chip size="sm" dot dotColor="var(--accent)" pulse>Running</Chip>
   else if (awaiting) statusChip = <Chip size="sm" dot dotColor="var(--warning)" pulse>Awaiting your review</Chip>
+  else if (view.status === 'approved' && tracker.outcome === 'signed_off') statusChip = <Chip size="sm" dot dotColor="var(--success)">Reviewed · signed off via {view.review?.signoff?.source || 'sign-off'}</Chip>
   else if (view.status === 'approved' && tracker.outcome === 'posted') statusChip = <Chip size="sm" dot dotColor="var(--success)">Approved · posted</Chip>
   else if (view.status === 'approved') statusChip = <Chip size="sm" dot dotColor="var(--danger)">Approved · post incomplete</Chip>
   else if (view.status === 'queued') statusChip = <Chip size="sm" dot dotColor="var(--accent)">Queued</Chip>
@@ -525,7 +526,13 @@ export default function UatReviewPanel({ ticketKey }) {
           </div>
         )}
 
-        {view.status === 'approved' && (
+        {view.status === 'approved' && tracker.outcome === 'signed_off' && (
+          <Alert tone="success" title={`Reviewed through ${view.review?.signoff?.source || 'sign-off'}`}>
+            The ticket was {view.review?.signoff?.outcome === 'fail' ? 'failed' : 'passed'} there, and that sign-off
+            wrote the QA note and moved the ticket, so this run posts nothing. Its agent results count.
+          </Alert>
+        )}
+        {view.status === 'approved' && tracker.outcome !== 'signed_off' && (
           tracker.outcome === 'posted' ? (
             <Alert tone="success" title="Posted to Jira">
               Results comment {tracker.comment_updated ? 'updated' : 'written'}

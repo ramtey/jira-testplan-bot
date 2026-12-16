@@ -10,7 +10,7 @@ interactively ("run the tests for KEY-123").
 | `qa-runner.md` | The agent prompt, a template: `{{KEY}}` placeholders hold the team's values |
 | `qa-runner.env.example` | Every key, with placeholder values |
 | `install.sh` | Renders the prompt into `~/.claude/agents/qa-runner.md` and symlinks `scripts/` into `~/.claude/agents/qa-runner/scripts/` |
-| `scripts/` | Plan fetch, progress marking, sign-in, recording and narration helpers |
+| `scripts/` | Plan fetch, gap list and gap marking onto the automatic UAT run (`gap-list.sh`, `mark-gap.sh`), progress marking, sign-in, recording and narration helpers |
 
 ## Set up
 
