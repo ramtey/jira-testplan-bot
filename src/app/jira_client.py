@@ -4639,6 +4639,67 @@ class JiraClient:
                                   "by_account_id": author.get("accountId")}
         return latest
 
+    async def intake_snapshot(self, issue_key: str, status_name: str) -> dict:
+        """Status, assignee and who changed the assignee since the issue last
+        entered `status_name`, from one read (auto-intake, n31).
+
+        Returns ``{"issue_id", "status", "status_category", "assignee_account_id",
+        "assignee_name", "entered_at", "assignee_changes"}``, where
+        ``assignee_changes`` lists ``{"at", "to_account_id", "to_name", "by"}``
+        for each assignee change made after the move into `status_name` (in a
+        later changelog entry than the move itself). Raises the Jira error
+        family when the issue cannot be read, never returns a guess.
+        """
+        url = f"{self.base_url}/rest/api/3/issue/{issue_key}"
+        params = {"fields": "status,assignee", "expand": "changelog"}
+        try:
+            async with retrying_client(timeout=20) as client:
+                r = await client.get(url, headers=self._headers(), params=params)
+        except (httpx.ConnectError, httpx.TimeoutException) as exc:
+            raise JiraConnectionError(f"Failed to reach Jira: {exc}") from exc
+        if r.status_code == 404:
+            raise JiraNotFoundError(f"Issue not found: {issue_key}")
+        if r.status_code == 401:
+            error_message, error_type = self._parse_auth_error(r)
+            raise JiraAuthError(error_message, status_code=401, error_type=error_type)
+        r.raise_for_status()
+        data = r.json()
+        fields = data.get("fields") or {}
+        status = fields.get("status") or {}
+        category = status.get("statusCategory") or {}
+        assignee = fields.get("assignee") or {}
+        histories = sorted(
+            (data.get("changelog") or {}).get("histories") or [],
+            key=lambda h: h.get("created") or "",
+        )
+        wanted = status_name.strip().lower()
+        entered_idx = None
+        for i, history in enumerate(histories):
+            if any(item.get("field") == "status"
+                   and (item.get("toString") or "").strip().lower() == wanted
+                   for item in history.get("items") or []):
+                entered_idx = i
+        changes = []
+        if entered_idx is not None:
+            for history in histories[entered_idx + 1:]:
+                for item in history.get("items") or []:
+                    if item.get("field") == "assignee":
+                        changes.append({
+                            "at": history.get("created"),
+                            "to_account_id": item.get("to"),
+                            "to_name": item.get("toString"),
+                            "by": (history.get("author") or {}).get("displayName"),
+                        })
+        return {
+            "issue_id": data.get("id"),
+            "status": status.get("name"),
+            "status_category": category.get("key") if isinstance(category, dict) else None,
+            "assignee_account_id": assignee.get("accountId"),
+            "assignee_name": assignee.get("displayName"),
+            "entered_at": histories[entered_idx].get("created") if entered_idx is not None else None,
+            "assignee_changes": changes,
+        }
+
     async def get_attachments(self, issue_key: str) -> list[dict]:
         """The issue's attachments as Jira lists them (id, filename, …)."""
         url = f"{self.base_url}/rest/api/3/issue/{issue_key}?fields=attachment"

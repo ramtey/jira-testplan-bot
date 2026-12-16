@@ -12,7 +12,7 @@ from typing_extensions import Annotated
 from ..cli_config import config_manager
 from ...app import watch_schedule
 from ...app.config import settings
-from ...app.services import auto_post, queue_watcher
+from ...app.services import auto_intake, auto_post, queue_watcher
 
 console = Console()
 
@@ -305,6 +305,12 @@ def watch(
                 dry_run=dry_run,
                 max_per_cycle=max_per_sweep,
             )
+            # n31: move ready tickets into testing before the auto-post
+            # sweep reads that status. Off unless WATCH_AUTO_INTAKE_ENABLED;
+            # a dry run previews it either way. Never raises.
+            for line in (await auto_intake.sweep(projects=projects, dry_run=dry_run)).log_lines():
+                if line != f"auto-intake skipped {auto_intake.SKIP_DISABLED}":
+                    print(line)
             posted = await queue_watcher.sweep_auto_post(
                 projects=projects, dry_run=dry_run
             )

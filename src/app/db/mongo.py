@@ -256,6 +256,9 @@ _INDEX_SPEC: dict[str, list[dict[str, Any]]] = {
     "auto_post_events": [
         {"keys": [("at", DESCENDING)], "name": "ix_auto_post_events_at"},
     ],
+    "auto_intake_events": [
+        {"keys": [("at", DESCENDING)], "name": "ix_auto_intake_events_at"},
+    ],
 }
 
 

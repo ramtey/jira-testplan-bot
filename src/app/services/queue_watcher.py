@@ -1533,6 +1533,12 @@ async def watch(
                 on_result(result)
         except Exception:
             logger.exception("watcher: sweep raised; retrying next cycle")
+        from . import auto_intake
+
+        for line in (await auto_intake.sweep(
+                projects=projects or watched_projects(), dry_run=dry_run)).log_lines():
+            if line != f"auto-intake skipped {auto_intake.SKIP_DISABLED}":
+                logger.warning("watcher: %s", line)
         try:
             posted = await sweep_auto_post(projects=projects, dry_run=dry_run)
             if on_auto_post:

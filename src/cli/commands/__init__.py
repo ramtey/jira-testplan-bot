@@ -1,5 +1,6 @@
 """CLI commands."""
 
+from .auto_intake_cmd import auto_intake_cmd
 from .auto_post_cmd import auto_post_status
 from .config_cmd import app as config_app
 from .escaped_bugs_cmd import escaped_bugs
@@ -12,4 +13,4 @@ from .uat_dispatch_cmd import uat_dispatch
 from .uat_run_cmd import uat_run
 from .watch_cmd import watch
 
-__all__ = ["auto_post_status", "config_app", "escaped_bugs", "health", "fetch", "generate", "setup", "timings", "uat_dispatch", "uat_run", "watch"]
+__all__ = ["auto_intake_cmd", "auto_post_status", "config_app", "escaped_bugs", "health", "fetch", "generate", "setup", "timings", "uat_dispatch", "uat_run", "watch"]

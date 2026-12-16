@@ -399,6 +399,23 @@ class Settings(BaseSettings):
     # queue that already had a plan. Same refusals as every other auto-post.
     # UAT runs (UAT_AUTO_QUEUE) still queue only on `auto_post_status`.
     auto_post_on_queue: bool = False
+    # n31 auto-intake: each sweep moves a ticket from `watch_status` (Ready to
+    # Test) to `auto_post_status` (In Testing) and assigns it, once it has a
+    # counted live plan and every PR tagged with its key is merged
+    # (services/auto_intake.py). Off by default: it writes to Jira unattended.
+    # The assignee is a Jira accountId; unset, nothing is moved.
+    watch_auto_intake_enabled: bool = False
+    watch_auto_intake_assignee_account_id: str = ""
+    # At most this many tickets moved per sweep.
+    watch_auto_intake_max_per_cycle: int = 2
+    # No intake while the Mac's 1-minute load is at or above this: every move
+    # queues a UAT run on this machine.
+    watch_auto_intake_max_load: float = 38.0
+    # No intake while this many UAT runs are queued, waiting for a build or
+    # running (the dispatcher runs one at a time). 0: no limit.
+    watch_auto_intake_max_uat_backlog: int = 3
+    # A ticket whose move failed on a Jira error is tried again after this.
+    watch_auto_intake_retry_minutes: int = 30
     # Who a tick in the browser is recorded as. The app has no login, so a
     # person's results name whoever this email belongs to (a `users` row).
     # Unset: results are still recorded as human, with no identity.
