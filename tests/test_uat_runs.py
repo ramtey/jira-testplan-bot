@@ -631,8 +631,7 @@ async def test_the_run_index_is_small_and_each_case_is_read_on_its_own(db, monke
 
 
 def test_unknown_not_run_code_is_named_in_the_refusal():
-    from app.services.uat_runs import RunRefused, validate_result
-    import pytest as _pt
-    with _pt.raises(RunRefused) as e:
+    from src.app.services.uat_runs import RunRefused, validate_result
+    with pytest.raises(RunRefused) as e:
         validate_result({"status": "not_run", "not_run": {"code": "missing_access", "detail": "x"}})
     assert "'missing_access' is not allowed" in str(e.value)
