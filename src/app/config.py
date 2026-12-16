@@ -358,6 +358,17 @@ class Settings(BaseSettings):
     # within this window. Stops a ticket that fails every cycle — a timeout,
     # a malformed description — from burning a call every interval.
     watch_retry_cooldown_hours: int = 6
+    # A failure that says nothing about the ticket — the plan was generated but
+    # the database refused the save (plan_not_persisted), or Mongo was
+    # unreachable — retries after this many minutes instead of the full
+    # cooldown above. SK-3462 (2026-12-16) sat 6 h behind an Atlas transaction
+    # abort. 0 treats those failures like any other.
+    watch_transient_retry_minutes: int = 15
+    # Short-backoff retries allowed inside one cooldown window. Once that many
+    # retries have also failed, the full cooldown applies anyway, so a save
+    # that fails every time (a code bug, not the cluster) costs at most
+    # 1 + this many generations per window instead of one every sweep.
+    watch_transient_max_retries: int = 2
     # One plan for related tickets (src/app/services/related_tickets.py). The
     # sweep groups the queue's unplanned tickets that share a PR, a source
     # branch, a Jira issue link or a (non-epic) parent, whatever epic each sits

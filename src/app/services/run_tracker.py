@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from collections.abc import Iterable
@@ -196,15 +197,26 @@ async def complete_with_plan(
                 previous_plan_id = prior.id
                 version = (prior.version or 1) + 1
 
-        plan = await plan_repository.save_with_cases(
-            db,
-            run_id=ctx.run_id,
-            format=plan_format,
-            body=plan_body,
-            cases=cases,
-            previous_plan_id=previous_plan_id,
-            version=version,
+        cases = list(cases)  # read twice if the first save is retried
+        save = dict(
+            run_id=ctx.run_id, format=plan_format, body=plan_body, cases=cases,
+            previous_plan_id=previous_plan_id, version=version,
         )
+        try:
+            plan = await plan_repository.save_with_cases(db, **save)
+        except Exception as exc:
+            # The plan is already paid for. A transaction the server labels
+            # TransientTransactionError was aborted whole, so one more try
+            # cannot double-write: SK-3462's run 1504 lost a $6.42 plan to an
+            # Atlas "cluster data placement change" abort on the only attempt.
+            if not _retryable_save_error(exc):
+                raise
+            logger.warning(
+                "run_tracker: plan save for run %s aborted (%s: %s); retrying once",
+                ctx.run_id, type(exc).__name__, exc,
+            )
+            await asyncio.sleep(SAVE_RETRY_DELAY_SECONDS)
+            plan = await plan_repository.save_with_cases(db, **save)
         return {"plan_id": plan.id, "version": plan.version}
     except Exception as exc:
         logger.exception("run_tracker.complete_with_plan failed")
@@ -225,6 +237,18 @@ async def complete_with_plan(
         except Exception:
             logger.exception("run_tracker.complete_with_plan: could not mark run %s failed", ctx.run_id)
         return None
+
+
+SAVE_RETRY_DELAY_SECONDS = 2.0
+
+
+def _retryable_save_error(exc: BaseException) -> bool:
+    """Only an error the server says aborted the whole transaction. A
+    connection drop at commit can leave the outcome unknown
+    (UnknownTransactionCommitResult), and retrying that could save twice."""
+    from pymongo.errors import PyMongoError
+
+    return isinstance(exc, PyMongoError) and exc.has_error_label("TransientTransactionError")
 
 
 async def complete(

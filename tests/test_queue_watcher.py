@@ -428,8 +428,8 @@ def test_explicit_watch_projects_win(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def _patch_screen_db(*, has_plan: bool, last_attempt, hold=None):
-    """Patch the three repository reads _screen makes, plus the db handle."""
+def _patch_screen_db(*, has_plan: bool, last_attempt, hold=None, recent=()):
+    """Patch the repository reads _screen makes, plus the db handle."""
     return [
         patch.object(queue_watcher, "get_db", noop_get_db),
         patch.object(
@@ -446,6 +446,11 @@ def _patch_screen_db(*, has_plan: bool, last_attempt, hold=None):
             queue_watcher.plan_repository,
             "find_last_test_plan_attempt_at",
             AsyncMock(return_value=last_attempt),
+        ),
+        patch.object(
+            queue_watcher.plan_repository,
+            "find_test_plan_attempts_since",
+            AsyncMock(return_value=list(recent)),
         ),
     ]
 
@@ -526,6 +531,112 @@ async def test_screen_cooldown_can_be_disabled(monkeypatch):
         p.start()
     try:
         assert await queue_watcher._screen("SK-1") is None
+    finally:
+        patch.stopall()
+
+
+def _attempt(minutes_ago: float, *, status="error", error_code=None):
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        created_at=datetime.now(timezone.utc) - timedelta(minutes=minutes_ago),
+        status=status, error_code=error_code,
+    )
+
+
+async def _screen_with(monkeypatch, *attempts):
+    monkeypatch.setattr(settings, "watch_retry_cooldown_hours", 6, raising=False)
+    monkeypatch.setattr(settings, "watch_transient_retry_minutes", 15, raising=False)
+    monkeypatch.setattr(settings, "watch_transient_max_retries", 2, raising=False)
+    for p in _patch_screen_db(
+        has_plan=False, last_attempt=attempts[0].created_at, recent=attempts,
+    ):
+        p.start()
+    try:
+        return await queue_watcher._screen("SK-1")
+    finally:
+        patch.stopall()
+
+
+@pytest.mark.asyncio
+async def test_screen_retries_a_plan_the_database_refused_after_the_short_backoff(monkeypatch):
+    """SK-3462's run 1504: a $6.42 plan lost to an aborted Atlas transaction,
+    then 6 h of recent_attempt skips. The plan was fine; the save wasn't."""
+    assert await _screen_with(
+        monkeypatch, _attempt(20, error_code="plan_not_persisted"),
+    ) is None
+
+
+@pytest.mark.asyncio
+async def test_screen_waits_out_the_short_backoff_first(monkeypatch):
+    assert await _screen_with(
+        monkeypatch, _attempt(5, error_code="plan_not_persisted"),
+    ) == queue_watcher.SKIP_COOLDOWN
+
+
+@pytest.mark.asyncio
+async def test_screen_retries_after_an_unreachable_database(monkeypatch):
+    code = "ServerSelectionTimeoutError: cluster0.example.net:27017: timed out"
+    assert await _screen_with(monkeypatch, _attempt(20, error_code=code)) is None
+
+
+@pytest.mark.asyncio
+async def test_screen_keeps_the_full_cooldown_for_a_real_generation_failure(monkeypatch):
+    for code in ("LLMError: overloaded", "TimeoutError: ", "KeyError: 'cases' (at x.py:1 in f)"):
+        assert await _screen_with(
+            monkeypatch, _attempt(20, error_code=code),
+        ) == queue_watcher.SKIP_COOLDOWN, code
+
+
+@pytest.mark.asyncio
+async def test_screen_keeps_the_full_cooldown_for_skipped_and_running_attempts(monkeypatch):
+    """A no-source skip and a run still in flight (status ok, no plan yet)
+    are not database failures either."""
+    assert await _screen_with(
+        monkeypatch, _attempt(20, status="skipped", error_code="no_source"),
+    ) == queue_watcher.SKIP_COOLDOWN
+    assert await _screen_with(monkeypatch, _attempt(20, status="ok")) == queue_watcher.SKIP_COOLDOWN
+
+
+@pytest.mark.asyncio
+async def test_screen_a_real_failure_in_the_window_still_counts(monkeypatch):
+    """The newest attempt was transient, but an earlier one in the same window
+    was a real failure, which started the cooldown on its own."""
+    assert await _screen_with(
+        monkeypatch,
+        _attempt(20, error_code="plan_not_persisted"),
+        _attempt(90, error_code="LLMError: overloaded"),
+    ) == queue_watcher.SKIP_COOLDOWN
+
+
+@pytest.mark.asyncio
+async def test_screen_caps_transient_retries_per_window(monkeypatch):
+    """A save that fails every time is a bug, not the cluster: after the retry
+    budget the full cooldown applies, so it can't cost a plan every sweep."""
+    assert await _screen_with(
+        monkeypatch,
+        _attempt(20, error_code="plan_not_persisted"),
+        _attempt(60, error_code="plan_not_persisted"),
+    ) is None
+    assert await _screen_with(
+        monkeypatch,
+        _attempt(20, error_code="plan_not_persisted"),
+        _attempt(60, error_code="plan_not_persisted"),
+        _attempt(100, error_code="plan_not_persisted"),
+    ) == queue_watcher.SKIP_COOLDOWN
+
+
+@pytest.mark.asyncio
+async def test_screen_short_backoff_can_be_disabled(monkeypatch):
+    monkeypatch.setattr(settings, "watch_transient_retry_minutes", 0, raising=False)
+    for p in _patch_screen_db(
+        has_plan=False, last_attempt=_attempt(20).created_at,
+        recent=[_attempt(20, error_code="plan_not_persisted")],
+    ):
+        p.start()
+    try:
+        assert await queue_watcher._screen("SK-1") == queue_watcher.SKIP_COOLDOWN
     finally:
         patch.stopall()
 

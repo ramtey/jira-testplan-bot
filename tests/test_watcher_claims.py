@@ -209,6 +209,114 @@ async def test_failed_generation_is_cooled_down_even_without_a_run(watchers, tra
     generation.assert_awaited_once()
 
 
+async def _age(db, minutes):
+    """Move every run and lease back in time, as if `minutes` had passed."""
+    async for doc in db.runs.find({}):
+        await db.runs.update_one(
+            {"_id": doc["_id"]},
+            {"$set": {"created_at": doc["created_at"] - timedelta(minutes=minutes)}},
+        )
+    async for doc in db[queue_watcher.PLAN_CLAIMS].find({}):
+        await db[queue_watcher.PLAN_CLAIMS].update_one(
+            {"_id": doc["_id"]},
+            {"$set": {"expires_at": doc["expires_at"] - timedelta(minutes=minutes)}},
+        )
+
+
+def _failing_generation(db, *, error_code, plan=None, error=None):
+    """Generation that records its run the way plan_service does, then
+    returns `plan` or raises `error`."""
+    count = 0
+
+    async def generate(*_args, **_kwargs):
+        nonlocal count
+        count += 1
+        await db.runs.insert_one(Run(
+            id=100 + count, user_id=1, run_type=RunType.test_plan,
+            status=RunStatus.error, error_code=error_code, ticket_keys=[KEY],
+            model="stub", llm_provider="stub",
+        ).to_doc())
+        if error is not None:
+            raise error
+        return plan
+
+    return AsyncMock(side_effect=generate)
+
+
+async def test_a_plan_the_database_refused_is_retried_after_minutes_not_hours(
+    watchers, tracker, monkeypatch,
+):
+    """SK-3462 (2026-12-16): run 1504 generated a full plan, the Atlas save
+    aborted, and the ticket sat behind a 6 h cooldown it never earned."""
+    db, other_db, active_db = watchers
+    monkeypatch.setattr(settings, "watch_transient_retry_minutes", 15)
+    monkeypatch.setattr(settings, "watch_transient_max_retries", 2)
+    generation = _failing_generation(db, error_code="plan_not_persisted", plan={
+        "not_persisted": True,
+        "persistence_error": "OperationFailure: Transaction aborted",
+    })
+    monkeypatch.setattr(queue_watcher.plan_service, "generate_single", generation)
+
+    result = await _sweep_as(db, active_db)
+    assert [o.reason for o in result.failed] == ["persist_failed"]
+    lease = await db[queue_watcher.PLAN_CLAIMS].find_one({"_id": KEY})
+    assert lease["expires_at"] - utcnow() <= timedelta(minutes=15)
+
+    result = await _sweep_as(other_db, active_db)
+    assert [o.reason for o in result.skipped] == [queue_watcher.SKIP_COOLDOWN]
+
+    await _age(db, 16)
+    result = await _sweep_as(other_db, active_db)
+    assert [o.reason for o in result.failed] == ["persist_failed"]
+    assert generation.await_count == 2
+
+    # Two retries is the budget: the third failure in the window gets the
+    # full cooldown, so a save that always fails costs 3 plans per 6 h, not 24.
+    await _age(db, 16)
+    result = await _sweep_as(db, active_db)
+    assert [o.reason for o in result.failed] == ["persist_failed"]
+    await _age(db, 16)
+    result = await _sweep_as(other_db, active_db)
+    assert [o.reason for o in result.skipped] == [queue_watcher.SKIP_COOLDOWN]
+    assert generation.await_count == 3
+
+
+async def test_an_unreachable_database_mid_generation_is_retried_soon(
+    watchers, tracker, monkeypatch,
+):
+    from pymongo.errors import ServerSelectionTimeoutError
+
+    db, other_db, active_db = watchers
+    monkeypatch.setattr(settings, "watch_transient_retry_minutes", 15)
+    generation = _failing_generation(
+        db, error_code="ServerSelectionTimeoutError: timed out",
+        error=ServerSelectionTimeoutError("timed out"),
+    )
+    monkeypatch.setattr(queue_watcher.plan_service, "generate_single", generation)
+    result = await _sweep_as(db, active_db)
+    assert [o.reason for o in result.failed] == ["db_unavailable"]
+    await _age(db, 16)
+    await _sweep_as(other_db, active_db)
+    assert generation.await_count == 2
+
+
+async def test_a_real_generation_failure_keeps_the_full_cooldown(watchers, tracker, monkeypatch):
+    db, other_db, active_db = watchers
+    monkeypatch.setattr(settings, "watch_transient_retry_minutes", 15)
+    generation = _failing_generation(
+        db, error_code="LLMError: overloaded", error=RuntimeError("LLMError: overloaded"),
+    )
+    monkeypatch.setattr(queue_watcher.plan_service, "generate_single", generation)
+    result = await _sweep_as(db, active_db)
+    assert [o.reason for o in result.failed] == ["generate_failed"]
+    lease = await db[queue_watcher.PLAN_CLAIMS].find_one({"_id": KEY})
+    assert lease["expires_at"] - utcnow() > timedelta(hours=5)
+    await _age(db, 60)
+    result = await _sweep_as(other_db, active_db)
+    assert [o.reason for o in result.skipped] == [queue_watcher.SKIP_COOLDOWN]
+    generation.assert_awaited_once()
+
+
 async def test_stale_screen_is_rechecked_under_the_lease(watchers, tracker, monkeypatch):
     db, other_db, active_db = watchers
 

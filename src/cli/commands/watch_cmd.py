@@ -37,6 +37,8 @@ _REASON_LABEL = {
     "dry_run": "would generate",
     "fetch_failed": "Jira fetch failed",
     "generate_failed": "generation failed",
+    "db_unavailable": "database unavailable, retrying soon",
+    "persist_failed": "plan generated but not saved, retrying soon",
 }
 
 

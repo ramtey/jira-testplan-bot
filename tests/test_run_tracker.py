@@ -121,3 +121,76 @@ async def test_a_plan_save_that_fails_marks_the_run_failed():
     mark_failed.assert_awaited_once()
     assert mark_failed.await_args.kwargs["run"] is run
     assert mark_failed.await_args.kwargs["error_code"] == "plan_not_persisted"
+
+
+def _aborted(msg="Transaction aborted: cluster data placement change"):
+    from pymongo.errors import OperationFailure
+
+    return OperationFailure(msg, code=251, details={
+        "errmsg": msg, "errorLabels": ["TransientTransactionError"],
+    })
+
+
+async def _complete_with_save(monkeypatch, save):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr(run_tracker, "SAVE_RETRY_DELAY_SECONDS", 0)
+    run = SimpleNamespace(ticket_keys=["SK-1", "SK-2"])
+    ctx = run_tracker.RunContext(run_id=42)
+    mark_failed = AsyncMock()
+    with patch.object(run_tracker, "get_db", return_value=object()), \
+         patch.object(run_tracker.crud, "get_by_id", AsyncMock(return_value=run)), \
+         patch.object(run_tracker.run_repository, "mark_completed", AsyncMock()), \
+         patch.object(run_tracker.run_repository, "mark_failed", mark_failed), \
+         patch.object(run_tracker.plan_repository, "save_with_cases", save):
+        saved = await run_tracker.complete_with_plan(
+            ctx, plan_body="{}", plan_format=PlanFormat.json,
+            cases=iter([("t", "b", None)]),
+        )
+    return saved, ctx, mark_failed
+
+
+@pytest.mark.asyncio
+async def test_an_aborted_plan_save_is_retried_once(monkeypatch):
+    """SK-3462's run 1504 lost a paid plan to one Atlas transaction abort. The
+    server labels it TransientTransactionError: nothing was written, so a
+    second try is safe and keeps the plan."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    save = AsyncMock(side_effect=[_aborted(), SimpleNamespace(id=9, version=1)])
+    saved, ctx, mark_failed = await _complete_with_save(monkeypatch, save)
+    assert saved == {"plan_id": 9, "version": 1}
+    assert ctx.failure is None
+    mark_failed.assert_not_awaited()
+    assert save.await_count == 2
+    # The cases iterable is read on both tries, not exhausted by the first.
+    assert save.await_args_list[1].kwargs["cases"] == [("t", "b", None)]
+
+
+@pytest.mark.asyncio
+async def test_a_save_aborted_twice_is_recorded_as_not_persisted(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    save = AsyncMock(side_effect=[_aborted(), _aborted("again")])
+    saved, ctx, mark_failed = await _complete_with_save(monkeypatch, save)
+    assert saved is None
+    assert "again" in ctx.failure
+    assert save.await_count == 2
+    assert mark_failed.await_args.kwargs["error_code"] == "plan_not_persisted"
+
+
+@pytest.mark.asyncio
+async def test_a_save_error_without_the_transient_label_is_not_retried(monkeypatch):
+    """No label means the server didn't promise the write was rolled back (or
+    it isn't a transaction error at all), so a retry could save twice."""
+    from unittest.mock import AsyncMock
+    from pymongo.errors import AutoReconnect, OperationFailure
+
+    for error in (OperationFailure("Document failed validation", code=121), AutoReconnect("reset")):
+        save = AsyncMock(side_effect=error)
+        saved, ctx, mark_failed = await _complete_with_save(monkeypatch, save)
+        assert saved is None
+        assert save.await_count == 1
+        assert mark_failed.await_args.kwargs["error_code"] == "plan_not_persisted"

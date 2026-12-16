@@ -33,6 +33,10 @@ conservative and each guard is separately configurable:
 * ``watch_retry_cooldown_hours`` — a ticket that fails every cycle (a
   timeout, a description the model chokes on) would otherwise burn a call
   every interval forever.
+  A failure that was the database's rather than the ticket's (the plan was
+  generated but not saved, Mongo unreachable) waits only
+  ``watch_transient_retry_minutes``, up to ``watch_transient_max_retries``
+  times per window.
 * ``watch_max_per_cycle`` — bounds the damage when a sprint's worth of
   tickets moves to Ready to Test at once.
 
@@ -212,9 +216,65 @@ async def _screen(ticket_key: str) -> str | None:
         if last_attempt.tzinfo is None:
             last_attempt = last_attempt.replace(tzinfo=timezone.utc)
         cooldown = timedelta(hours=settings.watch_retry_cooldown_hours)
-        if datetime.now(timezone.utc) - last_attempt < cooldown:
-            return SKIP_COOLDOWN
+        now = datetime.now(timezone.utc)
+        if now - last_attempt < cooldown:
+            recent = await plan_repository.find_test_plan_attempts_since(
+                db, ticket_key=ticket_key, since=now - cooldown,
+                limit=settings.watch_transient_max_retries + 1,
+            )
+            if not _transient_retry_due(recent, now=now):
+                return SKIP_COOLDOWN
     return None
+
+
+# Failures that say nothing about the ticket: the database, not the plan.
+# ``plan_not_persisted`` is run_tracker's code for a plan generated and paid
+# for but refused at save (SK-3462's run 1504, an Atlas transaction aborted by
+# a "cluster data placement change"). The rest are pymongo's connection-level
+# errors as plan_service._error_code records them ("<Type>: <message>").
+TRANSIENT_ERROR_CODES = frozenset({"plan_not_persisted"})
+TRANSIENT_ERROR_PREFIXES = (
+    "ServerSelectionTimeoutError", "AutoReconnect", "NetworkTimeout",
+    "ConnectionFailure", "NotPrimaryError", "WaitQueueTimeoutError",
+)
+# The watcher's own outcome reasons for the same two cases.
+TRANSIENT_FAIL_REASONS = frozenset({"persist_failed", "db_unavailable"})
+
+
+def _is_transient_run(run) -> bool:
+    status = getattr(run.status, "value", run.status)
+    code = run.error_code or ""
+    return status == "error" and (
+        code in TRANSIENT_ERROR_CODES or code.startswith(TRANSIENT_ERROR_PREFIXES)
+    )
+
+
+def _is_transient_db_error(exc: BaseException) -> bool:
+    """A pymongo error that is the cluster's fault, not the plan's."""
+    from pymongo.errors import ConnectionFailure, PyMongoError
+
+    if isinstance(exc, ConnectionFailure):
+        return True
+    return isinstance(exc, PyMongoError) and exc.has_error_label("TransientTransactionError")
+
+
+def _transient_retry_due(recent: list, *, now: datetime) -> bool:
+    """Whether every attempt inside the cooldown window failed for a transient
+    reason, there are no more of them than the retry budget, and the newest is
+    older than the short backoff. Anything else keeps the full cooldown: a real
+    failure, a success, a run still going, or an empty read (the cooldown read
+    and this one disagree, so stay conservative)."""
+    backoff = settings.watch_transient_retry_minutes
+    if not recent or backoff <= 0:
+        return False
+    if len(recent) > settings.watch_transient_max_retries:
+        return False
+    if not all(_is_transient_run(r) for r in recent):
+        return False
+    newest = recent[0].created_at
+    if newest.tzinfo is None:
+        newest = newest.replace(tzinfo=timezone.utc)
+    return now - newest >= timedelta(minutes=backoff)
 
 
 async def _dispatch_bug_lens(payload: dict, serialized: dict) -> None:
@@ -510,14 +570,24 @@ async def _plan_group(
         logger.exception("watcher: could not %s plan for %s",
                          "generate" if started else "claim", keys)
         reason = "generate_failed" if started else "claim_failed"
+        if started and _is_transient_db_error(exc):
+            reason = "db_unavailable"
         detail = f"{type(exc).__name__}: {exc}"
         for c in members:
             result.outcomes.append(TicketOutcome(c.key, "failed", reason, detail))
         return False
     finally:
         cooldown = 0.0
-        if started and any(o.action == "failed" for o in result.outcomes[outcome_start:]):
+        failed = [o for o in result.outcomes[outcome_start:] if o.action == "failed"]
+        if started and failed:
             cooldown = settings.watch_retry_cooldown_hours
+            # A save the database refused, or a database that wasn't there,
+            # says nothing about the ticket. The screen's run history still
+            # caps how often this can happen per window.
+            if settings.watch_transient_retry_minutes > 0 and all(
+                o.reason in TRANSIENT_FAIL_REASONS for o in failed
+            ):
+                cooldown = settings.watch_transient_retry_minutes / 60
         if timed_out and started:
             cooldown = max(cooldown, (PLAN_LEASE_SECONDS - PLAN_WORK_TIMEOUT_SECONDS) / 3600)
         for key in () if keep_lease else held:
@@ -559,9 +629,8 @@ async def _generate_one(
         )
         return False
     except Exception as e:
-        result.outcomes.append(
-            TicketOutcome(ticket_key, "failed", "generate_failed", str(e))
-        )
+        reason = "db_unavailable" if _is_transient_db_error(e) else "generate_failed"
+        result.outcomes.append(TicketOutcome(ticket_key, "failed", reason, str(e)))
         logger.exception("watcher: generation failed for %s", ticket_key)
         return False
 
@@ -628,9 +697,10 @@ async def _generate_group(
             result.outcomes.append(TicketOutcome(c.key, "skipped", SKIP_NON_TESTABLE, str(e)))
         return False
     except Exception as e:
+        reason = "db_unavailable" if _is_transient_db_error(e) else "generate_failed"
         for c in members:
             result.outcomes.append(
-                TicketOutcome(c.key, "failed", "generate_failed", f"{together}: {e}")
+                TicketOutcome(c.key, "failed", reason, f"{together}: {e}")
             )
         logger.exception("watcher: group generation failed for %s", keys)
         return False

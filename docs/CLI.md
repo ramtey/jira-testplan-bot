@@ -102,6 +102,8 @@ separately configurable (all via env):
 | `WATCH_MAX_PER_CYCLE` | `5` | Cap on plans per sweep — bounds a surprise when a sprint's worth of tickets moves at once |
 | `WATCH_REQUIRE_MERGED_PR` | `true` | Require at least one **merged** PR. Merge state, not just existence — a plan written against an open PR describes code that is still changing, and the watcher never regenerates, so that plan would outlive the code it came from |
 | `WATCH_RETRY_COOLDOWN_HOURS` | `6` | Don't re-attempt a ticket attempted this recently, so one that fails every cycle doesn't burn a call every interval |
+| `WATCH_TRANSIENT_RETRY_MINUTES` | `15` | A database failure (plan generated but not saved, Mongo unreachable) retries after this many minutes instead of the full cooldown. 0 = full cooldown |
+| `WATCH_TRANSIENT_MAX_RETRIES` | `2` | Short-backoff retries allowed inside one cooldown window; after that the full cooldown applies |
 | `WATCH_GROUP_RELATED` | `true` | Plan related tickets together: one multi-ticket plan, one Jira post, one UAT run (see below) |
 | `WATCH_GROUP_SIGNALS` | `shared_pr,shared_branch,issue_link,parent_child` | What makes two queued tickets related. Epic membership and overlapping files are deliberately not signals |
 | `WATCH_GROUP_MAX_TICKETS` | `6` | A related component bigger than this is not merged; each ticket is planned alone |
@@ -149,7 +151,8 @@ Mongo lease per ticket (`watcher_plan_claims`, 65 min; the work itself is
 capped at 60) and repeats the DB dedupe under it, so the second watcher skips
 the ticket as `plan_in_progress`, or `already_has_plan` once the first has
 saved. A failed generation leaves the lease ownerless as a retry deadline
-(`WATCH_RETRY_COOLDOWN_HOURS`); a crashed worker's lease is reclaimed when
+(`WATCH_RETRY_COOLDOWN_HOURS`, or `WATCH_TRANSIENT_RETRY_MINUTES` when the
+failure was the database's, not the ticket's); a crashed worker's lease is reclaimed when
 it expires. Auto-posting and UAT queueing take their own leases around their
 writes, and Bug Lens dispatch is a one-time claim on `jira_tickets`.
 Proved with two OS processes sweeping the same five tickets against one

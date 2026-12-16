@@ -405,6 +405,32 @@ async def find_last_test_plan_attempt_at(
     return run.created_at if run else None
 
 
+async def find_test_plan_attempts_since(
+    db: AsyncIOMotorDatabase,
+    *,
+    ticket_key: str,
+    since: datetime,
+    limit: int = 10,
+) -> list[Run]:
+    """Test-plan runs for `ticket_key` created at or after `since`, newest first.
+
+    The watcher reads these to tell a transient save failure (SK-3462's run
+    1504: a paid plan lost to an aborted Atlas transaction) from a real
+    generation failure, so only the latter starts the full retry cooldown.
+    """
+    return await crud.find_many(
+        db,
+        Run,
+        {
+            "ticket_keys": ticket_key,
+            "run_type": {"$in": [t.value for t in _TEST_PLAN_RUN_TYPES]},
+            "created_at": {"$gte": since},
+        },
+        sort=[("created_at", DESCENDING)],
+        limit=limit,
+    )
+
+
 async def has_successful_test_plan(
     db: AsyncIOMotorDatabase,
     *,
