@@ -33,6 +33,9 @@ NOT_RUN_CODES = frozenset({
     "deferred_to_ci", "not_independently_verified", "not_automatable",
     "dropped_time_cap", "permission_denied", "run_cancelled", "run_aborted",
     "plan_changed", "waiting_for_build", "no_runner_profile", "pr_not_merged",
+    # A backend effect that could not be checked (no log access, Grafana down,
+    # no stream in the window): never a pass, never a failure (backend_check.py).
+    "backend_unchecked",
 })
 
 

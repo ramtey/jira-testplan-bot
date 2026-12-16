@@ -33,7 +33,7 @@ from ..db.models.case_result import CaseResult
 from ..db.models.uat_run import UatRun
 from ..repositories import case_result_repository, uat_run_repository
 from .uat_runs import (
-    RunRefused, _record, _skips, counts, latest_by_case, run_view, validate_result,
+    RunRefused, _record, _skips, check_backend_evidence, counts, latest_by_case, run_view, validate_result,
 )
 
 logger = logging.getLogger(__name__)
@@ -169,6 +169,7 @@ async def record_gap_result(db: AsyncIOMotorDatabase, run: UatRun, *, payload: d
                          f"{case_id} is Not Run {entry['code']}: {entry['why_not']}",
                          worker_case_ids=current["worker_case_ids"])
     status, evidence, not_run = validate_result(payload)
+    await check_backend_evidence(db, run, case_id, status, evidence)
     name = (worker or "").strip() or DEFAULT_WORKER
     actor = {"kind": "agent", "name": name, "leg": GAP_LEG, "run_id": run.id}
     try:

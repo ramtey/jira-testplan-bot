@@ -38,6 +38,7 @@ from typing import Any
 
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
+from .. import backend_check
 from ..build_targets import build_targets, targets_for_case
 from ..config import settings
 from ..db.base import utcnow
@@ -57,7 +58,8 @@ QUEUE_CLAIMS = "uat_queue_claims"
 QUEUE_LEASE_SECONDS = 180
 QUEUE_WORK_TIMEOUT_SECONDS = 120
 
-EVIDENCE_KINDS = frozenset({"assertion", "screenshot", "video_ts", "unit_test", "http", "log"})
+EVIDENCE_KINDS = frozenset({"assertion", "screenshot", "video_ts", "unit_test", "http", "log",
+                            backend_check.EVIDENCE_KIND})
 
 
 class RunRefused(Exception):
@@ -848,6 +850,7 @@ async def record_result(db: AsyncIOMotorDatabase, run: UatRun, *, leg: str, payl
         where = route.get("leg") or f"no leg ({(route.get('not_run') or {}).get('code')})"
         raise RunRefused("wrong_leg", f"{case_id} is routed to {where}, not {leg}", status=422)
     status, evidence, not_run = validate_result(payload)
+    await check_backend_evidence(db, run, case_id, status, evidence)
     actor = {"kind": "agent", "name": run.legs[leg].get("agent"), "leg": leg, "run_id": run.id}
     try:
         row = await _record(
@@ -865,6 +868,37 @@ async def record_result(db: AsyncIOMotorDatabase, run: UatRun, *, leg: str, payl
             return {"recorded": False, "duplicate": True, "result_id": dup.id if dup else None}
         raise
     return {"recorded": True, "duplicate": False, "result_id": row.id}
+
+
+async def _plan_cases(db, run: UatRun) -> dict[str, dict]:
+    found = await plan_repository.get_plan_with_cases(db, plan_id=run.plan_id)
+    body = None
+    if found is not None:
+        try:
+            body = json.loads(found[0].body) if found[0].body else None
+        except (ValueError, TypeError):
+            body = None
+    return {c["id"]: c for c in progress_key_service.cases_by_id(body)}
+
+
+def _backend_hint(case: dict | None, route: dict, run: UatRun) -> dict | None:
+    return backend_check.derive_backend_check((case or {}).get("case"), repos=route.get("repos") or [],
+                                              builds=run.builds)
+
+
+async def case_backend_check(db, run: UatRun, case_id: str) -> dict | None:
+    """The backend-check hint the run view gives ``case_id``, or None."""
+    return _backend_hint((await _plan_cases(db, run)).get(case_id), run.routing.get(case_id) or {}, run)
+
+
+async def check_backend_evidence(db, run: UatRun, case_id: str, status: str, evidence: list[dict]) -> None:
+    """RunRefused when a result's backend evidence cannot carry its status: a
+    backend effect is not passed on the screen alone, and a check that could
+    not be made is neither a pass nor a failure (backend_check.gate)."""
+    hint = await case_backend_check(db, run, case_id) if status == "passed" else None
+    why = backend_check.gate(status, evidence, hint)
+    if why:
+        raise RunRefused("backend_check", why, status=422, backend_check=hint)
 
 
 def latest_by_case(results: list[CaseResult]) -> dict[str, CaseResult]:
@@ -972,6 +1006,8 @@ async def run_view(db: AsyncIOMotorDatabase, run: UatRun, *, leg: str | None = N
             "repos": route.get("repos") or [],
             "builds": [builds[r] for r in route.get("repos") or [] if r in builds],
             "case": c.get("case"),
+            # A backend effect to confirm from logs (backend_check.py), or None.
+            "backend_check": _backend_hint(c, route, run),
             "routed_not_run": route.get("not_run"),
             "skipped": skipped.get(cid),
             # The router skipped it, and the pass it skipped for was withdrawn.

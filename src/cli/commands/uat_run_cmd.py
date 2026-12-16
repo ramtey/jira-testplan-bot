@@ -125,6 +125,15 @@ def build_prompt(run: dict, leg: str, profile: dict) -> str:
         lines.append(f"sim_settings: use the {MCP_NAME} sim_settings tool for Dynamic Type, Increase Contrast "
                      "and light/dark (never Bash `xcrun simctl ui`); assert on the values it reads back, and "
                      "call it with reset: true after the last case that changed one.")
+    logs, _, logs_why = backend_logs(profile)
+    if logs:
+        lines.append(f"backend_logs: {logs} (non-production Loki, read-only). For a case whose get_case has "
+                     f"backend_check, run it, then query_loki_logs with the hint's logql and liveness_logql "
+                     f"over the window you ran it in, and call record_backend_check. Never pass such a case "
+                     f"without a confirmed check.")
+    else:
+        lines.append(f"backend_logs: none ({logs_why}). A case whose get_case has backend_check is not_run "
+                     f"backend_unchecked with that reason (call record_backend_check with error), never passed.")
     for login in _logins(profile):
         account = login_account(login["label"]) or "account unknown"
         if login["surface"] == "web":
@@ -478,6 +487,48 @@ def _inherited_server(name: str, cwd: str) -> dict | None:
     return None
 
 
+# Backend checks (src/app/backend_check.py): the runner reads non-production
+# Loki logs through the user's Grafana MCP server, with these tools only.
+BACKEND_LOG_TOOLS = ("query_loki_logs", "list_loki_label_values")
+
+
+def _grafana_url(spec: dict) -> str:
+    headers = spec.get("headers") or {}
+    for k, v in headers.items():
+        if str(k).lower() == "x-grafana-url":
+            return str(v).rstrip("/").lower()
+    env = spec.get("env") or {}
+    return str(env.get("GRAFANA_URL") or "").rstrip("/").lower()
+
+
+def backend_logs(profile: dict) -> tuple[str | None, dict | None, str]:
+    """(server name, its config, why there is none) for the leg's log reads.
+
+    Handed over only when UAT_BACKEND_LOGS_MCP names a server in the user's
+    Claude config whose Grafana URL is UAT_BACKEND_LOGS_GRAFANA_URL, so a
+    server pointing at production Grafana is never given to a runner. A
+    profile may opt out with "backend_logs": false.
+    """
+    name = (settings.uat_backend_logs_mcp or "").strip()
+    want = (settings.uat_backend_logs_grafana_url or "").strip().rstrip("/").lower()
+    if profile.get("backend_logs") is False:
+        return None, None, "this runner profile turns backend log checks off"
+    if not name:
+        return None, None, "UAT_BACKEND_LOGS_MCP is not set, so no leg has log access"
+    if not want:
+        return None, None, "UAT_BACKEND_LOGS_GRAFANA_URL is not set, so the log server cannot be confirmed non-production"
+    if re.search(r"prod", name, re.I) and not re.search(r"npe|nonprod|non-prod", name, re.I):
+        return None, None, f"{name} looks like a production server; backend checks read non-production logs only"
+    spec = _inherited_server(name, os.path.expanduser(profile.get("cwd") or "")) or {}
+    if not spec:
+        return None, None, f"{name} is not in the Claude config"
+    got = _grafana_url(spec)
+    if got != want:
+        return None, None, (f"{name} points at {got or 'an unknown Grafana'}, not {want}; "
+                            "backend checks read non-production logs only")
+    return name, spec, ""
+
+
 def _mcp_servers(profile: dict, env_vars: dict) -> dict:
     """The leg's MCP config: this repo's results server, plus the tool servers
     its surfaces use. A profile with a web login gets its own isolated
@@ -508,6 +559,9 @@ def _mcp_servers(profile: dict, env_vars: dict) -> dict:
                 # blocked; say why where the dispatcher's log shows it.
                 console.print(f"  [yellow]{name}: {spec['command']} is not on PATH; "
                               f"the runner will not have {name}[/yellow]")
+    logs, spec, _ = backend_logs(profile)
+    if logs and spec:
+        servers[logs] = spec
     return {"mcpServers": servers}
 
 
@@ -555,6 +609,10 @@ def tool_flags(profile: dict) -> list[str]:
         denied.append("mcp__playwright")
     if not _leg_udid(profile):
         denied.append(f"mcp__{MCP_NAME}__sim_settings")
+    logs, _, _ = backend_logs(profile)
+    if logs:
+        # Two read tools, nothing else from that server (dontAsk denies the rest).
+        allowed += [f"mcp__{logs}__{t}" for t in BACKEND_LOG_TOOLS]
     return ["--allowedTools", *allowed] + (["--disallowedTools", *denied] if denied else [])
 
 
@@ -581,6 +639,9 @@ def run_leg(run: dict, leg: str, profile: dict, *, wall_clock_min: int, budget_u
                 "UAT_EVIDENCE_DIR": str(evidence),
                 "UAT_HTTP_ALLOWED_HOSTS": ",".join(profile.get("http_allowed_hosts") or []),
                 "UAT_HTTP_ALLOWED_METHODS": ",".join(m.upper() for m in profile.get("http_allowed_methods") or [])}
+    logs, _, logs_why = backend_logs(profile)
+    env_vars["UAT_BACKEND_LOGS"] = logs or ""
+    env_vars["UAT_BACKEND_LOGS_WHY"] = logs_why
     udid = _leg_udid(profile)
     if udid:
         env_vars[sim_settings.ENV_UDID] = udid

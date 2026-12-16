@@ -433,6 +433,14 @@ class Settings(BaseSettings):
     # src/app/services/uat_runs.py for the shape. Missing file: no profiles,
     # so every case is reported no_runner_profile.
     uat_runner_profiles_file: str = "~/.config/jira-testplan-bot/uat-runner-profiles.json"
+    # Backend checks (src/app/backend_check.py): the MCP server in the user's
+    # Claude config a UAT runner reads non-production Loki logs through, and the
+    # Grafana URL that server must point at (its X-Grafana-URL header). A server
+    # pointing anywhere else is not handed to the runner, so a production
+    # Grafana never is. Unset: no leg has log access, and a case whose Expected
+    # is a backend effect is recorded not_run backend_unchecked, never passed.
+    uat_backend_logs_mcp: str = ""
+    uat_backend_logs_grafana_url: str = ""
     # The deploy-state environment runners test against, as the names repos
     # use for it, in order: "integ,integ-west" means each repo's "integ" if it
     # has one, else its "integ-west". Unset works only for repos that deploy to

@@ -23,6 +23,9 @@ Environment:
     UAT_ANDROID_SERIAL      the leg's own Android emulator (Android legs only).
     UAT_ANDROID_PACKAGE     the app under test there. The android_* tools act
                             on that emulator and app and nothing else.
+    UAT_BACKEND_LOGS        the MCP server the leg reads non-production Loki
+                            logs through (e.g. grafana-npe), or empty: no log
+                            access. UAT_BACKEND_LOGS_WHY says why it is empty.
 """
 
 from __future__ import annotations
@@ -43,6 +46,7 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import ImageContent, TextContent, Tool
 
+from ..app import backend_check
 from . import android, sim_settings
 from .redact import redact
 
@@ -60,6 +64,8 @@ def _env() -> dict:
         "evidence": os.environ.get("UAT_EVIDENCE_DIR", ""),
         "hosts": {h.strip().lower() for h in os.environ.get("UAT_HTTP_ALLOWED_HOSTS", "").split(",") if h.strip()},
         "methods": {m.strip().upper() for m in os.environ.get("UAT_HTTP_ALLOWED_METHODS", "").split(",") if m.strip()},
+        "logs": os.environ.get("UAT_BACKEND_LOGS", "").strip(),
+        "logs_why": os.environ.get("UAT_BACKEND_LOGS_WHY", "").strip(),
     }
 
 
@@ -154,7 +160,10 @@ _EVIDENCE_SCHEMA = {
     "items": {
         "type": "object",
         "properties": {
-            "kind": {"type": "string", "enum": ["assertion", "screenshot", "video_ts", "unit_test", "http", "log"]},
+            "kind": {"type": "string", "enum": ["assertion", "screenshot", "video_ts", "unit_test", "http", "log",
+                                                backend_check.EVIDENCE_KIND]},
+            "outcome": {"type": "string", "enum": list(backend_check.OUTCOMES),
+                        "description": "backend_check items only: copy evidence_item from record_backend_check"},
             "ref": {"type": "string", "description": "File path under the evidence dir, timestamp, or http evidence ref"},
             "at_s": {"type": "number", "description": "Seconds into the walkthrough video"},
             "text": {"type": "string", "description": "What was observed, in one sentence"},
@@ -255,6 +264,38 @@ async def list_tools() -> list[Tool]:
                 "required": ["method", "url"],
             },
         ),
+        Tool(
+            name="record_backend_check",
+            description=(
+                "For a case whose get_case has backend_check (its Expected is a server-side effect): record "
+                "the Loki query you ran and what it matched. Run the case first, then query the leg's "
+                "log server (backend_logs in get_uat_run) with query_loki_logs: the hint's logql over "
+                "[start, end] = from just before the step that triggers the effect to now (at most "
+                f"{backend_check.MAX_WINDOW_MIN} min), and its liveness_logql with its [15m] range set to "
+                "that window's length (queryType instant, endRfc3339 = end; the count goes in stream_lines). Pass the matched lines as returned. "
+                "When you could not run the query (no log server, an error, a refused query), pass error "
+                "with the reason instead. Answers the outcome (confirmed / not_found / could_not_check) "
+                "and evidence_item: put it in record_case_result's evidence. could_not_check is never a "
+                "pass or a failure: record that case not_run backend_unchecked with the reason. Never "
+                "query production."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "case_id": {"type": "string"},
+                    "logql": {"type": "string", "description": "The query you ran (the hint's, or a narrower one)"},
+                    "start": {"type": "string", "description": "RFC 3339 window start you queried"},
+                    "end": {"type": "string", "description": "RFC 3339 window end you queried"},
+                    "stream_lines": {"type": ["integer", "null"],
+                                     "description": "liveness_logql's count: lines the service logged in the window"},
+                    "matched_lines": {"type": "array", "items": {"type": "object", "properties": {
+                        "timestamp": {"type": "string"}, "line": {"type": "string"}}},
+                        "description": "What query_loki_logs returned (up to 20)"},
+                    "error": {"type": "string", "description": "Why the query could not be run"},
+                },
+                "required": ["case_id"],
+            },
+        ),
     ] + _sim_tools() + _android_tools()
 
 
@@ -328,7 +369,8 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
         return _text({"error": "not_configured", "message": problem})
     args = arguments or {}
     if name == "get_uat_run":
-        return _text(compact(await _get_run(env), hosts=env["hosts"], methods=env.get("methods") or frozenset()))
+        return _text(compact(await _get_run(env), hosts=env["hosts"], methods=env.get("methods") or frozenset(),
+                             logs=env.get("logs", ""), logs_why=env.get("logs_why", "")))
     if name == "get_case":
         return _text(await _get_case(env, args.get("case_id") or ""))
     if name == "record_case_result":
@@ -339,6 +381,8 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
         return _text(await _finish(env))
     if name == "http_request":
         return _text(await _http(env, args))
+    if name == "record_backend_check":
+        return _text(await _backend_check(env, args))
     if name == "sim_settings":
         return _text(await asyncio.to_thread(sim_settings.tool_call, args))
     if name in android.TOOL_SPECS:
@@ -360,7 +404,7 @@ async def _get_run(env: dict) -> dict:
 
 
 def compact(run: dict, hosts: set[str] | frozenset[str] = frozenset(),
-            methods: set[str] | frozenset[str] = frozenset()) -> dict:
+            methods: set[str] | frozenset[str] = frozenset(), logs: str = "", logs_why: str = "") -> dict:
     """The run without each case's full content, which get_case returns.
 
     The full view of a 49-case plan is ~137k characters: past what one tool
@@ -377,11 +421,17 @@ def compact(run: dict, hosts: set[str] | frozenset[str] = frozenset(),
     # Empty means any method. A read-only leg (GET, HEAD) says so up front, so
     # the runner records a write-only case as not run instead of trying it.
     out["http_allowed_methods"] = sorted(methods)
+    # The server backend checks read logs through, or why there is none.
+    out["backend_logs"] = ({"server": logs, "tool": f"mcp__{logs}__query_loki_logs",
+                            "datasource": backend_check.LOKI_DATASOURCE} if logs
+                           else {"server": None, "why": logs_why or "this leg has no log access"})
     out["builds"] = [{k: b.get(k) for k in ("repo", "status", "env", "detail")} for b in run.get("builds") or []]
     out["cases"] = [{
         "id": c["id"], "section": c.get("section"), "title": c.get("title"), "surface": c.get("surface"),
         "builds": {b["repo"]: b.get("status") for b in c.get("builds") or []},
         "result": (c.get("result") or {}).get("status"),
+        # get_case carries the hint; a case with one is not passed on the screen alone.
+        "backend_check": bool(c.get("backend_check")),
     } for c in run.get("cases") or []]
     return out
 
@@ -495,6 +545,58 @@ async def _http(env: dict, args: dict) -> dict:
                                                                  "headers": _redact(headers), "body": body},
                                       "response": response}), indent=1))
     return {"ref": str(ref), **response}
+
+
+async def _backend_check(env: dict, args: dict) -> dict:
+    """Validate, scrub and save one backend check; answer its outcome and evidence item."""
+    case_id = str(args.get("case_id") or "")
+    case = await _get_case(env, case_id)
+    if case.get("error"):
+        return case
+    hint = case.get("backend_check") or {}
+    logql = str(args.get("logql") or "").strip()
+    error = str(args.get("error") or "").strip() or None
+    if not error and not env.get("logs"):
+        error = f"no log access on this leg ({env.get('logs_why') or 'no log server configured'})"
+    if logql:
+        why = backend_check.check_query(logql, args.get("start"), args.get("end"))
+        if why and not error:
+            return {"error": "query_refused", "message": f"{why}. Nothing was recorded: fix the query and run "
+                    "it again, or pass error if it cannot be run."}
+        if why:
+            logql = f"{logql}  [not runnable: {why}]"
+    elif not error:
+        return {"error": "query_required", "message": "pass the logql you ran, or error saying why none ran"}
+    raw = args.get("matched_lines") or []
+    lines = [{"timestamp": str((ln or {}).get("timestamp") or ""),
+              "line": backend_check.scrub_line((ln or {}).get("line"))}
+             for ln in raw if isinstance(ln, dict)][:backend_check.MAX_LINES]
+    stream = args.get("stream_lines")
+    stream = int(stream) if isinstance(stream, (int, float)) and not isinstance(stream, bool) else None
+    outcome, reason = backend_check.outcome(error=error, stream_lines=stream, matched=len(lines))
+    record = redact({"at": _now(), "case_id": case_id, "effect": hint.get("effect"), "server": env.get("logs") or None,
+                     "datasource": backend_check.LOKI_DATASOURCE, "logql": logql or None,
+                     "start": args.get("start"), "end": args.get("end"), "stream_lines": stream,
+                     "matched": len(lines), "lines": lines, "outcome": outcome, "reason": reason})
+    label = re.sub(r"[^A-Za-z0-9_.-]+", "-", case_id).strip("-")[:60] or "case"
+    out_dir = Path(env["evidence"]) / "backend"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    n = len(list(out_dir.glob("*.json"))) + 1
+    ref = out_dir / f"{n:03d}-{label}.json"
+    ref.write_text(json.dumps(record, indent=1))
+    first = lines[0]["line"] if lines else None
+    text = {"confirmed": f"Backend confirmed: {len(lines)} line(s) matched {logql}"
+                         + (f"; first: {first[:200]}" if first else ""),
+            "not_found": f"Backend not found: {logql} matched nothing in the window, though the service "
+                         f"logged {stream} line(s)",
+            "could_not_check": f"Backend could not be checked: {reason}"}[outcome]
+    item = {"kind": backend_check.EVIDENCE_KIND, "ref": str(ref), "outcome": outcome, "text": text}
+    nxt = {"confirmed": "Attach evidence_item to the case's result alongside the on-screen evidence.",
+           "not_found": "The effect did not reach the service: the case fails unless the window or selector was "
+                        "wrong (then fix it and check again). Attach evidence_item.",
+           "could_not_check": f"Record this case not_run {backend_check.NOT_RUN_CODE} with this reason and "
+                              "attach evidence_item; never pass or fail it on this check."}[outcome]
+    return {"outcome": outcome, "reason": reason, "ref": str(ref), "evidence_item": item, "next": nxt}
 
 
 async def _main() -> None:
