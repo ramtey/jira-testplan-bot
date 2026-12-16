@@ -422,3 +422,20 @@ def no_real_protected_accounts(tmp_path_factory, monkeypatch: pytest.MonkeyPatch
 
     missing = tmp_path_factory.mktemp("guard") / "protected-accounts.json"
     monkeypatch.setattr(settings, "uat_protected_accounts_file", str(missing))
+
+
+@pytest.fixture(autouse=True)
+def no_backend_logs_mcp(monkeypatch: pytest.MonkeyPatch):
+    """Keep the developer's .env backend-log settings (t2) out of tests.
+
+    With UAT_BACKEND_LOGS_MCP set locally, every leg's allow list gains the
+    grafana-npe tools, and tests that pin the exact list fail on that machine
+    only. Tests of the feature set these values themselves.
+    """
+    import sys
+
+    for name in ("app.config", "src.app.config"):
+        mod = sys.modules.get(name)
+        if mod is not None and hasattr(mod, "settings"):
+            monkeypatch.setattr(mod.settings, "uat_backend_logs_mcp", "", raising=False)
+            monkeypatch.setattr(mod.settings, "uat_backend_logs_grafana_url", "", raising=False)

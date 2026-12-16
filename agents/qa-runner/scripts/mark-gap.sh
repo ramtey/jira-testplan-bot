@@ -16,7 +16,13 @@ set -euo pipefail
 #   --evidence  <kind> <ref-or-text>, repeatable; kinds: screenshot,
 #               video_ts, http, log, unit_test (a path/ref) or assertion
 #               (text). A pass or failure needs at least one.
-#   --code / --detail   the Not Run code and why (not_run only)
+#   --code / --detail   the Not Run code and why (not_run only). Codes:
+#               backend_unchecked, blocked_environment, deferred_to_ci,
+#               dropped_time_cap, missing_fixture, needs_client_token,
+#               no_runner_profile, not_automatable, not_independently_verified,
+#               permission_denied (no access or a denied tool/account),
+#               plan_changed, pr_not_merged, run_aborted, run_cancelled,
+#               waiting_for_build, wrong_build
 #   --worker    who tested, shown on the result (default "qa-runner (gap)")
 #   --client-id a stable id so a retry is not recorded twice (default:
 #               run-case-status-evidence hash)
@@ -30,7 +36,7 @@ BOT_URL="${TEST_PLAN_BOT_URL:-http://localhost:8000}"
 RUN=""; CASE=""; STATUS=""; CODE=""; DETAIL=""; WORKER=""; CLIENT_ID=""; DRY=0
 EVIDENCE='[]'
 
-usage() { sed -n '4,28p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 1; }
+usage() { sed -n '4,34p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 1; }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in

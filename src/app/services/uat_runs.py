@@ -813,11 +813,17 @@ def validate_result(payload: dict) -> tuple[str, list[dict], dict | None]:
                          f"({', '.join(sorted(EVIDENCE_KINDS))}) and a ref or text", status=422)
     if status == "not_run":
         nr = payload.get("not_run") or {}
-        if nr.get("code") not in NOT_RUN_CODES or not (nr.get("detail") or "").strip():
+        code = nr.get("code")
+        allowed = ", ".join(sorted(NOT_RUN_CODES))
+        if not code:
             raise RunRefused("reason_required",
-                             "a not_run result needs not_run.code (one of "
-                             f"{', '.join(sorted(NOT_RUN_CODES))}) and a non-empty not_run.detail",
-                             status=422)
+                             f"a not_run result needs not_run.code (one of {allowed})", status=422)
+        if code not in NOT_RUN_CODES:
+            raise RunRefused("reason_required",
+                             f"not_run code {code!r} is not allowed; use one of {allowed}", status=422)
+        if not (nr.get("detail") or "").strip():
+            raise RunRefused("reason_required",
+                             f"not_run code {code!r} needs a non-empty not_run.detail", status=422)
         not_run = {"code": nr["code"], "detail": nr["detail"].strip()}
     return status, evidence, not_run
 
