@@ -72,7 +72,10 @@ from zoneinfo import ZoneInfo
 
 import yaml
 
-from ..uat_mcp.redact import MASK, redact
+try:
+    from ..uat_mcp.redact import MASK, redact
+except ImportError:  # loaded as top-level `app` (PYTHONPATH=src, e.g. pass_ticket.py)
+    from uat_mcp.redact import MASK, redact  # type: ignore[no-redef]
 
 # --- ceilings (a raise is a reviewed commit) ---------------------------------
 ROLES = ("b_own", "a_cross", "anon")

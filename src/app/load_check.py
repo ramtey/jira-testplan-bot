@@ -52,7 +52,10 @@ from zoneinfo import ZoneInfo
 
 import yaml
 
-from ..uat_mcp.redact import redact
+try:
+    from ..uat_mcp.redact import redact
+except ImportError:  # loaded as top-level `app` (PYTHONPATH=src, e.g. pass_ticket.py)
+    from uat_mcp.redact import redact  # type: ignore[no-redef]
 
 # --- ceilings (a raise is a reviewed commit, see the module docstring) -------
 CEILING_RPS = 5
