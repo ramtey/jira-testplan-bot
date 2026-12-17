@@ -69,6 +69,7 @@ app.command(name="uat-signoff")(commands.uat_signoff_cmd)
 app.command(name="uat-preflight")(commands.uat_preflight)
 app.command(name="escaped-bugs")(commands.escaped_bugs)
 app.command(name="swarm-fix-brief")(commands.swarm_fix_brief_cmd)
+app.command(name="load-check")(commands.load_check)
 app.add_typer(commands.smoke_flakes_app, name="smoke-flakes", help="Recurring smoke-test failures and known flakes")
 
 

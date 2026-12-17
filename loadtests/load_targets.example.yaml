@@ -1,0 +1,36 @@
+# Targets for `testplan load-check` (n37). Copy to
+# ~/.config/jira-testplan-bot/load_targets.yaml (or point LOAD_TARGETS_FILE at
+# your copy) and fill in your team's values. The hard ceilings (5 RPS, 10 VUs,
+# 10 min) are in code; caps here can only be lower.
+
+# Evidence: <evidence_dir>/<UTC stamp>-<target>-<env>/{plan.json,k6.log,k6-summary.json,summary.json,report.md}
+evidence_dir: ~/load-runs
+# Kill switch: while this file exists no run starts, and a running one stops.
+stop_file: ~/.agents/LOAD_STOP
+# Runs start and end inside this window.
+window: {tz: America/Los_Angeles, days: [mon, tue, wed, thu, fri], start: "17:30", end: "20:00"}
+# Optional; defaults to QA_RUNNER_GRAFANA_URL / QA_RUNNER_GRAFANA_PROM_UID from qa-runner.env.
+# grafana: {url: https://grafana.example.com, prom_uid: prometheus-uid}
+
+targets:
+  calculator:
+    product: calculator
+    own_service: true            # false (or product forms/digisign) => heads-up needed
+    owner_channel: "#team-channel"
+    script: loadtests/calculator/calculator.js
+    calculator_id: seller-net-sheet
+    weights: {get_calculator: 2, preview: 1, create: 0}   # create only with --include-create
+    caps: {rps: 5, vus: 10, duration_s: 600}
+    # Refuse to start while one of these is in progress.
+    smoke: {repo: your-org/your-app, workflows: [web-smoke.yml, mobile-smoke-daily.yml]}
+    envs:
+      staging:
+        base_url: https://app-staging.example.com
+        token_keychain: tpb-load:calculator-staging   # security add-generic-password -U -s tpb-load:calculator-staging -a qa -w
+        token_issuer: https://example.oktapreview.com
+        grafana: {cluster: staging-west, namespace: staging-app, container: app}
+      integ:
+        base_url: https://app-integ.example.com
+        token_keychain: tpb-load:calculator-integ
+        token_issuer: https://dev-000000.okta.com
+        grafana: {cluster: integ-west, namespace: integ-app, container: app}
