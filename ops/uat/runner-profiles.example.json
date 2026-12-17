@@ -69,5 +69,28 @@
         "branch": "develop"
       }
     }
+  },
+  "monorepo-app": {
+    "repos": [
+      "your-org/monorepo"
+    ],
+    "surfaces": [
+      "mobile",
+      "web_ui",
+      "backend_http"
+    ],
+    "agent": "qa-runner",
+    "cwd": "/abs/path/to/monorepo",
+    "settings": "/abs/path/to/.config/jira-testplan-bot/uat-runner-settings.json",
+    "context": {
+      "simulator_udid": "<booted simulator UDID>",
+      "scripts_dir": "/abs/path/to/.claude/agents/qa-runner/scripts"
+    },
+    "mobile_build": {
+      "kind": "simulator_app",
+      "app_dir": "apps/expo",
+      "bundle_id": "com.example.app",
+      "rebuild_hint": "build the app from main and install it on the leg's simulator"
+    }
   }
 }

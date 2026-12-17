@@ -304,14 +304,24 @@ async def read_ticket_builds(ticket_key: str, *, jira: JiraClient | None = None)
 
 
 def route_cases(cases: list[dict], targets: list[dict], builds: list[dict],
-                profiles: dict[str, dict]) -> dict[str, dict]:
+                profiles: dict[str, dict],
+                mobile_builds: dict[tuple[str, str], dict] | None = None) -> dict[str, dict]:
     """``{case_id: {"leg", "repos", "not_run"}}`` for every non-optional case.
 
     ``leg`` is None exactly when ``not_run`` says why the case will not run in
     this run. Optional cases (already unit-tested) are left out: they are not
     part of the checklist a run is reviewed against.
+
+    A mobile case on a repo whose build answer is not the app's own (a
+    monorepo's web deploy, n47) takes its answer from ``mobile_builds``
+    (``mobile_build.check_profiles``), never from the repo's deploy: anything
+    but "included" is Not Run ``wrong_build``, and a pair nobody checked is
+    treated as unverified. Such a case carries ``builds`` with that answer.
     """
+    from .. import mobile_build
+
     build_by_repo = {b["repo"]: b for b in builds}
+    target_by_repo = {t["repo"]: t for t in targets}
     routing: dict[str, dict] = {}
     for c in cases:
         if c.get("optional"):
@@ -320,10 +330,24 @@ def route_cases(cases: list[dict], targets: list[dict], builds: list[dict],
         repos = [t["repo"] for t in targets_for_case(case, targets)]
         entry = {"leg": None, "repos": repos, "not_run": None,
                  "surface": case.get("surface"), "title": c.get("title")}
+        leg = _profile_for(case, repos, profiles)
         blocked = None
+        mobile_answers: dict[str, dict] = {}
         for repo in repos:
             b = build_by_repo.get(repo) or {}
             wrong = "; ".join(b.get("wrong_build") or [])
+            t = target_by_repo.get(repo) or {"repo": repo}
+            cfg = mobile_build.config_for(profiles.get(leg) if leg else None, repo)
+            if (leg and "mobile" in (profiles[leg].get("surfaces") or [])
+                    and mobile_build.needs_check(t, cfg) and mobile_build.is_mobile_case(case, cfg)):
+                v = (mobile_builds or {}).get((leg, repo)) or mobile_build.unchecked(leg, t)
+                mobile_answers[repo] = v
+                if b.get("status") == "pr_not_merged":
+                    blocked = {"code": "pr_not_merged", "detail": b.get("detail")}
+                else:
+                    # The app's own build, never the web deploy's answer.
+                    blocked = blocked or mobile_build.not_run_for(v)
+                continue
             if b.get("status") == "pr_not_merged":
                 blocked = {"code": "pr_not_merged", "detail": b.get("detail")}
             elif b.get("status") == "not_included":
@@ -336,7 +360,9 @@ def route_cases(cases: list[dict], targets: list[dict], builds: list[dict],
             elif b.get("status") == "unverifiable":
                 blocked = blocked or {"code": "blocked_environment",
                                       "detail": f"build unverifiable for {repo}: {b.get('detail')}"}
-        leg = _profile_for(case, repos, profiles)
+        if mobile_answers:
+            entry["builds"] = [mobile_answers.get(r) or build_by_repo[r]
+                               for r in repos if r in mobile_answers or r in build_by_repo]
         if case.get("surface") == "manual_only":
             entry["not_run"] = {"code": "not_automatable", "detail": "the plan marks this case manual only"}
         elif blocked:
@@ -713,7 +739,10 @@ async def route_round(db: AsyncIOMotorDatabase, run: UatRun, *, ticket: dict | N
     if found is None:
         raise RunRefused("plan_missing", f"plan {run.plan_id} of run {run.id} is gone", status=500)
     cases = progress_key_service.cases_by_id(found[0].body)
-    routing = route_cases(cases, ticket["targets"], ticket["builds"], profiles)
+    from .. import mobile_build
+
+    mobile = await mobile_build.check_profiles(profiles, ticket["targets"])
+    routing = route_cases(cases, ticket["targets"], ticket["builds"], profiles, mobile)
     passed = await already_passed(db, run, body=found[0].body)
     results = await uat_run_repository.results_for_run(db, run.id)
     latest = latest_by_case(results)
@@ -1010,7 +1039,8 @@ async def run_view(db: AsyncIOMotorDatabase, run: UatRun, *, leg: str | None = N
             "id": cid, "section": c.get("section"), "title": c.get("title") or route.get("title"),
             "surface": route.get("surface"), "leg": route.get("leg"),
             "repos": route.get("repos") or [],
-            "builds": [builds[r] for r in route.get("repos") or [] if r in builds],
+            # A mobile case's answer is the app's build (n47), not the repo's deploy.
+            "builds": route.get("builds") or [builds[r] for r in route.get("repos") or [] if r in builds],
             "case": c.get("case"),
             # A backend effect to confirm from logs (backend_check.py), or None.
             "backend_check": _backend_hint(c, route, run),

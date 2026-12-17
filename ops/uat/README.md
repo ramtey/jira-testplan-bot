@@ -106,6 +106,36 @@ context: `android_home_markers` (texts the signed-in home shows),
 `Read(~/.vault-token)`. `testplan uat-preflight <profile> [--sign-in]` probes or
 signs in on the profile's own emulator, booting it and shutting it down.
 
+### Mobile apps in a monorepo (`mobile_build`)
+
+A repo that ships a web app *and* a mobile app (agent-calculator: web images on
+integ, an Expo app on the simulator) gets its repo build answer from the web
+deploy. That answer says nothing about the app on the device (SK-3274 run 247:
+web 03e2983 had the fix, the simulator app was built at 3327c45, 7 false
+failures). So a mobile case on such a repo takes its build answer from the
+profile's `mobile_build` (`src/app/mobile_build.py`):
+
+```json
+"mobile_build": {"kind": "simulator_app", "app_dir": "apps/expo",
+                 "bundle_id": "com.example.app",
+                 "rebuild_hint": "build PilotDev from main (ios-sim-build.sh recipe) and install it"}
+```
+
+`simulator_app` reads the app installed on the leg's simulator
+(`context.simulator_udid`): its commit from the `.app` name
+(`PilotDev-<sha>-release.app`) or an Info.plist `commit_key`, and refuses to
+vouch for it when its expo-updates database holds an OTA or dev-server bundle.
+GitHub compare decides whether that commit contains every merged fix commit.
+`local_checkout` (`"path": "/abs/checkout"`, default the profile `cwd`) is for a
+dev client fed by Metro: `git merge-base --is-ancestor` on the checkout's HEAD.
+Read-only: the check never fetches, builds or installs.
+
+Anything but "contains the fix" is Not Run `wrong_build` before the runner
+starts, with what was read and what a person does about it. A monorepo whose
+change touches a mobile directory (`expo`, `mobile`, `ios`, `android`,
+`react-native`) and has no `mobile_build` is held the same way. Web cases keep
+the web deploy's answer; native app repos (platform ios/android) are unchanged.
+
 Every result is written to `<evidence>/results.jsonl` before it is sent; if the
 backend is down the tool answers `spooled`, and `finish_run` and the command
 replay it. The backend dedupes on the result's `client_id`.
