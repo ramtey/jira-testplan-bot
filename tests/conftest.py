@@ -155,6 +155,17 @@ def isolated_evidence_root(monkeypatch: pytest.MonkeyPatch, tmp_path):
     monkeypatch.setattr(settings, "uat_evidence_root", str(root))
 
 
+@pytest.fixture(autouse=True)
+def fresh_sprint_mode_cache():
+    """A project's sprint mode is cached in-process (n48); a mode one test's
+    fake Jira produced must never answer for the next test."""
+    from src.app.jira_client import clear_sprint_mode_cache
+
+    clear_sprint_mode_cache()
+    yield
+    clear_sprint_mode_cache()
+
+
 @pytest.fixture
 def enable_sk_workflow(monkeypatch: pytest.MonkeyPatch):
     """Opt the fixture project into the workflow routes' configured gate (d9f08fb)."""

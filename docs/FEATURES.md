@@ -153,12 +153,15 @@ columns → Issues**.
   column the statuses are grouped by Jira's `statusCategory` (To Do / In
   Progress / Done), with anything outside the three known categories under
   "Other" so nothing is silently hidden
-- **Backlog muting**: for projects that use Jira sprints, issues that aren't on
-  the active sprint come back with `in_active_sprint=False` and render with a
-  soft visual treatment plus a small "Backlog" tag, so the column makes it
-  clear which work is actually in flight. Kanban projects without a Sprint
-  field render normally — the backend probes per project before applying the
-  filter
+- **Backlog muting**: for projects running a Jira sprint right now, issues
+  that aren't on the active sprint come back with `in_active_sprint=False` and
+  render with a soft visual treatment plus a small "Backlog" tag, so the column
+  makes it clear which work is actually in flight. "Running a sprint" means one
+  of the project's own Scrum boards has an active sprint (sprint history and
+  future sprints don't count), so Kanban projects, projects that moved from
+  Scrum to Kanban, and Scrum teams between sprints render normally. When a
+  project has both a Kanban board and a Scrum board, the rail follows the
+  Scrum board only while a sprint runs on it. Re-read every 10 minutes
 - **Issue type badges**: each issue row shows a small color-coded badge
   (Story / Bug / Task / Spike / Epic / Sub-task) using the same palette as
   the main ticket header

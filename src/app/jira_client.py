@@ -3,6 +3,7 @@ import base64
 import json
 import logging
 import re
+import time
 from datetime import datetime, timezone
 from enum import Enum
 from typing import NamedTuple
@@ -20,6 +21,56 @@ from .github_client import GitHubClient
 from .models import Attachment, BounceEvent, FigmaContext, ChildIssue, Commit, DevelopmentInfo, DescriptionAnalysis, EpicChildSummary, FileChange, JiraComment, JiraIssue, LinkedIssue, LinkedIssues, ParentIssue, PRComment, PullRequest, RepositoryContext
 
 logger = logging.getLogger(__name__)
+
+
+class SprintMode(NamedTuple):
+    """How a project's rail should treat sprints right now.
+
+    ``board_id`` is the agile board whose columns drive the rail (None when no
+    board could be read). ``uses_sprints`` turns on the sprint filter on
+    counts and the muted "backlog" rows. ``source`` says how it was decided
+    ("board", "jql", or "error" when nothing could be read).
+    """
+
+    board_id: int | None
+    uses_sprints: bool
+    source: str
+
+
+# n48: a project's sprint mode is re-read after this long, so a Scrum → Kanban
+# move (Skunks, 2027-01-04) is picked up within minutes, never pinned by a
+# cached answer from before the move. Failed reads are never cached.
+SPRINT_MODE_TTL_S = 600.0
+_sprint_mode_cache: dict[str, tuple[float, SprintMode]] = {}
+
+
+def clear_sprint_mode_cache() -> None:
+    _sprint_mode_cache.clear()
+
+
+def choose_board(boards: list[dict], active_sprint_board_ids: set) -> tuple[dict | None, bool]:
+    """Pick the board the team works from, and whether it runs a sprint now.
+
+    Order: a Scrum board with an active sprint, then a Kanban board, then any
+    other Scrum board; newest board (highest id) first within each. A team that
+    moved to Kanban usually leaves its old Scrum board behind (ML has both
+    today), so a Scrum board only wins while a sprint is actually running on it.
+    """
+    def _rank(b: dict) -> tuple[int, int]:
+        bid = b.get("id") or 0
+        if b.get("type") == "scrum" and bid in active_sprint_board_ids:
+            tier = 0
+        elif b.get("type") == "kanban":
+            tier = 1
+        else:
+            tier = 2
+        return (tier, -int(bid))
+
+    usable = [b for b in boards if b.get("id")]
+    if not usable:
+        return None, False
+    best = min(usable, key=_rank)
+    return best, _rank(best)[0] == 0
 
 
 # Who works these tickets, and which accounts are bots, both come from config
@@ -3240,49 +3291,122 @@ class JiraClient:
                 ordered.append(entry)
         return ordered
 
+    async def project_sprint_mode(self, project_key: str) -> SprintMode:
+        """Whether `project_key` runs a sprint right now, and which board it uses.
+
+        n48 rule: a project "uses sprints" only while one of its own Scrum
+        boards has an ACTIVE sprint. History does not count: after Skunks moved
+        from Scrum to Kanban (2027-01-04) its ~2,000 closed-sprint tickets kept
+        the old `sprint is not EMPTY` probe True, every count got
+        `sprint in openSprints()` and every row was muted as backlog.
+
+        Future sprints do not count either. Skunks alone holds four standing
+        future sprints ("Holding Spot", "SKUNKS PRIORITY", ...) that would pin
+        it in sprint mode forever after the move.
+
+        Between sprints (last one completed, next one planned but not started,
+        or not created yet) the project reads as not using sprints: nothing is
+        muted and counts are unfiltered until the next sprint starts. Muting
+        means "not in the current sprint"; with no current sprint, muting
+        everything would hide all the work, so showing everything is the
+        honest answer for those few hours.
+
+        `sprint in openSprints()` on this Jira Cloud site means active only
+        (checked live 2026-12-17: SK had 240 tickets in future sprints and 0
+        of them matched openSprints()), so the count filter and the per-row
+        `state == "active"` check agree.
+
+        When the agile API can't be read or the project has no board, the
+        fallback is the JQL `project = X AND sprint in openSprints()`. Answers
+        are cached for SPRINT_MODE_TTL_S; failed reads are not cached and
+        default to no sprint filter.
+        """
+        key = project_key.upper()
+        hit = _sprint_mode_cache.get(key)
+        if hit and time.monotonic() - hit[0] < SPRINT_MODE_TTL_S:
+            return hit[1]
+        try:
+            mode = await self._read_sprint_mode(key)
+        except Exception as exc:  # best-effort: a failed read must not break the rail
+            logger.warning("Sprint-mode read for %s failed: %s", key, exc)
+            mode = None
+        if mode is None:
+            return SprintMode(None, False, "error")
+        _sprint_mode_cache[key] = (time.monotonic(), mode)
+        return mode
+
+    async def _read_sprint_mode(self, project_key: str) -> SprintMode | None:
+        headers = self._headers()
+        async with retrying_client(timeout=20) as client:
+            br = await client.get(
+                f"{self.base_url}/rest/agile/1.0/board",
+                headers=headers,
+                params={"projectKeyOrId": project_key, "maxResults": 50},
+            )
+            boards: list[dict] = []
+            if br.status_code < 400:
+                boards = (br.json() or {}).get("values") or []
+            else:
+                logger.info("Agile board lookup for %s returned %d.", project_key, br.status_code)
+            # Some boards returned by projectKeyOrId belong to other projects
+            # (they merely include this project). Prefer the project's own.
+            own = [
+                b for b in boards
+                if ((b.get("location") or {}).get("projectKey") or "").upper() == project_key
+            ] or boards
+
+            if own:
+                scrum_ids = [b["id"] for b in own if b.get("type") == "scrum" and b.get("id")]
+                replies = await asyncio.gather(*(
+                    client.get(
+                        f"{self.base_url}/rest/agile/1.0/board/{bid}/sprint",
+                        headers=headers,
+                        params={"state": "active", "maxResults": 1},
+                    )
+                    for bid in scrum_ids
+                ))
+                active: set = set()
+                for bid, sr in zip(scrum_ids, replies):
+                    if sr.status_code >= 400:
+                        # Can't tell whether this board runs a sprint: don't
+                        # guess, and don't cache a half answer.
+                        logger.info("Sprint list for board %s returned %d.", bid, sr.status_code)
+                        return None
+                    if (sr.json() or {}).get("values"):
+                        active.add(bid)
+                board, uses = choose_board(own, active)
+                if board is not None:
+                    return SprintMode(board.get("id"), uses, "board")
+
+            # No readable board: ask JQL whether any ticket sits in an active sprint.
+            pr = await client.post(
+                f"{self.base_url}/rest/api/3/search/jql",
+                headers={**headers, "Content-Type": "application/json"},
+                json={
+                    "jql": f"project = {project_key} AND sprint in openSprints()",
+                    "fields": ["summary"],
+                    "maxResults": 1,
+                },
+            )
+            if pr.status_code != 200:
+                logger.warning("Sprint probe for %s returned %d.", project_key, pr.status_code)
+                return None
+            try:
+                return SprintMode(None, bool((pr.json() or {}).get("issues")), "jql")
+            except ValueError:
+                return None
+
     async def _get_board_column_status_order(
         self, project_key: str
     ) -> list[tuple[str | None, str | None]] | None:
         """Return [(status_id, status_name), ...] in board column order.
 
-        Picks the first board reported for the project (Scrum preferred over
-        Kanban when both exist). Returns None if the project has no board or
-        the agile API is unavailable — the caller falls back to the full
-        workflow status list.
+        Uses the board `project_sprint_mode` picks (a Scrum board only while a
+        sprint runs on it, else a Kanban board, else any Scrum board). Returns
+        None if the project has no board or the agile API is unavailable — the
+        caller falls back to the full workflow status list.
         """
-        boards_url = f"{self.base_url}/rest/agile/1.0/board"
-        try:
-            async with retrying_client(timeout=20) as client:
-                br = await client.get(
-                    boards_url,
-                    headers=self._headers(),
-                    params={"projectKeyOrId": project_key, "maxResults": 50},
-                )
-        except (httpx.ConnectError, httpx.TimeoutException) as exc:
-            logger.warning("Board lookup failed for %s: %s", project_key, exc)
-            return None
-        if br.status_code >= 400:
-            logger.info(
-                "Agile board lookup for %s returned %d; falling back to workflow statuses.",
-                project_key,
-                br.status_code,
-            )
-            return None
-
-        boards = br.json().get("values") or []
-        # Some boards returned by projectKeyOrId belong to other projects (they
-        # merely include this project). Prefer boards whose location matches.
-        def _location_matches(b: dict) -> bool:
-            loc = b.get("location") or {}
-            return (loc.get("projectKey") or "").upper() == project_key.upper()
-
-        matching = [b for b in boards if _location_matches(b)] or boards
-        if not matching:
-            return None
-        # Prefer scrum boards over kanban when both exist — scrum boards
-        # usually carry the workflow the whole team follows.
-        matching.sort(key=lambda b: 0 if b.get("type") == "scrum" else 1)
-        board_id = matching[0].get("id")
+        board_id = (await self.project_sprint_mode(project_key)).board_id
         if not board_id:
             return None
 
@@ -3323,9 +3447,10 @@ class JiraClient:
         sidebar badges. A per-status failure omits that key from the result
         so the UI just skips the badge rather than surfacing an error.
 
-        For projects that use sprints, tickets outside an open sprint are
-        excluded — they render as muted "BACKLOG" rows in the column and
-        shouldn't inflate the badge. Kanban projects are counted as-is.
+        For projects running a sprint now (see `project_sprint_mode`), tickets
+        outside the active sprint are excluded — they render as muted
+        "BACKLOG" rows in the column and shouldn't inflate the badge. Kanban
+        projects, and Scrum projects between sprints, are counted as-is.
         """
         if not re.match(r"^[A-Z][A-Z0-9_]*$", project_key):
             raise ValueError(f"Invalid Jira project key: {project_key}")
@@ -3333,26 +3458,7 @@ class JiraClient:
             return {}
 
         count_url = f"{self.base_url}/rest/api/3/search/approximate-count"
-        probe_url = f"{self.base_url}/rest/api/3/search/jql"
         headers = {**self._headers(), "Content-Type": "application/json"}
-
-        async def _project_uses_sprints(client: httpx.AsyncClient) -> bool:
-            payload = {
-                "jql": f"project = {project_key} AND sprint is not EMPTY",
-                "fields": ["summary"],
-                "maxResults": 1,
-            }
-            try:
-                r = await client.post(probe_url, headers=headers, json=payload)
-            except (httpx.ConnectError, httpx.TimeoutException) as exc:
-                logger.warning("Sprint probe for %s failed: %s", project_key, exc)
-                return False
-            if r.status_code != 200:
-                return False
-            try:
-                return bool((r.json() or {}).get("issues"))
-            except ValueError:
-                return False
 
         async def _count_one(
             client: httpx.AsyncClient, status_name: str, uses_sprints: bool
@@ -3383,8 +3489,8 @@ class JiraClient:
             count = data.get("count")
             return (status_name, int(count) if isinstance(count, int) else None)
 
+        uses_sprints = (await self.project_sprint_mode(project_key)).uses_sprints
         async with retrying_client(timeout=20) as client:
-            uses_sprints = await _project_uses_sprints(client)
             results = await asyncio.gather(
                 *(_count_one(client, s, uses_sprints) for s in status_names)
             )
@@ -3407,28 +3513,20 @@ class JiraClient:
         url = f"{self.base_url}/rest/api/3/search/jql"
         # customfield_10007 is the Sprint field on this Jira instance — an array
         # of sprint objects with state in {active, closed, future}. Used to mute
-        # rows that aren't in the current sprint.
+        # rows that aren't in the active sprint, only while the project runs
+        # one (`project_sprint_mode`, n48).
         main_payload = {
             "jql": f'project = {project_key} AND status = "{escaped_status}" ORDER BY Rank ASC, created ASC',
             "fields": ["summary", "issuetype", "status", "parent", "customfield_10007", "assignee"],
             "maxResults": 100,
         }
-        # Probe whether this project uses sprints at all. A Kanban project with
-        # no Scrum board returns 0; in that case we shouldn't gray out anything.
-        # When sprints ARE used, an issue with null/empty customfield_10007 is
-        # genuinely in the backlog and should render muted.
-        probe_payload = {
-            "jql": f"project = {project_key} AND sprint is not EMPTY",
-            "fields": ["summary"],
-            "maxResults": 1,
-        }
-
         headers = {**self._headers(), "Content-Type": "application/json"}
         try:
             async with retrying_client(timeout=20) as client:
-                main_task = client.post(url, headers=headers, json=main_payload)
-                probe_task = client.post(url, headers=headers, json=probe_payload)
-                r, probe_r = await asyncio.gather(main_task, probe_task)
+                r, mode = await asyncio.gather(
+                    client.post(url, headers=headers, json=main_payload),
+                    self.project_sprint_mode(project_key),
+                )
         except (httpx.ConnectError, httpx.TimeoutException) as exc:
             raise JiraConnectionError(f"Failed to reach Jira: {exc}") from exc
 
@@ -3443,19 +3541,9 @@ class JiraClient:
             )
         r.raise_for_status()
 
-        # Probe is best-effort — a failure shouldn't break the column. Default
-        # to "doesn't use sprints" on error, which renders everything normally.
-        project_uses_sprints = False
-        if probe_r.status_code == 200:
-            try:
-                project_uses_sprints = bool((probe_r.json() or {}).get("issues"))
-            except ValueError:
-                project_uses_sprints = False
-        else:
-            logger.warning(
-                "Sprint-usage probe for %s returned %d; assuming Kanban.",
-                project_key, probe_r.status_code,
-            )
+        # Sprint mode is best-effort: a failed read means no muting, which
+        # renders everything normally.
+        project_uses_sprints = mode.uses_sprints
 
         data = r.json()
         issues = data.get("issues") or []
@@ -3476,7 +3564,7 @@ class JiraClient:
             if not project_uses_sprints:
                 in_active_sprint: bool | None = None
             elif not sprint_field:
-                # Project uses sprints but this ticket has no sprint set → backlog.
+                # Project runs a sprint but this ticket has no sprint set → backlog.
                 in_active_sprint = False
             else:
                 in_active_sprint = any(

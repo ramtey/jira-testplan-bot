@@ -297,8 +297,9 @@ class EpicChildSummary:
     status: str | None = None
     status_category: str | None = None
     parent_key: str | None = None
-    # True if the issue is in an active sprint, False if it has sprint history
-    # but no active sprint, None if the project doesn't use sprints at all.
+    # Set only while the project runs a sprint now (JiraClient.project_sprint_mode):
+    # True if the issue is in the active sprint, False if not. None for Kanban
+    # projects, Scrum projects between sprints, and projects that moved off Scrum.
     in_active_sprint: bool | None = None
     assignee_name: str | None = None
     assignee_account_id: str | None = None
