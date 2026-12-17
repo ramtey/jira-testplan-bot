@@ -20,7 +20,7 @@ from .models import TestedBy
 from .repositories import uat_run_repository
 from .config import settings
 from .services import (
-    results_slack, swarm_handoff, qa_router, uat_bug_drafts, uat_dispatch, uat_gap, uat_review, uat_runs,
+    results_slack, swarm_fix_brief, swarm_handoff, qa_router, uat_bug_drafts, uat_dispatch, uat_gap, uat_review, uat_runs,
     uat_video, walkthrough_audit,
 )
 from .services.uat_runs import RunRefused
@@ -238,6 +238,21 @@ async def ticket_test_route(ticket_key: str):
     doc = await qa_router.latest_for_ticket(db, ticket_key)
     found = await uat_runs._live_run_plan(db, ticket_key.upper())
     return swarm_handoff.view(doc, live_plan_id=found[1].id if found else None)
+
+
+@router.get("/tickets/{ticket_key}/swarm-fix-brief")
+async def ticket_swarm_fix_brief(ticket_key: str, run: int | None = None, case: str | None = None,
+                                 diff: bool = True):
+    """The Swarm fix brief for each failed case (c5). Dry run: builds and
+    returns the drafts, writes nothing and sends nothing; the CLI saves them."""
+    db = get_db()
+    try:
+        built = await swarm_fix_brief.briefs(db, ticket_key, run_id=run, case_id=case, with_diff=diff)
+    except swarm_fix_brief.BriefRefused as e:
+        raise HTTPException(status_code=e.status, detail={"error": e.code, "message": e.message})
+    return {"ticket_key": ticket_key.upper(), "dry_run": True, "send": "disabled", "briefs": [
+        {"brief": b["json"], "markdown": b["markdown"], "dm_text": b["dm_text"], "file_name": b["file_name"],
+         "before_send": b["before_send"]} for b in built]}
 
 
 @router.get("/tickets/{ticket_key}/test-route/handoff.json")

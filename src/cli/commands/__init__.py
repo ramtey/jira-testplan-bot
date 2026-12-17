@@ -9,6 +9,7 @@ from .generate_cmd import generate
 from .health_cmd import health
 from .setup_cmd import setup
 from .smoke_flakes_cmd import app as smoke_flakes_app
+from .swarm_fix_brief_cmd import swarm_fix_brief_cmd
 from .timings_cmd import timings
 from .uat_android_cmd import uat_android_check
 from .uat_dispatch_cmd import uat_dispatch
@@ -17,4 +18,4 @@ from .uat_preflight_cmd import uat_preflight
 from .uat_run_cmd import uat_run
 from .watch_cmd import watch
 
-__all__ = ["auto_intake_cmd", "auto_post_status", "config_app", "escaped_bugs", "health", "fetch", "generate", "setup", "smoke_flakes_app", "timings", "uat_android_check", "uat_dispatch", "uat_gap_cmd", "uat_preflight", "uat_run", "uat_signoff_cmd", "watch"]
+__all__ = ["auto_intake_cmd", "auto_post_status", "config_app", "escaped_bugs", "health", "fetch", "generate", "setup", "smoke_flakes_app", "swarm_fix_brief_cmd", "timings", "uat_android_check", "uat_dispatch", "uat_gap_cmd", "uat_preflight", "uat_run", "uat_signoff_cmd", "watch"]
