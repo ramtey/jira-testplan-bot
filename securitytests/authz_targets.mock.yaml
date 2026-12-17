@@ -1,0 +1,17 @@
+# Routes for the loopback mock server (securitytests/mock_authz_server.py).
+# Only usable with --local-base-url http://127.0.0.1:<port>: the hosts below are
+# swapped for the mock, and the tokens are unsigned mock tokens.
+allowed_hosts: [integ-mock.example.com]
+evidence_dir: ~/.local/share/jira-testplan-bot/authz-runs-mock
+stop_file: ~/.agents/AUTHZ_STOP
+products:
+  mock:
+    display: Mock
+    token_issuers: ["http://127.0.0.1/mock-issuer"]
+    repos: ["mock-org/mock-api"]
+routes:
+  - {id: secure-read, product: mock, title: Secure read, url: "https://integ-mock.example.com/secure/{b_object_id}", b_object_id: obj-b-001}
+  - {id: leaky-read, product: mock, title: Leaky read, url: "https://integ-mock.example.com/leaky/{b_object_id}", b_object_id: obj-b-002}
+  - {id: open-read, product: mock, title: Open read, url: "https://integ-mock.example.com/open/{b_object_id}", b_object_id: obj-b-003}
+  - {id: broken-control, product: mock, title: Broken control, url: "https://integ-mock.example.com/broken/{b_object_id}", b_object_id: obj-b-004}
+  - {id: redirect-read, product: mock, title: Redirect read, method: HEAD, url: "https://integ-mock.example.com/redirect/{b_object_id}", b_object_id: obj-b-005}

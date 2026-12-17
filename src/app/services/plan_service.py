@@ -80,6 +80,7 @@ from ..surface_inputs import run_surface_input_critic, summarize as summarize_su
 from ..navigation_routes import run_navigation_route_critic, summarize as summarize_navigation_routes
 from ..seam_extractor import build_seam_catalog, classify_multi_ticket_mode
 from ..security_surfaces import audit_persona_split
+from .. import security_exploratory
 from ..slack_client import resolve_slack_messages_in_text
 from ..source_grounding import (
     build_provenance,
@@ -1267,6 +1268,9 @@ async def generate_single(
             protected_titles=passed_titles,
         )
         _record_out_of_uat(provenance, out_of_uat)
+        # n38: outside the progress key; empty without the local authz targets file.
+        if security_exploratory.attach(test_plan, [request.development_info]):
+            provenance["security_exploratory"] = len(test_plan.security_exploratory)
         # Evidence rules B–F, after the critics and before the step check:
         # covered_by_unit_test claims are proven from the test code and CI or
         # reverted, and every case that needs a deployed environment gets a
@@ -1456,6 +1460,8 @@ async def generate_single(
             # Plan shape v2 (docs/FEATURES.md): outside the checklist, the
             # case count and the progress key.
             **{k: out_of_uat[k] for k in OUT_OF_UAT_KEYS},
+            # n38: outside the checklist and the progress key too.
+            "security_exploratory": getattr(test_plan, "security_exploratory", None) or [],
             "plan_shape": PLAN_SHAPE,
             "ac_coverage": ac_coverage,
             "grounding_warnings": normalize_grounding_warnings(test_plan),
@@ -2078,6 +2084,8 @@ async def generate_multi(
             test_plan, dev_infos=[d.get("development_info") for d in multi_ticket_dev_info],
         )
         _record_out_of_uat(provenance, out_of_uat)
+        if security_exploratory.attach(test_plan, [d.get("development_info") for d in multi_ticket_dev_info]):
+            provenance["security_exploratory"] = len(test_plan.security_exploratory)
         # Evidence rules B–F; see generate_single.
         evidence = await llm_usage.timed("evidence_checks", run_evidence_checks(
             llm,
@@ -2219,6 +2227,8 @@ async def generate_multi(
             # Plan shape v2 (docs/FEATURES.md): outside the checklist, the
             # case count and the progress key.
             **{k: out_of_uat[k] for k in OUT_OF_UAT_KEYS},
+            # n38: outside the checklist and the progress key too.
+            "security_exploratory": getattr(test_plan, "security_exploratory", None) or [],
             "plan_shape": PLAN_SHAPE,
             "ac_coverage": ac_coverage,
             "superseded_acs": ac_coverage.get("superseded_acs", []),

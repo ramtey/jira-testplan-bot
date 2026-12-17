@@ -1053,19 +1053,22 @@ export const outOfUatSections = (plan) => ({
   codeReview: listOf(plan, 'code_review_checks'),
   preExisting: listOf(plan, 'pre_existing_behaviour'),
   lowConfidence: listOf(plan, 'regression_low_confidence'),
+  securityExploratory: listOf(plan, 'security_exploratory'),
 })
 
 export const CODE_REVIEW_BLURB =
   'Not UAT cases. The plan found that a tester cannot grade these in the product (nothing a tester does produces the condition, or the result cannot be checked against the shipped code), so they cannot pass or fail in UAT. Verify each in code review or with the suggested unit test.'
 export const PRE_EXISTING_BLURB =
   'Behaviour that existed before this change and that it did not touch. Shown for context; a result here is not a pass or fail for this ticket.'
+export const SECURITY_EXPLORATORY_BLURB =
+  'Not UAT cases and not counted. Authorization checks for this product that run outside the checklist (`testplan authz-check`), and open items to re-check. Results are recorded on the UAT run; any finding goes to Ram privately, never here.'
 export const LOW_CONFIDENCE_BLURB =
   'Regression ideas that cite no file the change touched and no call site of changed code, or whose feature does not reach the code the change touched. Kept out of the core checklist; check one only if you know why it is at risk.'
 
 const titleText = (t) => (typeof t === 'string' ? t : JSON.stringify(t))
 
 const formatOutOfUatMarkdown = (plan) => {
-  const { codeReview, preExisting, lowConfidence } = outOfUatSections(plan)
+  const { codeReview, preExisting, lowConfidence, securityExploratory } = outOfUatSections(plan)
   let md = ''
   if (codeReview.length > 0) {
     md += `## 🔍 Verify by Code Review / Unit Test (${codeReview.length})\n\n_${CODE_REVIEW_BLURB}_\n\n`
@@ -1093,11 +1096,18 @@ const formatOutOfUatMarkdown = (plan) => {
     lowConfidence.forEach((c) => { md += `- ${c.line}\n` })
     md += '\n'
   }
+  if (securityExploratory.length > 0) {
+    md += `## 🛡️ Security Exploratory (${securityExploratory.length})\n\n_${SECURITY_EXPLORATORY_BLURB}_\n\n`
+    securityExploratory.forEach((c) => {
+      md += `- **[${c.product}] ${titleText(c.title)}**: ${c.check}${c.how ? ` (\`${c.how}\`)` : ''}\n`
+    })
+    md += '\n'
+  }
   return md
 }
 
 const formatOutOfUatJira = (plan) => {
-  const { codeReview, preExisting, lowConfidence } = outOfUatSections(plan)
+  const { codeReview, preExisting, lowConfidence, securityExploratory } = outOfUatSections(plan)
   let jira = ''
   if (codeReview.length > 0) {
     jira += `🔍 VERIFY BY CODE REVIEW / UNIT TEST (${codeReview.length})\n\n${CODE_REVIEW_BLURB}\n\n`
@@ -1121,6 +1131,11 @@ const formatOutOfUatJira = (plan) => {
   if (lowConfidence.length > 0) {
     jira += `🌫️ LOW-CONFIDENCE REGRESSION IDEAS (${lowConfidence.length})\n\n${LOW_CONFIDENCE_BLURB}\n\n`
     lowConfidence.forEach((c) => { jira += `  • ${c.line}\n` })
+    jira += '\n'
+  }
+  if (securityExploratory.length > 0) {
+    jira += `🛡️ SECURITY EXPLORATORY (${securityExploratory.length})\n\n${SECURITY_EXPLORATORY_BLURB}\n\n`
+    securityExploratory.forEach((c) => { jira += `  • [${c.product}] ${titleText(c.title)}: ${c.check}\n` })
     jira += '\n'
   }
   return jira

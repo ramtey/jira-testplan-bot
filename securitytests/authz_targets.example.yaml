@@ -1,0 +1,47 @@
+# Shape of ~/.config/jira-testplan-bot/authz_targets.yaml (n38 authz-check).
+# Copy it there and fill in your team's values. Never commit the filled-in file:
+# it names real hosts, routes and object ids. Every value below is a placeholder,
+# and the check refuses placeholder object ids, so this file cannot run live.
+#
+# Local mock run (sends nothing off the machine):
+#   python securitytests/mock_authz_server.py --port 8766 &
+#   testplan authz-check --targets-file securitytests/authz_targets.mock.yaml \
+#     --local-base-url http://127.0.0.1:8766 --protected-accounts-file agents/qa-runner/protected-accounts.example.json
+
+# Explicit allow list. Each entry must be a named integ host (integ-*, *-integ,
+# *-integ-*) with no "prod" in it, or the whole file is refused.
+allowed_hosts:
+  - integ-app.example.com
+  - app-api-integ.example.com
+
+evidence_dir: ~/.local/share/jira-testplan-bot/authz-runs
+stop_file: ~/.agents/AUTHZ_STOP   # touch it to block a start and stop a running check
+min_interval_s: 1                 # can only be raised; the floor is 1s
+
+# Dedicated security-pair accounts. Never a shared QA login: a token whose
+# identity matches the protected-accounts file (alias or "identities") is refused.
+accounts:
+  a: {keychain: "tpb-authz:account-a", label: "security pair A (brokerage A)"}
+  b: {keychain: "tpb-authz:account-b", label: "security pair B (brokerage B, owns the objects)"}
+
+products:
+  product-one:
+    display: ProductOne             # used in the draft title: [ProductOne][Security] ...
+    token_issuers: ["https://id-integ.example.com/oauth2/REPLACE"]   # non-prod issuers only
+    # keychain: {a: "tpb-authz:account-a:product-one", b: "tpb-authz:account-b:product-one"}  # optional per-product tokens
+    repos: ["your-org/product-one-api"]    # a ticket touching these gets the plan's Security exploratory list
+    # Items listed in that section for a touched repo. They are posted with the plan
+    # to the tracker, so keep each to an id and a neutral route name: no exploit detail.
+    open_items:
+      your-org/product-one-api: ["TM-00: re-check whether still open"]
+
+routes:
+  - id: product-one-record
+    product: product-one
+    title: Record read
+    method: GET                     # GET or HEAD only; anything else is refused
+    url: https://integ-app.example.com/v1/records/{b_object_id}
+    b_object_id: REPLACE-with-an-object-account-B-owns
+    # expect_denied: [401, 403, 404]  # what account A may get (default)
+    # expect_anon: [401, 403]         # what an anonymous call may get (default)
+    # headers: {Accept: application/json}   # no auth, cookie, token or method-override headers

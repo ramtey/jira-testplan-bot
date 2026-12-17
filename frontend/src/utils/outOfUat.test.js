@@ -70,3 +70,25 @@ test('a shape-1 plan renders no new sections', () => {
     assert.doesNotMatch(out, /CODE REVIEW|Code Review|PRE-EXISTING|Pre-existing Behaviour|LOW-CONFIDENCE|Low-confidence/)
   }
 })
+
+// n38: the Security exploratory list (src/app/security_exploratory.py) is
+// shown beside the others, never as a case, and never with a case id.
+const withSecurity = {
+  ...base,
+  security_exploratory: [
+    { product: 'ProductOne', kind: 'authz_pair', route: 'record-read', title: 'Record read',
+      check: 'Account B reads its own object; account A reads B\'s (must be denied); anonymous (must be denied).',
+      how: 'testplan authz-check --route record-read' },
+    { product: 'ProductOne', kind: 'open_item', repo: 'org/api', title: 'TM-00', check: 'Re-check: still open or fixed?' },
+  ],
+}
+
+test('the Security exploratory list renders in both surfaces without case ids', () => {
+  const md = formatTestPlanAsMarkdown(withSecurity, TICKET)
+  const jira = formatTestPlanAsJira(withSecurity)
+  assert.match(md, /## 🛡️ Security Exploratory \(2\)/)
+  assert.match(md, /`testplan authz-check --route record-read`/)
+  assert.match(jira, /SECURITY EXPLORATORY \(2\)/)
+  assert.match(jira, /\[ProductOne\] TM-00: Re-check/)
+  for (const out of [md, jira]) assert.doesNotMatch(out, /security_exploratory:\d/)
+})

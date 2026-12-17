@@ -128,6 +128,14 @@ def no_desktop_notifications(monkeypatch: pytest.MonkeyPatch):
 
 
 @pytest.fixture(autouse=True)
+def no_local_authz_targets(monkeypatch: pytest.MonkeyPatch, tmp_path):
+    """Keep plan generation under test from reading the developer's real
+    authz targets file (n38), so the Security exploratory list stays empty
+    unless a test supplies one."""
+    monkeypatch.setenv("AUTHZ_TARGETS_FILE", str(tmp_path / "no-authz-targets.yaml"))
+
+
+@pytest.fixture(autouse=True)
 def isolated_no_pr_alert_state(monkeypatch: pytest.MonkeyPatch, tmp_path):
     """Keep sweeps under test from reading or writing the real no-PR alert
     state in ~/.jira-testplan-bot, which the live watcher dedupes on."""

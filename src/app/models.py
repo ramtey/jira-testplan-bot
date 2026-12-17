@@ -461,6 +461,11 @@ class TestPlan:
     # them into the plan's "verify by code review / unit test" list. Each:
     # {"title", "why_not_uat", "what_to_verify", "suggested_test", "code_refs"}
     code_review_checks: list[dict] | None = None
+    # n38: the product's authz-pair routes and open items to re-check, from the
+    # local authz targets file (src/app/security_exploratory.py). Outside the
+    # progress key like code_review_checks: no case id, nothing a tester marks;
+    # results are recorded on the UAT run by `testplan authz-check`.
+    security_exploratory: list[dict] | None = None
     # Rule Z: setup several cases share, written once ({"id": "S1", "text"}).
     # The generator writes some; plan_recheck.hoist_shared_preconditions moves
     # identical precondition sentences repeated across cases here too.
