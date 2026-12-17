@@ -10,7 +10,8 @@ opened: 0 of 15 runs reviewed, so none counted toward p3.
 These tests hold the merged pipeline:
 
 * the gap lists only what the run left uncovered, and says which cases a
-  worker cannot clear (wrong build, unmerged PR, CI-only);
+  worker cannot clear (unmerged PR, CI-only), and fills a wrong_build case
+  only from a build proven to contain the fix;
 * a gap worker's results land on the same run, under the same evidence rules,
   and never on a case the run covered;
 * they are proposals until the run is reviewed, like any agent result;
@@ -200,3 +201,166 @@ async def test_routes_gap_gap_result_and_signoff(db, monkeypatch, api, named_tes
         assert r.status_code == 422
     closed = await uat_run_repository.get(db, run.id)
     assert closed.status == "approved" and closed.review["signoff"]["outcome"] == "fail"
+
+
+# --- wrong_build: fillable with a proven build (SK-3280 run 246) ------------------
+#
+# The leg's simulator had a stale app, so 15 cases were Not Run wrong_build. A
+# worker built the app from main (holding the fix) and tested by hand; the gap
+# refused it as not_worker_fixable. Now a worker clears wrong_build only with
+# tested_build naming a commit GitHub shows contains every fix commit.
+
+FIX = "aaaaaaa1"  # TARGETS' MOBILE merge commit in tests.test_uat_runs
+
+
+def _compare(answers):
+    """A fake GitHub compare: ``answers[(fix, head)]`` is the status, or None (failed)."""
+    calls = []
+
+    async def compare(repo, base, head):
+        calls.append((repo, base, head))
+        status = answers.get((base, head), "missing")
+        if status is None:
+            return None
+        if isinstance(status, Exception):
+            raise status
+        return {"status": status, "ahead_by": 0, "behind_by": 3 if status == "behind" else 0}
+    compare.calls = calls
+    return compare
+
+
+async def _run_with_wrong_build(db, monkeypatch):
+    """happy_path:0 passed; happy_path:1 deferred to CI; edge_cases:0 Not Run wrong_build."""
+    from tests.test_uat_runs import API, MOBILE
+
+    await _live_plan(db)
+    builds = [{"repo": MOBILE, "status": "included", "detail": None, "merge_commit": FIX},
+              {"repo": API, "status": "unverified", "detail": None, "merge_commit": "bbbbbbb2"}]
+    run = await _start(db, monkeypatch, builds=builds)
+    await uat_runs.record_result(db, run, leg="mobile", payload=_pass("happy_path:0"))
+    await uat_runs.record_result(db, run, leg="api", payload={
+        "case_id": "happy_path:1", "status": "not_run",
+        "not_run": {"code": "deferred_to_ci", "detail": "contract test in CI"}})
+    leg = run.routing["edge_cases:0"]["leg"]
+    await uat_runs.record_result(db, run, leg=leg, payload={
+        "case_id": "edge_cases:0", "status": "not_run",
+        "not_run": {"code": "wrong_build", "detail": "the simulator app predates the fix"}})
+    from tests.test_uat_review import _finish_rounds
+    run = await _finish_rounds(db, run)
+    assert run.status == "awaiting_review"
+    return run
+
+
+def _wb_entry(out):
+    return next(g for g in out["gap"] if g["id"] == "edge_cases:0")
+
+
+@pytest.mark.asyncio
+async def test_wrong_build_is_listed_as_fillable_with_the_fix_commits(db, monkeypatch):
+    run = await _run_with_wrong_build(db, monkeypatch)
+    out = await uat_gap.gap(db, run)
+    g = _wb_entry(out)
+    assert g["code"] == "wrong_build" and g["worker_can_try"] is True and g["why_not"] is None
+    assert {f["commit"] for f in g["needs_build"]["fix_commits"]} == {FIX}
+    assert "with a build containing" in g["needs_build"]["how"] and FIX in g["needs_build"]["how"]
+    assert "edge_cases:0" in out["worker_case_ids"] and out["build_proof_case_ids"] == ["edge_cases:0"]
+    assert out["blocked_case_ids"] == ["happy_path:1"]  # deferred_to_ci stays blocked
+
+
+@pytest.mark.asyncio
+async def test_wrong_build_with_a_proven_build_is_recorded_with_its_proof(db, monkeypatch):
+    run = await _run_with_wrong_build(db, monkeypatch)
+    compare = _compare({(FIX, "03e2983c"): "ahead"})
+    payload = _pass("edge_cases:0", client_id="wb-1",
+                    tested_build={"commit": "03E2983C", "source": "PilotDev built from origin/main"})
+    got = await uat_gap.record_gap_result(db, run, payload=payload, worker="W → QA · SK-3280",
+                                          compare=compare)
+    assert got["recorded"]
+    assert compare.calls and all(c[1:] == (FIX, "03e2983c") for c in compare.calls)
+    row = [r for r in await uat_run_repository.results_for_run(db, run.id) if r.case_id == "edge_cases:0"][-1]
+    assert row.status == "passed" and row.leg == "gap" and row.observed_build == "03e2983c"
+    assert row.actor["cleared"] == "wrong_build" and row.actor["name"] == "W → QA · SK-3280"
+    proof = row.build_proof
+    assert proof["cleared_code"] == "wrong_build" and "predates the fix" in proof["cleared_detail"]
+    assert proof["tested"] == [{"repo": None, "commit": "03e2983c", "source": "PilotDev built from origin/main"}]
+    assert all(c["contains"] is True for c in proof["checks"])
+    # The review shows it.
+    view = await uat_review.review_view(db, await uat_run_repository.get(db, run.id))
+    case = next(c for c in view["cases"] if c["id"] == "edge_cases:0")
+    assert case["result"]["build_proof"]["cleared_code"] == "wrong_build"
+    assert case["result"]["observed_build"] == "03e2983c"
+
+
+@pytest.mark.asyncio
+async def test_a_bare_sha_in_observed_build_counts_as_the_proof(db, monkeypatch):
+    run = await _run_with_wrong_build(db, monkeypatch)
+    got = await uat_gap.record_gap_result(
+        db, run, payload=_pass("edge_cases:0", observed_build="03e2983c"),
+        compare=_compare({(FIX, "03e2983c"): "identical"}))
+    assert got["recorded"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra,answers,code,words", [
+    ({}, {}, "build_unproven", "mark-gap.sh --build"),
+    ({"observed_build": "Pilot (Dev) v1.0.0 (1)"}, {}, "build_unproven", "tested_build"),
+    ({"tested_build": {"commit": "3327c45"}}, {(FIX, "3327c45"): "behind"}, "build_lacks_fix", "behind"),
+    ({"tested_build": {"commit": "3327c45"}}, {(FIX, "3327c45"): "diverged"}, "build_lacks_fix", "diverged"),
+    ({"tested_build": {"commit": "03e2983c"}}, {(FIX, "03e2983c"): None}, "build_unproven", "GitHub compare failed"),
+    ({"tested_build": {"commit": "03e2983c"}}, {(FIX, "03e2983c"): RuntimeError("boom")}, "build_unproven", "boom"),
+    ({"tested_build": {"commit": "03e2983c", "repo": "acme/other"}}, {}, "build_unproven", "no tested commit"),
+    ({"tested_build": {"commit": "not-a-sha"}}, {}, "bad_tested_build", "hex sha"),
+])
+async def test_wrong_build_is_refused_without_a_proven_build(db, monkeypatch, extra, answers, code, words):
+    run = await _run_with_wrong_build(db, monkeypatch)
+    with pytest.raises(RunRefused) as e:
+        await uat_gap.record_gap_result(db, run, payload={**_pass("edge_cases:0"), **extra},
+                                        compare=_compare(answers))
+    assert e.value.code == code and words in e.value.message
+    rows = await uat_run_repository.results_for_run(db, run.id)
+    assert not any(r.source == "gap_runner" for r in rows)  # fail closed: nothing recorded
+
+
+@pytest.mark.asyncio
+async def test_no_github_access_fails_closed(db, monkeypatch):
+    run = await _run_with_wrong_build(db, monkeypatch)
+
+    async def no_token(repo, base, head):
+        return None
+    monkeypatch.setattr("src.app.github_client.GitHubClient.compare_commits",
+                        lambda self, *a: no_token(*a))
+    with pytest.raises(RunRefused) as e:
+        await uat_gap.record_gap_result(db, run, payload={
+            **_pass("edge_cases:0"), "tested_build": {"commit": "03e2983c"}})
+    assert e.value.code == "build_unproven"
+
+
+@pytest.mark.asyncio
+async def test_a_proof_never_overwrites_a_covered_case_or_clears_other_codes(db, monkeypatch):
+    run = await _run_with_wrong_build(db, monkeypatch)
+    ok = _compare({(FIX, "03e2983c"): "ahead", ("bbbbbbb2", "03e2983c"): "ahead"})
+    proof = {"tested_build": {"commit": "03e2983c"}}
+    with pytest.raises(RunRefused) as e:
+        await uat_gap.record_gap_result(db, run, payload={**_pass("happy_path:0"), **proof}, compare=ok)
+    assert e.value.code == "case_covered"
+    with pytest.raises(RunRefused) as e:
+        await uat_gap.record_gap_result(db, run, payload={**_pass("happy_path:1"), **proof}, compare=ok)
+    assert e.value.code == "not_worker_fixable"
+    assert ok.calls == []  # neither reached the build check
+
+
+def test_wrong_build_with_no_fix_commit_stays_blocked():
+    g = uat_gap._gap_entry({"id": "x:0", "builds": [{"repo": "a/b", "merge_commit": None}],
+                            "result": {"status": "not_run", "not_run": {"code": "wrong_build", "detail": "d"}}})
+    assert g["worker_can_try"] is False and "no fix commit" in g["why_not"] and g["needs_build"] is None
+
+
+@pytest.mark.asyncio
+async def test_route_takes_tested_build(db, monkeypatch, api):
+    run = await _run_with_wrong_build(db, monkeypatch)
+    async with api as c:
+        r = await c.post(f"/uat-runs/{run.id}/gap/results", json={**_pass("edge_cases:0"), "worker": "w"})
+        assert r.status_code == 409 and r.json()["detail"]["error"] == "build_unproven"
+        assert "--build" in r.json()["detail"]["message"]
+        g = (await c.get(f"/uat-runs/{run.id}/gap")).json()
+        assert g["build_proof_case_ids"] == ["edge_cases:0"]

@@ -78,6 +78,9 @@ def uat_gap_cmd(
         for g in out["gap"]:
             tag = "TEST " if g["worker_can_try"] else "SKIP "
             why = g["detail"] if g["worker_can_try"] else g["why_not"]
+            if g.get("needs_build"):
+                want = ", ".join(f"{f['repo']}@{f['commit'][:9]}" for f in g["needs_build"]["fix_commits"])
+                why = f"with a build containing {want} (record with mark-gap.sh --build <sha>)"
             print(f"  {tag}[{g['id']}] {g['title']} — {g['code']}: {why}")
     if not out["open"]:
         typer.echo(f"GAP CLOSED: run {out['run_id']} is {out['status']}; gap results go on a run "

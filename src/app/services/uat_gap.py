@@ -24,6 +24,7 @@ Now there is one pipeline:
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 
 from motor.motor_asyncio import AsyncIOMotorDatabase
@@ -52,12 +53,20 @@ SIGNOFF_TRACKER_OUTCOME = "signed_off"
 # missing simulator, OS setting, fixture, token, permission, or no result at
 # all) is something a worker with more access than a headless leg can try.
 WORKER_CANNOT_FIX: dict[str, str] = {
-    "wrong_build": "the environment does not run the fix yet; wait for the deploy",
     "pr_not_merged": "the change is not merged",
     "waiting_for_build": "waiting for a deploy",
     "deferred_to_ci": "CI runs this; not a hand test",
     "plan_changed": "the plan changed after the run started; rerun on the live plan",
 }
+
+# Not Run codes a worker clears only with proof that it tested a build holding
+# the fix (SK-3280 run 246: the leg's simulator had a stale app, a worker built
+# one from main and tested it). The result must name the commit it tested
+# (``tested_build``), and the server shows that commit contains every fix
+# commit of the case's builds before it records anything. Fail-closed.
+BUILD_PROOF_CODES = frozenset({"wrong_build"})
+
+_SHA = re.compile(r"^[0-9a-fA-F]{7,40}$")
 
 
 async def runs_touching(db: AsyncIOMotorDatabase, ticket_key: str, *, limit: int = 20) -> list[UatRun]:
@@ -89,6 +98,17 @@ def _gap_entry(case: dict) -> dict | None:
     not_run = (result or {}).get("not_run") or case.get("routed_not_run") or None
     code = (not_run or {}).get("code")
     cannot = WORKER_CANNOT_FIX.get(code or "")
+    needs_build = None
+    if code in BUILD_PROOF_CODES:
+        fixes = fix_commits_for(case)
+        if fixes:
+            want = ", ".join(f"{f['repo']}@{f['commit'][:9]}" for f in fixes)
+            needs_build = {"fix_commits": fixes,
+                           "how": f"with a build containing {want}: record with tested_build "
+                                  f"(mark-gap.sh --build <sha>) naming the commit you tested"}
+        else:
+            cannot = ("the run's builds record no fix commit for this case, so no build can be "
+                      "shown to contain the fix")
     return {
         "id": case["id"], "section": case.get("section"), "title": case.get("title"),
         "surface": case.get("surface"), "repos": case.get("repos") or [],
@@ -100,8 +120,21 @@ def _gap_entry(case: dict) -> dict | None:
         "last_source": (result or {}).get("source"),
         "worker_can_try": cannot is None,
         "why_not": cannot,
+        # Set for a wrong_build case: fillable only from a build holding these commits.
+        "needs_build": needs_build,
         "case": case.get("case"),
     }
+
+
+def fix_commits_for(case: dict) -> list[dict]:
+    """``[{"repo", "commit"}]``: the merged fix commit of each repo the case runs on."""
+    out, seen = [], set()
+    for b in case.get("builds") or []:
+        repo, sha = b.get("repo"), b.get("merge_commit")
+        if repo and sha and (repo, sha) not in seen:
+            seen.add((repo, sha))
+            out.append({"repo": repo, "commit": sha})
+    return out
 
 
 async def gap(db: AsyncIOMotorDatabase, run: UatRun) -> dict:
@@ -122,7 +155,82 @@ async def gap(db: AsyncIOMotorDatabase, run: UatRun) -> dict:
         "gap": gaps,
         "worker_case_ids": [g["id"] for g in gaps if g["worker_can_try"]],
         "blocked_case_ids": [g["id"] for g in gaps if not g["worker_can_try"]],
+        # The subset of worker_case_ids a worker fills only with a build proof.
+        "build_proof_case_ids": [g["id"] for g in gaps if g["worker_can_try"] and g["needs_build"]],
     }
+
+
+def tested_builds(payload: dict) -> list[dict]:
+    """``[{"repo", "commit", "source"}]`` the worker says it tested, or RunRefused.
+
+    ``tested_build`` is one ``{commit, source?, repo?}`` or a list of them; a
+    bare sha in ``observed_build`` counts as one with no repo. A commit with
+    no repo stands for every repo of the case.
+    """
+    raw = payload.get("tested_build")
+    items = raw if isinstance(raw, list) else [raw] if raw else []
+    if not items and _SHA.match(str(payload.get("observed_build") or "").strip()):
+        items = [{"commit": payload["observed_build"].strip(), "source": "observed_build"}]
+    out = []
+    for it in items:
+        if isinstance(it, str):
+            it = {"commit": it}
+        commit = str((it or {}).get("commit") or "").strip() if isinstance(it, dict) else ""
+        if not _SHA.match(commit):
+            raise RunRefused("bad_tested_build",
+                             f"tested_build commit must be a 7-40 character hex sha, got {commit!r}",
+                             status=422)
+        out.append({"repo": (it.get("repo") or "").strip() or None, "commit": commit.lower(),
+                    "source": (str(it.get("source") or "").strip() or None)})
+    return out
+
+
+async def prove_build(fixes: list[dict], tested: list[dict], *, compare=None) -> dict:
+    """Whether the tested build(s) contain every fix commit. Never raises.
+
+    ``proven`` is True only when every fix was compared and found in the
+    tested commit for its repo. ``missing`` lists fixes shown absent;
+    ``unknown`` the ones nobody could tell (no tested commit for the repo, no
+    GitHub access, a failed compare): both refuse.
+    """
+    from .. import mobile_build
+    from ..db.base import utcnow
+
+    if compare is None:
+        try:
+            from ..github_client import GitHubClient
+
+            compare = GitHubClient().compare_commits
+        except Exception as e:
+            logger.warning("no GitHub client for the gap build proof: %s", e)
+    checks, missing, unknown = [], [], []
+    for f in fixes:
+        repo, fix = f["repo"], f["commit"]
+        head = next((t for t in tested if t["repo"] == repo), None) or next(
+            (t for t in tested if t["repo"] is None), None)
+        if head is None:
+            why, ok = f"no tested commit named for {repo}", None
+        else:
+            try:
+                ok, why = await mobile_build._contains_remote(compare, repo, fix, head["commit"])
+            except Exception as e:
+                ok, why = None, f"{type(e).__name__}: {e}"
+        check = {"repo": repo, "fix": fix, "tested": head["commit"] if head else None,
+                 "contains": ok, "why": why}
+        checks.append(check)
+        if ok is False:
+            missing.append(check)
+        elif ok is None:
+            unknown.append(check)
+    return {"proven": bool(fixes) and not missing and not unknown,
+            "fix_commits": fixes, "tested": tested, "checks": checks,
+            "missing": missing, "unknown": unknown, "checked_at": utcnow().isoformat()}
+
+
+def _describe(check: dict) -> str:
+    t = (check.get("tested") or "?")[:9]
+    return (f"{check['repo']} {t} vs fix {check['fix'][:9]}"
+            + (f": {check['why']}" if check.get("why") else ""))
 
 
 async def _refresh_counts(db, run: UatRun) -> dict[str, int]:
@@ -137,13 +245,17 @@ async def _refresh_counts(db, run: UatRun) -> dict[str, int]:
 
 
 async def record_gap_result(db: AsyncIOMotorDatabase, run: UatRun, *, payload: dict,
-                            worker: str | None = None) -> dict:
+                            worker: str | None = None, compare=None) -> dict:
     """One gap worker result, written onto `run` as leg ``gap``.
 
     Idempotent on ``client_id``. Refused: a run not awaiting review, a case
     outside the run, a case the run already covered (``case_covered``) or one
     no worker can clear (``not_worker_fixable``), and the same evidence and
-    reason rules as a dispatcher leg.
+    reason rules as a dispatcher leg. A ``wrong_build`` case is recorded only
+    with ``tested_build`` naming a commit shown (GitHub compare) to contain
+    every fix commit of the case: no proof or an unknown answer is
+    ``build_unproven``, a commit without the fix ``build_lacks_fix``. The proof
+    is kept on the result (``build_proof``) for the review.
     """
     client_id = payload.get("client_id")
     if client_id:
@@ -170,8 +282,16 @@ async def record_gap_result(db: AsyncIOMotorDatabase, run: UatRun, *, payload: d
                          worker_case_ids=current["worker_case_ids"])
     status, evidence, not_run = validate_result(payload)
     await check_backend_evidence(db, run, case_id, status, evidence)
+    build_proof = None
+    observed_build = payload.get("observed_build")
+    if entry.get("needs_build"):
+        build_proof = await _require_build_proof(run, case_id, entry, payload, compare=compare)
+        observed_build = ", ".join(
+            (f"{t['repo']}@" if t["repo"] else "") + t["commit"] for t in build_proof["tested"])
     name = (worker or "").strip() or DEFAULT_WORKER
     actor = {"kind": "agent", "name": name, "leg": GAP_LEG, "run_id": run.id}
+    if build_proof:
+        actor["cleared"] = entry["code"]
     try:
         row = await _record(
             db, run, case_id=case_id, status=status, actor=actor, source=GAP_SOURCE,
@@ -179,8 +299,9 @@ async def record_gap_result(db: AsyncIOMotorDatabase, run: UatRun, *, payload: d
             flaky=bool(payload.get("flaky")), attempts=int(payload.get("attempts") or 1),
             started_at=payload.get("started_at"), finished_at=payload.get("finished_at"),
             observed_environment=payload.get("observed_environment"),
-            observed_build=payload.get("observed_build"),
+            observed_build=observed_build,
             failure_group=payload.get("failure_group"),
+            build_proof=build_proof,
         )
     except Exception as e:
         if client_id and type(e).__name__ == "DuplicateKeyError":
@@ -189,6 +310,36 @@ async def record_gap_result(db: AsyncIOMotorDatabase, run: UatRun, *, payload: d
         raise
     tally = await _refresh_counts(db, run)
     return {"recorded": True, "duplicate": False, "result_id": row.id, "counts": tally}
+
+
+async def _require_build_proof(run: UatRun, case_id: str, entry: dict, payload: dict, *,
+                               compare=None) -> dict:
+    """The build proof for a wrong_build case, or RunRefused. Fail-closed."""
+    fixes = entry["needs_build"]["fix_commits"]
+    want = ", ".join(f"{f['repo']}@{f['commit'][:9]}" for f in fixes)
+    how = (f"build the app from a commit containing {want}, test on it, and re-send with "
+           f"tested_build {{commit, source}} (mark-gap.sh --build <sha> --build-source \"<how built>\")")
+    tested = tested_builds(payload)
+    if not tested:
+        raise RunRefused("build_unproven",
+                         f"{case_id} is Not Run {entry['code']}: a gap result needs proof you tested a "
+                         f"build containing the fix. To fill it, {how}",
+                         fix_commits=fixes)
+    proof = await prove_build(fixes, tested, compare=compare)
+    if proof["missing"]:
+        raise RunRefused("build_lacks_fix",
+                         f"{case_id}: the build you tested lacks the fix ("
+                         + "; ".join(_describe(c) for c in proof["missing"]) + f"). To fill it, {how}",
+                         fix_commits=fixes, checks=proof["checks"])
+    if not proof["proven"]:
+        raise RunRefused("build_unproven",
+                         f"{case_id}: could not show the tested build contains the fix; checked "
+                         + "; ".join(_describe(c) for c in proof["unknown"])
+                         + ". Nothing recorded; retry once GitHub answers, or name the repo per commit "
+                           "(--build owner/repo@sha)",
+                         fix_commits=fixes, checks=proof["checks"])
+    return {"cleared_code": entry["code"], "cleared_detail": entry.get("detail"),
+            **{k: proof[k] for k in ("fix_commits", "tested", "checks", "checked_at")}}
 
 
 def signed_off(run: UatRun) -> bool:

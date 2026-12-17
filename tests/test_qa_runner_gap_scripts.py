@@ -29,8 +29,8 @@ def _gap(run_id=235, status="awaiting_review", worker=("edge_cases:0",), blocked
          key="SK-1"):
     gap = ([{"id": c, "title": f"Case {c}", "code": "permission_denied", "detail": "simctl ui denied",
              "worker_can_try": True, "why_not": None} for c in worker]
-           + [{"id": c, "title": f"Case {c}", "code": "wrong_build", "detail": "web build only",
-               "worker_can_try": False, "why_not": "the environment does not run the fix yet"} for c in blocked])
+           + [{"id": c, "title": f"Case {c}", "code": "pr_not_merged", "detail": "#9 not merged",
+               "worker_can_try": False, "why_not": "the change is not merged"} for c in blocked])
     return {"run_id": run_id, "ticket_key": key, "covered_keys": [], "status": status,
             "open": status == "awaiting_review", "plan_id": 900, "plan_version": 2,
             "progress_key": f"{key}:1-1-0-0", "evidence_dir": "/e", "counts": {}, "total_cases": 3,
@@ -46,6 +46,12 @@ GETS = {
     "/uat-runs/235/gap": (200, _gap()),
     "/uat-runs/77/gap": (200, _gap(run_id=77, key="SK-9")),
 }
+_WB = _gap(key="SK-6", worker=(), blocked=())
+_WB["gap"] = [{"id": "happy_path:0", "title": "Case hp0", "code": "wrong_build", "detail": "stale app",
+               "worker_can_try": True, "why_not": None,
+               "needs_build": {"fix_commits": [{"repo": "acme/app", "commit": "03e2983c0a58"}], "how": "x"}}]
+_WB["worker_case_ids"] = _WB["build_proof_case_ids"] = ["happy_path:0"]
+GETS["/tickets/SK-6/uat-gap"] = (200, _WB)
 POSTS: list[dict] = []
 
 
@@ -95,7 +101,7 @@ def test_gap_list_names_only_the_cases_to_test(bot_url):
     r = _sh(bot_url, "gap-list.sh", "sk-1")
     assert r.returncode == 0, r.stderr
     assert "TEST [edge_cases:0]" in r.stdout and "SKIP [happy_path:1]" in r.stdout
-    assert "the environment does not run the fix yet" in r.stdout
+    assert "the change is not merged" in r.stdout
     assert "GAP RUN: 235 — test only: edge_cases:0" in r.stderr
 
 
@@ -160,3 +166,38 @@ def test_mark_gap_not_run_dry_run_sends_nothing(bot_url):
             "--code", "missing_fixture", "--detail", "needs a mixed-case office", "--dry-run")
     assert r.returncode == 0 and POSTS == []
     assert json.loads(r.stdout)["not_run"] == {"code": "missing_fixture", "detail": "needs a mixed-case office"}
+
+
+@needs_tools
+def test_gap_list_says_which_build_a_wrong_build_case_needs(bot_url):
+    r = _sh(bot_url, "gap-list.sh", "SK-6")
+    assert r.returncode == 0, r.stderr
+    assert "TEST [happy_path:0]" in r.stdout
+    assert "needs a build containing acme/app@03e2983c0 (mark-gap.sh --build <sha>)" in r.stdout
+
+
+@needs_tools
+def test_mark_gap_build_flag_sends_the_proof(bot_url):
+    POSTS.clear()
+    r = _sh(bot_url, "mark-gap.sh", "--run", "235", "--case", "edge_cases:0", "--status", "passed",
+            "--evidence", "assertion", "x", "--build", "acme/app@03e2983c", "--build", "0123abcd",
+            "--build-source", "PilotDev from origin/main")
+    assert r.returncode == 0, r.stderr
+    sent = POSTS[-1]
+    assert sent["tested_build"] == [
+        {"commit": "03e2983c", "repo": "acme/app", "source": "PilotDev from origin/main"},
+        {"commit": "0123abcd", "source": "PilotDev from origin/main"}]
+    assert sent["observed_build"] == "03e2983c, 0123abcd"
+
+
+@needs_tools
+@pytest.mark.parametrize("args,said", [
+    (("--build", "xyz"), "7-40 character commit sha"),
+    (("--build", "not a repo@0123abcd"), "owner/repo"),
+    (("--build-source", "made it"), "--build-source needs --build"),
+])
+def test_mark_gap_refuses_a_bad_build_before_sending(bot_url, args, said):
+    POSTS.clear()
+    r = _sh(bot_url, "mark-gap.sh", "--run", "235", "--case", "edge_cases:0", "--status", "passed",
+            "--evidence", "assertion", "x", *args)
+    assert r.returncode == 1 and said in r.stderr and POSTS == []

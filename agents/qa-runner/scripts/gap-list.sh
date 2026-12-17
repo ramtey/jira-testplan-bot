@@ -10,7 +10,9 @@ set -euo pipefail
 #   gap-list.sh SK-3268 --json       the full payload (each case's steps included)
 #
 # Each line is TEST (a worker can try it) or SKIP (a worker cannot clear it:
-# wrong build, unmerged PR, CI-only, plan changed).
+# unmerged PR, CI-only, plan changed). A TEST line that says "needs a build
+# containing <repo>@<sha>" (Not Run wrong_build) is fillable only from a build
+# holding that commit: record it with mark-gap.sh --build <sha>.
 #
 # Exit codes, a contract the runner acts on:
 #   0  the run awaits review and has cases to TEST: test exactly those
@@ -72,7 +74,7 @@ else
     "run \(.run_id) · \(.ticket_key) · \(.status) · plan \(.plan_id) v\(.plan_version) · progress key \(.progress_key)",
     "covered \(.covered)/\(.total_cases); TEST \(.worker_case_ids | length); SKIP \(.blocked_case_ids | length)",
     "evidence_dir \(.evidence_dir // "none")",
-    (.gap[] | "  \(if .worker_can_try then "TEST" else "SKIP" end) [\(.id)] \(.title) — \(.code): \(if .worker_can_try then .detail else .why_not end)")'
+    (.gap[] | "  \(if .worker_can_try then "TEST" else "SKIP" end) [\(.id)] \(.title) — \(.code): \(if .needs_build then "needs a build containing \(.needs_build.fix_commits | map("\(.repo)@\(.commit[0:9])") | join(", ")) (mark-gap.sh --build <sha>)" elif .worker_can_try then .detail else .why_not end)")'
 fi
 
 if [[ "$(printf '%s' "$BODY" | jq -r '.open')" != "true" ]]; then

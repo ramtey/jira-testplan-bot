@@ -55,6 +55,9 @@ class RunnerResultRequest(BaseModel):
 class GapResultRequest(RunnerResultRequest):
     # Who tested it, as shown on the result ("qa-runner (gap)" when unset).
     worker: str | None = Field(default=None, max_length=80)
+    # Proof for a wrong_build case: the build tested, {commit, source?, repo?}
+    # or a list of them; the server checks it contains the fix (uat_gap).
+    tested_build: dict[str, Any] | list[dict[str, Any]] | None = None
 
 
 class SignoffRequest(BaseModel):

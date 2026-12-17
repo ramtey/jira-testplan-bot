@@ -92,6 +92,13 @@ function CaseRow({ c, open, onOverride, busy }) {
         <div className="uat-detail">Skipped as already passed, but that pass was withdrawn afterwards; nothing ran it.</div>
       )}
       {r?.not_run?.detail && <div className="uat-detail">{r.not_run.detail}</div>}
+      {r?.build_proof && (
+        <div className="uat-detail">
+          Cleared {r.build_proof.cleared_code} on a proven build: tested{' '}
+          {(r.build_proof.tested || []).map((t) => `${t.commit.slice(0, 9)}${t.source ? ` (${t.source})` : ''}`).join(', ')}
+          , which contains {(r.build_proof.fix_commits || []).map((f) => `${f.repo} ${f.commit.slice(0, 9)}`).join(', ')}.
+        </div>
+      )}
       <Evidence result={r} />
       {r?.draft_note && <div className="uat-detail">{r.draft_note}</div>}
       {open && (

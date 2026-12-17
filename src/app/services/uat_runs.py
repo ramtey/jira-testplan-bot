@@ -985,9 +985,14 @@ def counts(results: list[CaseResult], skipped=(), unresolved=()) -> dict[str, in
 
 
 def _result_view(r: CaseResult) -> dict:
-    return {"case_id": r.case_id, "status": r.status, "not_run": r.not_run,
-            "evidence": r.evidence, "leg": r.leg, "source": r.source, "flaky": r.flaky,
-            "recorded_at": r.created_at.isoformat() if r.created_at else None}
+    out = {"case_id": r.case_id, "status": r.status, "not_run": r.not_run,
+           "evidence": r.evidence, "leg": r.leg, "source": r.source, "flaky": r.flaky,
+           "recorded_at": r.created_at.isoformat() if r.created_at else None}
+    if getattr(r, "build_proof", None):
+        # A gap worker cleared a wrong_build with a proven build (uat_gap).
+        out["build_proof"] = r.build_proof
+        out["observed_build"] = r.observed_build
+    return out
 
 
 async def _skips(db, run: UatRun, latest: dict[str, CaseResult], *,

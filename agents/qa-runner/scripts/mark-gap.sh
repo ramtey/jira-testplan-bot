@@ -9,6 +9,9 @@ set -euo pipefail
 #     --evidence assertion "Title wraps at AX5; no truncation"
 #   mark-gap.sh --run 235 --case happy_path:2 --status not_run \
 #     --code missing_fixture --detail "needs a broker account with a mixed-case office"
+#   mark-gap.sh --run 246 --case happy_path:0 --status passed \
+#     --build 03e2983c --build-source "PilotDev built from origin/main" \
+#     --evidence screenshot /path/01-sk3280-hp0.png
 #
 #   --run       the run id from gap-list.sh                       (required)
 #   --case      a TEST case id from gap-list.sh                   (required)
@@ -23,6 +26,13 @@ set -euo pipefail
 #               permission_denied (no access or a denied tool/account),
 #               plan_changed, pr_not_merged, run_aborted, run_cancelled,
 #               waiting_for_build, wrong_build
+#   --build     the commit of the build you tested: <sha> or <owner/repo>@<sha>,
+#               repeatable (one per repo). Required for a case gap-list.sh
+#               shows as "needs a build containing <sha>" (Not Run wrong_build):
+#               the bot checks the commit contains the fix and refuses
+#               otherwise (build_unproven / build_lacks_fix).
+#   --build-source  how that build was made, recorded with it
+#               (e.g. "PilotDev built from origin/main")
 #   --worker    who tested, shown on the result (default "qa-runner (gap)")
 #   --client-id a stable id so a retry is not recorded twice (default:
 #               run-case-status-evidence hash)
@@ -30,13 +40,16 @@ set -euo pipefail
 #
 # Exit: 0 recorded (or already recorded); 1 refused (the bot says why: a case
 # the run already covered, one no worker can clear, a run not awaiting review,
-# missing evidence); 4 the bot could not be asked.
+# missing evidence, a build not shown to contain the fix); 4 the bot could not
+# be asked.
 
 BOT_URL="${TEST_PLAN_BOT_URL:-http://localhost:8000}"
 RUN=""; CASE=""; STATUS=""; CODE=""; DETAIL=""; WORKER=""; CLIENT_ID=""; DRY=0
+BUILD_SOURCE=""
 EVIDENCE='[]'
+BUILDS='[]'
 
-usage() { sed -n '4,34p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 1; }
+usage() { sed -n '4,45p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 1; }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -47,6 +60,13 @@ while [[ $# -gt 0 ]]; do
     --detail)    DETAIL="${2:-}"; shift 2 ;;
     --worker)    WORKER="${2:-}"; shift 2 ;;
     --client-id) CLIENT_ID="${2:-}"; shift 2 ;;
+    --build-source) BUILD_SOURCE="${2:-}"; shift 2 ;;
+    --build)
+      b="${2:-}"; shift 2 || { echo "Error: --build needs <sha> or <owner/repo>@<sha>" >&2; exit 1; }
+      if [[ "$b" == *@* ]]; then brepo="${b%@*}"; bsha="${b##*@}"; else brepo=""; bsha="$b"; fi
+      [[ "$bsha" =~ ^[0-9a-fA-F]{7,40}$ ]] || { echo "Error: --build needs a 7-40 character commit sha, got '$b'" >&2; exit 1; }
+      [[ -z "$brepo" || "$brepo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "Error: --build repo must be owner/repo, got '$brepo'" >&2; exit 1; }
+      BUILDS=$(jq -c --arg r "$brepo" --arg c "$bsha" '. + [{commit: $c} + (if $r != "" then {repo: $r} else {} end)]' <<< "$BUILDS") ;;
     --dry-run)   DRY=1; shift ;;
     --evidence)
       [[ $# -ge 3 ]] || { echo "Error: --evidence needs <kind> <ref-or-text>" >&2; exit 1; }
@@ -71,14 +91,22 @@ if [[ "$STATUS" == "not_run" ]]; then
 elif [[ "$EVIDENCE" == "[]" ]]; then
   echo "Error: a $STATUS result needs at least one --evidence" >&2; exit 1
 fi
+if [[ -n "$BUILD_SOURCE" && "$BUILDS" == "[]" ]]; then
+  echo "Error: --build-source needs --build <sha>" >&2; exit 1
+fi
+if [[ "$BUILDS" != "[]" ]]; then
+  BUILDS=$(jq -c --arg s "$BUILD_SOURCE" 'map(. + (if $s != "" then {source: $s} else {} end))' <<< "$BUILDS")
+fi
 if [[ -z "$CLIENT_ID" ]]; then
-  CLIENT_ID="gap-$RUN-$CASE-$STATUS-$(printf '%s%s%s' "$EVIDENCE" "$CODE" "$DETAIL" | shasum -a 256 | cut -c1-16)"
+  BUILD_PART=""; [[ "$BUILDS" != "[]" ]] && BUILD_PART="$BUILDS"
+  CLIENT_ID="gap-$RUN-$CASE-$STATUS-$(printf '%s%s%s%s' "$EVIDENCE" "$CODE" "$DETAIL" "$BUILD_PART" | shasum -a 256 | cut -c1-16)"
 fi
 
 PAYLOAD=$(jq -cn --arg c "$CASE" --arg s "$STATUS" --argjson e "$EVIDENCE" --arg id "$CLIENT_ID" \
-  --arg w "$WORKER" --arg code "$CODE" --arg detail "$DETAIL" '
+  --arg w "$WORKER" --arg code "$CODE" --arg detail "$DETAIL" --argjson b "$BUILDS" '
   {case_id: $c, status: $s, evidence: $e, client_id: $id}
   + (if $w != "" then {worker: $w} else {} end)
+  + (if ($b | length) > 0 then {tested_build: $b, observed_build: ($b | map(.commit) | join(", "))} else {} end)
   + (if $s == "not_run" then {not_run: {code: $code, detail: $detail}} else {} end)')
 
 if [[ $DRY -eq 1 ]]; then

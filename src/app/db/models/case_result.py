@@ -60,6 +60,10 @@ class CaseResult(DocumentBase):
     case_title: str | None = None
     observed_environment: str | None = None
     observed_build: str | None = None
+    # A gap worker's proof that it tested a build holding the fix, when its
+    # result clears a wrong_build case: {cleared_code, cleared_detail,
+    # fix_commits, tested, checks, checked_at} (services/uat_gap.py).
+    build_proof: dict[str, Any] | None = None
     failure_group: str | None = None
     flaky: bool = False
     attempts: int = 1

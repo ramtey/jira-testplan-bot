@@ -46,7 +46,7 @@ The automatic UAT run (the dispatcher's, under `/uat-runs/…`) is the record of
 | Exit | Meaning | What you do |
 |---|---|---|
 | 0 | The run awaits review; `GAP RUN: <id> — test only: <ids>` on stderr | Test **exactly** the `TEST` cases, under their ids. Never run a covered case again, and never a `SKIP` one. |
-| 3 | Nothing for a worker: every case is covered, or blocked on something you cannot clear (wrong build, unmerged PR, CI-only, plan changed) | Run nothing. Report the `SKIP` lines as they are and stop. |
+| 3 | Nothing for a worker: every case is covered, or blocked on something you cannot clear (unmerged PR, CI-only, plan changed) | Run nothing. Report the `SKIP` lines as they are and stop. |
 | 4 | The bot could not be asked (down, or a backend that predates the gap route) | Stop and report it. **Never** fall back to running the whole plan: that is the parallel run this mode exists to end. |
 | 5 | The run is not awaiting review yet (still running, or waiting for a deploy), or it is already reviewed | Stop and report the status. Gap results are refused until it awaits review, and after review the decision is made. |
 | 6 | No UAT run exists for the ticket | Stop and say so. Don't start a full parallel run; the person who started you decides what next. |
@@ -61,6 +61,8 @@ bash ~/.claude/agents/qa-runner/scripts/mark-gap.sh --run 235 --case edge_cases:
 bash ~/.claude/agents/qa-runner/scripts/mark-gap.sh --run 235 --case happy_path:2 --status not_run \
   --code missing_fixture --detail "needs a broker account whose top offices include a mixed-case office"
 ```
+
+   **A `TEST` line that says `needs a build containing <repo>@<sha>`** (Not Run `wrong_build`: the leg's app or environment did not hold the fix) is fillable only from a build you made or found that contains that commit. Build it (for the Expo app, a simulator build from `origin/main` or any commit at or after the fix), test on it, and pass the commit you built with `--build <sha>` (`--build <owner/repo>@<sha>` per repo when the case spans several) plus `--build-source "<how you built it>"`. The bot checks the commit contains the fix on GitHub before recording. `REFUSED (… build_unproven)` means no `--build`, or GitHub could not answer: nothing was recorded; `REFUSED (… build_lacks_fix)` means your build predates the fix: rebuild. If you cannot make such a build, record nothing for those cases and report them.
 
    Evidence rules match the headless legs: a pass or failure needs at least one `--evidence` (`screenshot`, `video_ts`, `http`, `log`, `unit_test` with a path or ref; `assertion` with text); a Not Run needs a known code and a detail. `REFUSED (… case_covered)` means the run already has a result there: drop the case. `REFUSED (… not_worker_fixable)` means it is blocked on something testing cannot clear. Exit 4 means nothing was recorded: re-run the same command (its `client_id` makes a retry safe).
 4. **Your results are proposals on the run.** Nothing ticks the checklist or reaches Jira until a person reviews the run (in the review panel, or by signing the ticket off). So Step 6 (`mark-passed.sh`) and Step 8 (posting) **do not apply in gap mode**: don't write a QA note or move the ticket.
