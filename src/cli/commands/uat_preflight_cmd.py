@@ -9,8 +9,11 @@ blocked_environment instead of failing its cases.
 
 By default a login whose session is gone is only reported: --sign-in lets it
 make the one automatic sign-in the dispatcher would (same hourly Okta guard).
-Android profiles: `testplan uat-android-check <profile>` boots the emulator,
-installs the build and runs the same health probe.
+Android profiles: an android login is checked on the profile's own emulator
+(booted here and shut down again unless it was already running); --sign-in
+makes the dispatcher's fresh Okta sign-in on the installed build.
+`testplan uat-android-check <profile>` also installs the build and runs the
+health probe.
 
     testplan uat-preflight files
     testplan uat-preflight ios-client --udid <your own simulator>
@@ -36,6 +39,44 @@ console = Console()
 def _step(ok: bool | None, what: str, detail: str = "") -> None:
     mark = {True: "[green]✓[/green]", False: "[red]✗[/red]", None: "[yellow]–[/yellow]"}[ok]
     console.print(f"{mark} {escape(what)}" + (f": {escape(detail)}" if detail else ""))
+
+
+def _android_logins(profile: dict, droid: dict, logins: list[dict], sign_in: bool) -> str | None:
+    """Boot the profile's own emulator (never another AVD), probe or sign in
+    each android login on the installed build, and stop the emulator again
+    unless it was already running. A problem, or None."""
+    from pathlib import Path
+    import time
+
+    from ...app.config import settings
+    from ...uat_mcp import android
+
+    out_dir = (Path(settings.uat_evidence_root).expanduser() / "android-preflight"
+               / time.strftime("%Y%m%d-%H%M%S"))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        booted = android.boot(droid["avd"], droid["port"], log=out_dir / "android-emulator.log")
+    except (android.AndroidError, OSError) as e:
+        return f"emulator {droid['avd']}: {e}"
+    try:
+        for login in logins:
+            who = f"{login['label']} (android)"
+            if sign_in:
+                problem = leg._sign_in_once(profile, login, evidence=out_dir)
+                if problem:
+                    return problem
+                continue
+            code, line = leg._run_signin(leg._signin_cmd(profile, login, probe=True), timeout=180)
+            if code != 0:
+                reason = leg.SIGNIN_REASON.get(code, f"exit {code}")
+                said = line if line.startswith(reason) else f"{reason}: {line}"
+                return f"needs sign-in as {who}: {said} (re-run with --sign-in to sign in once)"
+        return None
+    finally:
+        if booted["booted_here"]:
+            problem = android.stop(droid["avd"], droid["port"])
+            if problem:
+                console.print(f"[yellow]emulator not stopped: {escape(problem)}[/yellow]")
 
 
 def uat_preflight(
@@ -68,9 +109,10 @@ def uat_preflight(
     protected, guard_problem = leg.guard_accounts()
     check(f"protected accounts ({len(protected)} configured)", guard_problem)
 
-    if leg._leg_android(profile):
-        _step(None, "android", f"run `testplan uat-android-check {profile_name}` for the emulator, build and "
-                               "app health (it boots the profile's own emulator)")
+    droid = leg._leg_android(profile)
+    if droid:
+        _step(None, "android", f"run `testplan uat-android-check {profile_name}` for the build and app health; "
+                               "logins are checked below on the profile's own emulator")
     elif leg._leg_udid(profile):
         if device:
             check(f"simulator {leg._leg_udid(profile)}", leg._preflight_device(profile))
@@ -80,8 +122,17 @@ def uat_preflight(
         _step(None, "device", "none (web/backend profile)")
 
     logins = leg._logins(profile)
+    android_logins = [x for x in logins if x["surface"] == "android"]
+    logins = [x for x in logins if x["surface"] != "android"]
+    if android_logins and not problems:
+        if device:
+            check(f"android logins {', '.join(x['label'] for x in android_logins)}",
+                  _android_logins(profile, droid, android_logins, sign_in))
+        else:
+            _step(None, "android logins", "skipped (--no-device)")
     if not logins:
-        _step(None, "logins", "the profile names none")
+        if not android_logins:
+            _step(None, "logins", "the profile names none")
     elif problems:
         _step(None, "logins", "not checked: fix the problems above first")
     elif sign_in:

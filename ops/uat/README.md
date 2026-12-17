@@ -86,7 +86,25 @@ The runner drives the app with the `testplan-uat` server's `android_*` tools
 `android_key`, `android_app`, `android_screenshot`, `android_settings`,
 `android_record`), bound to that emulator through `UAT_ANDROID_SERIAL`; it has
 no adb and no iOS simulator server. `testplan uat-android-check <profile>
-[--apk PATH]` runs the same boot, install, launch and screenshot with no run.
+[--apk PATH] [--sign-in]` runs the same boot, install, launch and screenshot with no run.
+
+**Sign-in (n45).** A login `{"label": ..., "surface": "android", "vault": {"env",
+"mount", "path", "user_key", "password_key"}}` makes the preflight sign in fresh
+after the install: `android-signin.sh` reads the credentials with
+`vault-safe.sh exec` (an expired token is exit 6, never a browser login) and
+pipes them to `src/uat_mcp/android_signin.py`, which clears the app's and every
+browser's data, taps Login and Continue on the app's own screen, then types the
+username and the password blind into Okta's Custom Tab (`adb shell` stdin, Enter
+after each), and clears the browsers again. While a browser or sign-in page is in
+front nothing reads the UI tree, screenshots or records (Android Chrome exposes
+typed passwords in its accessibility tree): the state comes from `dumpsys
+activity`, and the runner's `android_describe`/`screenshot`/`record` refuse too.
+One password submission per run, and none for an hour after a failure. Optional
+context: `android_home_markers` (texts the signed-in home shows),
+`android_signed_out_markers`, `android_main_activity`, `android_login_text`,
+`android_continue_text`. The runner settings must also deny `Bash(vault:*)` and
+`Read(~/.vault-token)`. `testplan uat-preflight <profile> [--sign-in]` probes or
+signs in on the profile's own emulator, booting it and shutting it down.
 
 Every result is written to `<evidence>/results.jsonl` before it is sent; if the
 backend is down the tool answers `spooled`, and `finish_run` and the command

@@ -121,7 +121,7 @@ def test_profiles_without_logins_skip_the_check(tmp_path):
 
 @pytest.mark.parametrize("logins,needle", [
     ([{"label": "Forms Integ", "surface": "ios"}], "lowercase"),
-    ([{"label": "forms-integ", "surface": "android"}], "surface must be"),
+    ([{"label": "forms-integ", "surface": "tvos"}], "surface must be"),
     ("forms-integ", "must be a list"),
 ])
 def test_malformed_logins_are_named(tmp_path, logins, needle):

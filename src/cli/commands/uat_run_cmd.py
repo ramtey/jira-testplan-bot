@@ -282,21 +282,30 @@ def _check_profile(name: str, profile: dict) -> str | None:
 # A profile may name the logins its runner needs:
 #   "logins": [{"label": "forms-integ", "surface": "ios"},
 #              {"label": "forms-integ", "surface": "web"}]
-# Each label is a Keychain item "tpb-uat:<label>" (keychain-load.sh). Before a
+# Each ios/web label is a Keychain item "tpb-uat:<label>" (keychain-load.sh). Before a
 # leg, the dispatcher probes each session and, when one is gone, runs the fixed
 # sign-in script (sim-signin.sh / web-signin.sh in the profile's scripts_dir),
 # which reads the password inside its own process. The runner never can: its
 # settings must deny `security` and the Keychain files (KEYCHAIN_DENY), and the
 # sign-in scripts are not on its allowlist. A leg whose sign-in fails is closed
 # blocked_environment with the reason, never left as a silent not-run.
+#
+# An android login (n45) reads its credentials from Vault instead:
+#   {"label": "forms-integ", "surface": "android",
+#    "vault": {"env": "npe", "mount": "...", "path": "...", "user_key": "...", "password_key": "..."}}
+# It needs the emulator up and the build installed, so it runs in
+# _preflight_android, always as a fresh sign-in (app and browser data cleared
+# first) through android-signin.sh; the runner's settings must deny Vault too.
 
-LOGIN_SURFACES = ("ios", "web")
+LOGIN_SURFACES = ("ios", "web", "android")
 KEYCHAIN_DENY = ("Bash(security:*)", "Bash(/usr/bin/security:*)", "Read(~/Library/Keychains/**)")
+VAULT_DENY = ("Bash(vault:*)", "Read(~/.vault-token)")
 # Allow rules that would let the runner run `security` (or anything) itself.
 _BROAD_BASH = re.compile(r"^Bash(\((\*|:\*|[^)]*\bsecurity\b[^)]*)\))?$")
 SIGNIN_REASON = {1: "usage error", 2: "challenge (Okta asked for MFA or another factor)",
                  3: "rejected (bad username or password, or the account is locked)",
-                 4: "unreachable", 5: "needs sign-in", 6: "Keychain item missing or locked"}
+                 4: "unreachable", 5: "needs sign-in",
+                 6: "credentials unavailable (Keychain item missing or locked, or Vault not logged in)"}
 # Okta locks an account after repeated failures: one automatic attempt per
 # login and surface per hour after a failed one.
 SIGNIN_RETRY_S = 3600
@@ -320,6 +329,14 @@ def _web_login(profile: dict) -> dict | None:
     return next((x for x in _logins(profile) if x.get("surface") == "web"), None)
 
 
+def _android_login(profile: dict) -> dict | None:
+    return next((x for x in _logins(profile) if x.get("surface") == "android"), None)
+
+
+_VAULT_FIELDS = {"env": r"npe|prod", "mount": r"[A-Za-z0-9_.-]+", "path": r"[A-Za-z0-9_./-]+",
+                 "user_key": r"[A-Za-z0-9_]+", "password_key": r"[A-Za-z0-9_]+"}
+
+
 def _check_logins(name: str, profile: dict) -> str | None:
     """Config problems with a profile's logins, or None."""
     raw = profile.get("logins")
@@ -338,6 +355,14 @@ def _check_logins(name: str, profile: dict) -> str | None:
             return f"profile {name}: ios login {label} needs context.simulator_udid"
         if surface == "web" and not ctx.get("web_base_url"):
             return f"profile {name}: web login {label} needs context.web_base_url"
+        if surface == "android":
+            if not ctx.get("android_avd") or not ctx.get("android_package"):
+                return f"profile {name}: android login {label} needs context.android_avd and android_package"
+            vault = x.get("vault") if isinstance(x.get("vault"), dict) else {}
+            bad = [k for k, pat in _VAULT_FIELDS.items() if not re.fullmatch(pat, str(vault.get(k) or ""))]
+            if bad:
+                return (f"profile {name}: android login {label} needs vault {{env (npe|prod), mount, path, "
+                        f"user_key, password_key}}; missing or invalid: {', '.join(bad)}")
     if not ctx.get("scripts_dir"):
         return f"profile {name}: logins need context.scripts_dir (where the sign-in scripts live)"
     return _check_secret_deny(name, profile)
@@ -352,13 +377,15 @@ def _check_secret_deny(name: str, profile: dict) -> str | None:
     except (OSError, ValueError) as e:
         return f"profile {name}: settings {path} unreadable ({type(e).__name__})"
     deny = set(perms.get("deny") or [])
-    missing = [r for r in KEYCHAIN_DENY if r not in deny]
+    required = KEYCHAIN_DENY + (VAULT_DENY if _android_login(profile) else ())
+    missing = [r for r in required if r not in deny]
     if missing:
         return (f"profile {name}: settings {path} must deny {', '.join(missing)} "
                 "before a runner works beside stored logins")
     broad = [r for r in perms.get("allow") or [] if isinstance(r, str) and _BROAD_BASH.match(r)]
     signin = [r for r in perms.get("allow") or [] if isinstance(r, str)
-              and re.search(r"(sim-signin|web-signin|sim_signin|keychain-load)", r)]
+              and re.search(r"(sim-signin|web-signin|sim_signin|keychain-load|android-signin|android_signin|"
+                            r"vault-safe|\bvault\b)", r)]
     if broad or signin:
         return f"profile {name}: settings {path} allow {', '.join(broad + signin)}, which would let the runner read a stored password"
     return None
@@ -375,9 +402,27 @@ def login_account(label: str) -> str | None:
     return m.group(1) if r.returncode == 0 and m else None
 
 
-def _signin_cmd(profile: dict, login: dict, *, probe: bool) -> list[str]:
+def _signin_cmd(profile: dict, login: dict, *, probe: bool, evidence: Path | None = None) -> list[str]:
     ctx = profile.get("context") or {}
     scripts = os.path.expanduser(ctx["scripts_dir"])
+    if login["surface"] == "android":
+        droid = _leg_android(profile) or {}
+        v = login["vault"]
+        cmd = ["bash", f"{scripts}/android-signin.sh", login["label"],
+               "--vault", f"{v['env']}:{v['mount']}:{v['path']}",
+               "--user-key", v["user_key"], "--password-key", v["password_key"]]
+        driver = ["--serial", droid["serial"], "--avd", droid["avd"], "--package", droid["package"]]
+        for key, flag in (("android_main_activity", "--main-activity"), ("android_login_text", "--login-text"),
+                          ("android_continue_text", "--continue-text")):
+            if ctx.get(key):
+                driver += [flag, str(ctx[key])]
+        for key, flag in (("android_signed_out_markers", "--signed-out-markers"),
+                          ("android_home_markers", "--home-markers")):
+            if ctx.get(key):
+                driver += [flag, ",".join(str(m) for m in ctx[key])]
+        if evidence and not probe:
+            driver += ["--evidence", str(evidence)]
+        return cmd + (["--probe"] if probe else []) + ["--", *driver]
     if login["surface"] == "ios":
         cmd = ["bash", f"{scripts}/sim-signin.sh", ctx["simulator_udid"], login["label"]]
         if ctx.get("app_bundle_id"):
@@ -418,9 +463,12 @@ def _record_attempt(key: str, code: int, line: str) -> None:
 
 
 def _preflight_login(profile: dict) -> str | None:
-    """Prove each login's session works; sign in once if it does not. A
-    problem naming the login and the reason, or None."""
+    """Prove each ios/web login's session works; sign in once if it does not.
+    A problem naming the login and the reason, or None. Android logins run in
+    _preflight_android, once the emulator is up and the build installed."""
     for login in _logins(profile):
+        if login["surface"] == "android":
+            continue
         label, surface = login["label"], login["surface"]
         who = f"{label} ({surface})"
         code, line = _run_signin(_signin_cmd(profile, login, probe=True), timeout=180)
@@ -428,20 +476,32 @@ def _preflight_login(profile: dict) -> str | None:
             continue
         if code != 5:
             return f"needs sign-in as {who}: the session check failed, {SIGNIN_REASON.get(code, f'exit {code}')}: {line}"
-        key = f"{surface}:{label}"
-        last = _attempts().get(key) or {}
-        age = time.time() - float(last.get("at") or 0)
-        if last and last.get("code") != 0 and age < SIGNIN_RETRY_S:
-            nxt = time.strftime("%H:%M", time.localtime(float(last["at"]) + SIGNIN_RETRY_S))
-            return (f"needs sign-in as {who}: the last automatic sign-in {int(age // 60)} min ago ended "
-                    f"{SIGNIN_REASON.get(last.get('code'), 'exit ' + str(last.get('code')))} "
-                    f"({last.get('line', '')}); next try after {nxt}, to stay clear of an Okta lockout")
         console.print(f"  [dim]{who}: {line}; signing in[/dim]")
-        code, line = _run_signin(_signin_cmd(profile, login, probe=False), timeout=300)
-        _record_attempt(key, code, line)
-        if code != 0:
-            return f"needs sign-in as {who}: automatic sign-in {SIGNIN_REASON.get(code, f'exit {code}')}: {line}"
-        console.print(f"  [dim]{who}: {line}[/dim]")
+        problem = _sign_in_once(profile, login)
+        if problem:
+            return problem
+    return None
+
+
+def _sign_in_once(profile: dict, login: dict, evidence: Path | None = None) -> str | None:
+    """One automatic sign-in, unless the last one for this login failed less
+    than SIGNIN_RETRY_S ago (Okta locks an account after repeated failures).
+    The sign-in script itself submits the password at most once."""
+    label, surface = login["label"], login["surface"]
+    who = f"{label} ({surface})"
+    key = f"{surface}:{label}"
+    last = _attempts().get(key) or {}
+    age = time.time() - float(last.get("at") or 0)
+    if last and last.get("code") != 0 and age < SIGNIN_RETRY_S:
+        nxt = time.strftime("%H:%M", time.localtime(float(last["at"]) + SIGNIN_RETRY_S))
+        return (f"needs sign-in as {who}: the last automatic sign-in {int(age // 60)} min ago ended "
+                f"{SIGNIN_REASON.get(last.get('code'), 'exit ' + str(last.get('code')))} "
+                f"({last.get('line', '')}); next try after {nxt}, to stay clear of an Okta lockout")
+    code, line = _run_signin(_signin_cmd(profile, login, probe=False, evidence=evidence), timeout=300)
+    _record_attempt(key, code, line)
+    if code != 0:
+        return f"needs sign-in as {who}: automatic sign-in {SIGNIN_REASON.get(code, f'exit {code}')}: {line}"
+    console.print(f"  [dim]{who}: {line}[/dim]")
     return None
 
 
@@ -818,6 +878,14 @@ def _preflight_android(run: dict, profile: dict) -> tuple[dict | None, dict | No
     except (android.AndroidError, subprocess.TimeoutExpired, OSError) as e:
         _stop_android(profile)
         return {"code": "blocked_environment", "detail": f"preflight: {e}"}, None
+    login = _android_login(profile)
+    if login:
+        # Always fresh: the app's and the browser's data are cleared, then one sign-in.
+        console.print(f"  [dim]{login['label']} (android): signing in[/dim]")
+        problem = _sign_in_once(profile, login, evidence=Path(run["evidence_dir"]))
+        if problem:
+            _stop_android(profile)
+            return {"code": "blocked_environment", "detail": f"preflight: {problem}"}, None
     unhealthy = android_health(booted["serial"], droid["package"], profile)
     if unhealthy:
         _stop_android(profile)
@@ -865,6 +933,8 @@ def android_health(serial: str, package: str, profile: dict) -> str | None:
             return f"{package} did not launch on {serial}: {' '.join((r.stdout or r.stderr or '').split())[-160:]}"
         time.sleep(ANDROID_SETTLE_S)
         elements = android.describe(serial)
+    except android.SignInScreen as e:
+        return f"needs sign-in on Android: {package} opened a sign-in page ({e})"
     except (android.AndroidError, subprocess.TimeoutExpired, OSError) as e:
         return f"{serial}: the app's screen cannot be read ({e}), so the runner could not drive it"
     if not elements:

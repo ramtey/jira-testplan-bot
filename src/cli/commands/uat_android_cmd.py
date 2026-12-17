@@ -21,7 +21,8 @@ from ...app import android_apk
 from ...app.config import settings
 from ...app.services.uat_runs import RunRefused, load_profiles
 from ...uat_mcp import android
-from .uat_run_cmd import _check_profile, _leg_android, _stop_android, android_health
+from .uat_run_cmd import (_android_login, _check_logins, _check_profile, _leg_android, _sign_in_once,
+                          _stop_android, android_health)
 
 console = Console()
 
@@ -32,6 +33,7 @@ def uat_android_check(
     commit: Annotated[str | None, typer.Option("--commit", help="Require the pulled build to contain this commit")] = None,
     out: Annotated[Path | None, typer.Option("--out", help="Where the screenshot goes")] = None,
     keep: Annotated[bool, typer.Option("--keep", help="Leave the emulator running")] = False,
+    sign_in: Annotated[bool, typer.Option("--sign-in", help="Make the leg's fresh Okta sign-in (the profile's android login) before the health probe")] = False,
 ):
     """
     Boot an Android profile's emulator, install its build, launch it, screenshot, stop.
@@ -39,6 +41,7 @@ def uat_android_check(
     Examples:
         testplan uat-android-check forms-android
         testplan uat-android-check forms-android --apk ~/Downloads/app.apk --keep
+        testplan uat-android-check forms-android --apk ~/Downloads/app.apk --sign-in
     """
     try:
         profiles = load_profiles()
@@ -52,6 +55,10 @@ def uat_android_check(
     droid = _leg_android(profile)
     problem = None if droid else f"profile {profile_name} names no context.android_avd"
     problem = problem or _check_profile(profile_name, profile)
+    login = _android_login(profile)
+    if sign_in and not problem:
+        problem = _check_logins(profile_name, profile) or (
+            None if login else f"profile {profile_name} names no android login (logins: surface android)")
     if problem:
         console.print(f"[red]✗[/red] {problem}")
         raise typer.Exit(1)
@@ -77,10 +84,16 @@ def uat_android_check(
         android.reset_settings(booted["serial"])
         version = android.install(booted["serial"], got.path, droid["package"])
         console.print(f"installed: {droid['package']} {version.get('version_name')} ({version.get('version_code')})")
+        if sign_in:
+            problem = _sign_in_once(profile, login, evidence=out_dir)
+            if problem:
+                raise android.AndroidError(problem)
+            console.print(f"signed in: {login['label']} (android), fresh (app and browser data cleared first)")
         unhealthy = android_health(booted["serial"], droid["package"], profile)
         if unhealthy:
             raise android.AndroidError(f"health: {unhealthy} (a leg would close blocked_environment)")
-        console.print("health: app launched, screen readable, not on a sign-in screen")
+        console.print("health: app launched, screen readable, not on a sign-in screen"
+                      + (" or page" if sign_in else ""))
         os.environ[android.ENV_SERIAL] = booted["serial"]
         os.environ[android.ENV_PACKAGE] = droid["package"]
         launched = android.tool_call("android_app", {"action": "launch"}, str(out_dir))

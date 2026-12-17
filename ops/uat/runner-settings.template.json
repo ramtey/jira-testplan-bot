@@ -22,7 +22,9 @@
       "Bash(security:*)",
       "Bash(/usr/bin/security:*)",
       "Read(~/Library/Keychains/**)",
-      "Read(~/.config/jira-testplan-bot/sessions/**)"
+      "Read(~/.config/jira-testplan-bot/sessions/**)",
+      "Bash(vault:*)",
+      "Read(~/.vault-token)"
     ]
   }
 }

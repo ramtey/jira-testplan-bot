@@ -52,6 +52,12 @@ class AndroidError(Exception):
     """A step on the leg's emulator failed; the message says which and why."""
 
 
+class SignInScreen(AndroidError):
+    """A browser or sign-in page is in front. It is never read or captured:
+    Android Chrome puts typed passwords, in plain text, into the accessibility
+    tree, and a screenshot or recording would show the page as typed."""
+
+
 # ---------------------------------------------------------------- tools on disk
 
 
@@ -95,6 +101,62 @@ def adb(serial: str, *args: str, timeout: int = 60, run: Runner | None = None,
     if not exe:
         raise AndroidError("adb is not installed (Android SDK platform-tools)")
     return (run or RUN)([exe, "-s", serial, *args], capture_output=True, text=text, timeout=timeout)
+
+
+# ---------------------------------------------------------------- what is in front
+#
+# Read from the activity manager (package/activity names only), never from the
+# UI tree: the tree of a Chrome Custom Tab carries the values typed into it.
+
+# Browsers a sign-in page (Okta, any OAuth/OIDC flow) opens in, as Custom Tabs.
+BROWSER_PACKAGE = re.compile(
+    r"^(com\.android\.chrome|com\.chrome\.[\w.]+|com\.google\.android\.apps\.chrome|org\.chromium\.[\w.]+|"
+    r"org\.mozilla\.[\w.]+|com\.sec\.android\.app\.sbrowser|com\.microsoft\.emmx|com\.brave\.browser|"
+    r"com\.opera\.[\w.]+|com\.duckduckgo\.mobile\.android|com\.android\.browser|com\.vivaldi\.browser)$")
+# Sign-in trampolines and redirect receivers inside an app (Okta's web
+# authentication UI, AppAuth), and Custom Tab activities under any package.
+SIGN_IN_ACTIVITY = re.compile(r"(customtab|webauthenticationui|\.okta\.|authorizationmanagement|"
+                              r"redirecturireceiver)", re.I)
+_RESUMED = re.compile(r"(?:topResumedActivity|mResumedActivity|ResumedActivity)[:=]\s*ActivityRecord\{[^}]*?\s"
+                      r"([A-Za-z0-9_.]+)/([A-Za-z0-9_.$]+)")
+_FOCUS = re.compile(r"mCurrentFocus=Window\{[^}]*?\s([A-Za-z0-9_.]+)/([A-Za-z0-9_.$]+)\}")
+
+
+def _component(pkg: str, act: str) -> str:
+    return f"{pkg}/{pkg + act if act.startswith('.') else act}"
+
+
+def top_activity(serial: str, run: Runner | None = None) -> str:
+    """'package/fully.qualified.Activity' of the resumed activity, or '' when
+    the activity manager does not say (then nothing is read: see guard_screen)."""
+    r = adb(serial, "shell", "dumpsys", "activity", "activities", timeout=30, run=run)
+    m = _RESUMED.search(r.stdout or "")
+    if not m:
+        r = adb(serial, "shell", "dumpsys", "window", "windows", timeout=30, run=run)
+        m = _FOCUS.search(r.stdout or "")
+    return _component(*m.groups()) if m else ""
+
+
+def sign_in_surface(component: str) -> str | None:
+    """Why `component` must not be read or captured, or None when it may be."""
+    if not component:
+        return "the activity manager did not say what is in front"
+    pkg, _, act = component.partition("/")
+    if BROWSER_PACKAGE.match(pkg):
+        return f"a browser is in front ({component})"
+    if SIGN_IN_ACTIVITY.search(act):
+        return f"a sign-in page is in front ({component})"
+    return None
+
+
+def guard_screen(serial: str, run: Runner | None = None) -> str:
+    """Raise SignInScreen unless what is in front may be read; return it."""
+    component = top_activity(serial, run)
+    why = sign_in_surface(component)
+    if why:
+        raise SignInScreen(f"{why}: not read or captured, because a sign-in page's screen and "
+                           "accessibility tree show what was typed into it")
+    return component
 
 
 # ---------------------------------------------------------------- dispatcher side
@@ -294,6 +356,7 @@ def parse_ui(xml_text: str) -> list[dict]:
 
 
 def describe(serial: str, run: Runner | None = None) -> list[dict]:
+    guard_screen(serial, run)
     last = ""
     for _ in range(3):
         r = adb(serial, "exec-out", "uiautomator", "dump", "/dev/tty", timeout=30, run=run)
@@ -337,6 +400,7 @@ def _safe_label(label: str) -> str:
 
 
 def screenshot(serial: str, evidence: Path, label: str, run: Runner | None = None) -> dict:
+    guard_screen(serial, run)
     r = adb(serial, "exec-out", "screencap", "-p", timeout=30, run=run, text=False)
     data = r.stdout or b""
     if r.returncode != 0 or not data.startswith(b"\x89PNG"):
@@ -378,6 +442,10 @@ class Recorder:
     def start(self, serial: str, evidence: Path, label: str, run: Runner | None = None) -> dict:
         if self.path:
             return {"error": "already_recording", "path": str(self.path)}
+        try:
+            guard_screen(serial, run)
+        except SignInScreen as e:
+            return {"error": "sign_in_screen", "message": str(e)}
         path = _unique(evidence / f"{_safe_label(label)}.webm")
         r = adb(serial, "emu", "screenrecord", "start", "--time-limit", "1800", str(path), timeout=30, run=run)
         if r.returncode != 0 or "KO" in (r.stdout or ""):
@@ -452,6 +520,10 @@ def tool_call(name: str, args: dict, evidence: str, run: Runner | None = None) -
             if action == "stop":
                 return RECORDER.stop(serial, run)
             return {"error": "bad_arguments", "message": "action must be start or stop"}
+    except SignInScreen as e:
+        return {"error": "sign_in_screen",
+                "message": f"{e}. Never type credentials: record the case not_run blocked_environment "
+                           "'needs sign-in on Android'."}
     except AndroidError as e:
         return {"error": "android_failed", "message": str(e)}
     except subprocess.TimeoutExpired as e:

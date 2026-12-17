@@ -57,6 +57,8 @@ class FakeAdb:
             return subprocess.CompletedProcess(cmd, 0 if out == "Success" else 1, out, "")
         if args[:3] == ["shell", "dumpsys", "package"]:
             return ok("    versionCode=101 minSdk=26\n    versionName=2.2.2-integ\n")
+        if args[:4] == ["shell", "dumpsys", "activity", "activities"]:
+            return ok(f"  topResumedActivity=ActivityRecord{{1a2b u0 {PKG}/.MainActivity t9}}\n")
         return ok("")
 
     def args_on(self, serial):
@@ -190,6 +192,8 @@ def test_tap_by_text_asks_for_an_index_when_ambiguous(tmp_path, monkeypatch):
         calls.append(cmd)
         if "uiautomator" in cmd:
             return subprocess.CompletedProcess(cmd, 0, UI, "")
+        if cmd[-2:] == ["activity", "activities"]:
+            return subprocess.CompletedProcess(cmd, 0, f"topResumedActivity=ActivityRecord{{1 u0 {PKG}/.Main t1}}", "")
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     monkeypatch.setattr(android, "RUN", run)
