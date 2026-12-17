@@ -81,7 +81,9 @@ def uat_android_check(
         booted = android.boot(droid["avd"], droid["port"], log=out_dir / "android-emulator.log")
         console.print(f"emulator: {booted['serial']} ({droid['avd']}) "
                       f"{'booted' if booted['booted_here'] else 'already running'} in {time.monotonic() - t:.0f}s")
-        android.reset_settings(booted["serial"])
+        reset = android.reset_settings(booted["serial"], log_dir=out_dir, source="android-check start")
+        if reset.get("network_restored"):
+            console.print(f"network: was {reset['network_restored']['was']}, restored online")
         version = android.install(booted["serial"], got.path, droid["package"])
         console.print(f"installed: {droid['package']} {version.get('version_name')} ({version.get('version_code')})")
         if sign_in:
@@ -110,10 +112,10 @@ def uat_android_check(
     except (android.AndroidError, OSError) as e:
         console.print(f"[red]✗[/red] {e}")
         if not keep:
-            _stop_android(profile)
+            _stop_android(profile, str(out_dir))
         raise typer.Exit(3)
     if keep:
         console.print(f"[dim]--keep: {droid['serial']} left running[/dim]")
     else:
-        _stop_android(profile)
+        _stop_android(profile, str(out_dir))
         console.print(f"emulator {droid['serial']} stopped")

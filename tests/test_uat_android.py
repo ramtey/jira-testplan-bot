@@ -378,7 +378,7 @@ def test_preflight_installs_and_hands_the_build_to_the_leg(tmp_path, monkeypatch
 
     monkeypatch.setattr(android_apk, "pull", got)
     monkeypatch.setattr(android, "boot", lambda avd, port, **k: {"serial": android.serial_for(port), "booted_here": True})
-    monkeypatch.setattr(android, "reset_settings", lambda serial: {})
+    monkeypatch.setattr(android, "reset_settings", lambda *a, **k: {})
     monkeypatch.setattr(android, "install", lambda serial, path, pkg: {"version_name": "2.2.2-integ", "version_code": "101"})
     monkeypatch.setattr(uat_run_cmd, "android_health", lambda serial, pkg, prof: None)
     run = {"evidence_dir": str(tmp_path), "builds": [{"repo": "acme/app", "merge_commit": MERGE}]}
@@ -395,13 +395,14 @@ def test_a_failed_install_stops_the_own_emulator(tmp_path, monkeypatch):
     stopped = []
     monkeypatch.setattr(android_apk, "pull", got)
     monkeypatch.setattr(android, "boot", lambda avd, port, **k: {"serial": "emulator-5584", "booted_here": True})
-    monkeypatch.setattr(android, "reset_settings", lambda serial: {})
+    monkeypatch.setattr(android, "reset_settings", lambda *a, **k: {})
 
     def bad_install(*a):
         raise android.AndroidError("adb install of a.apk failed: Failure [X]")
 
     monkeypatch.setattr(android, "install", bad_install)
     monkeypatch.setattr(android, "stop", lambda avd, port: stopped.append((avd, port)))
+    monkeypatch.setattr(android, "avd_name", lambda serial, run=None: None)
     problem, _ = uat_run_cmd._preflight_android({"evidence_dir": str(tmp_path), "builds": []}, profile(tmp_path))
     assert problem["code"] == "blocked_environment" and "Failure [X]" in problem["detail"]
     assert stopped == [(OWN, 5584)]

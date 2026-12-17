@@ -31,10 +31,12 @@ Environment:
 from __future__ import annotations
 
 import asyncio
+import atexit
 import base64
 import json
 import os
 import re
+import signal
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -604,8 +606,28 @@ async def _main() -> None:
         await app.run(read_stream, write_stream, app.create_initialization_options())
 
 
+def _restore_network(*_: Any) -> None:
+    """Back online on the leg's emulator if a case left it offline (n46)."""
+    android.restore_on_exit(os.environ.get("UAT_EVIDENCE_DIR") or None)
+
+
+def _on_signal(signum: int, _frame: Any) -> None:
+    """SIGTERM/SIGHUP: restore, then exit at once, as the default action would.
+    Raising SystemExit instead hangs: asyncio.run waits on the stdin reader
+    thread, which never returns (seen on the real server, n46)."""
+    _restore_network()
+    os._exit(128 + signum)
+
+
 def main() -> None:
-    asyncio.run(_main())
+    if android.leg_serial():
+        atexit.register(_restore_network)
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, _on_signal)
+    try:
+        asyncio.run(_main())
+    finally:
+        _restore_network()
 
 
 if __name__ == "__main__":

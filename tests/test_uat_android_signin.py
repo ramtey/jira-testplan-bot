@@ -440,7 +440,7 @@ def test_android_preflight_signs_in_after_install_and_guards_the_hour(tmp_path, 
     monkeypatch.setattr(m.android, "reset_settings", lambda *a, **k: {})
     monkeypatch.setattr(m.android, "install", lambda *a, **k: order.append("install") or {"version_name": "2.2.2"})
     monkeypatch.setattr(m, "android_health", lambda *a, **k: order.append("health"))
-    monkeypatch.setattr(m, "_stop_android", lambda p: order.append("stop"))
+    monkeypatch.setattr(m, "_stop_android", lambda *a: order.append("stop"))
 
     class Apk:
         path = tmp_path / "a.apk"

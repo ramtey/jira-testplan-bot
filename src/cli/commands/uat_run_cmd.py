@@ -116,7 +116,9 @@ def build_prompt(run: dict, leg: str, profile: dict) -> str:
                      f"The app under test is {droid['package']}; use android_app launch/restart, and report the "
                      "versionName/versionCode it answers as observed_build. Screenshots: android_screenshot's "
                      "`path` is the evidence. Accessibility cases: android_settings (font_scale, dark_mode), "
-                     "reset: true after the last one. Walkthrough: android_record start/stop, then "
+                     "reset: true after the last one. Offline / no-connection cases: android_settings network: "
+                     "offline (airplane mode), assert on the app's offline behaviour, then network: online "
+                     "right after that step, before the next case. Walkthrough: android_record start/stop, then "
                      "video-tools.sh normalize the WebM it answers with to NN-walkthrough-<leg>.mp4 portrait. "
                      "Landing on the app's Login screen mid-run is not_run blocked_environment 'needs sign-in "
                      "on Android'; never type credentials the plan does not give.")
@@ -873,10 +875,14 @@ def _preflight_android(run: dict, profile: dict) -> tuple[dict | None, dict | No
         return {"code": e.code, "detail": detail}, None
     try:
         booted = android.boot(droid["avd"], droid["port"], log=_android_log(run))
-        android.reset_settings(booted["serial"])
+        # Network included: an earlier leg that died offline left airplane mode on.
+        reset = android.reset_settings(booted["serial"], log_dir=run["evidence_dir"], source="leg start")
+        if reset.get("network_restored"):
+            console.print(f"  [yellow]{booted['serial']}: network was {reset['network_restored']['was']} "
+                          "at leg start; restored online[/yellow]")
         version = android.install(booted["serial"], apk.path, droid["package"])
     except (android.AndroidError, subprocess.TimeoutExpired, OSError) as e:
-        _stop_android(profile)
+        _stop_android(profile, run["evidence_dir"])
         return {"code": "blocked_environment", "detail": f"preflight: {e}"}, None
     login = _android_login(profile)
     if login:
@@ -884,11 +890,11 @@ def _preflight_android(run: dict, profile: dict) -> tuple[dict | None, dict | No
         console.print(f"  [dim]{login['label']} (android): signing in[/dim]")
         problem = _sign_in_once(profile, login, evidence=Path(run["evidence_dir"]))
         if problem:
-            _stop_android(profile)
+            _stop_android(profile, run["evidence_dir"])
             return {"code": "blocked_environment", "detail": f"preflight: {problem}"}, None
     unhealthy = android_health(booted["serial"], droid["package"], profile)
     if unhealthy:
-        _stop_android(profile)
+        _stop_android(profile, run["evidence_dir"])
         return {"code": "blocked_environment", "detail": f"preflight: {unhealthy}"}, None
     shown = " ".join(x for x in (version.get("version_name"), f"({version['version_code']})"
                                  if version.get("version_code") else None) if x)
@@ -898,22 +904,38 @@ def _preflight_android(run: dict, profile: dict) -> tuple[dict | None, dict | No
     return None, {**profile, "context": ctx}
 
 
-def _stop_android(profile: dict) -> None:
-    """Shut the leg's own emulator down after the leg, unless the profile keeps
-    it running. Never raises; the dispatcher's log says what happened."""
+def _stop_android(profile: dict, evidence_dir: str | None = None) -> str | None:
+    """Reset the leg's own emulator (network back online included) and shut it
+    down, unless the profile keeps it running. Never raises; the dispatcher's
+    log says what happened. A line for the leg's detail when the network had
+    to be restored, or the restore failed; otherwise None."""
     droid = _leg_android(profile)
-    if not droid or (profile.get("context") or {}).get("android_keep_running"):
-        return
+    if not droid:
+        return None
+    note = None
     try:
-        android.reset_settings(droid["serial"])
-    except (android.AndroidError, subprocess.TimeoutExpired, OSError):
-        pass
+        # Only the profile's own AVD, and only when it answers: a boot that
+        # failed has nothing to reset, and the next leg start restores anyway.
+        mine = android.avd_name(droid["serial"]) == droid["avd"]
+        reset = android.reset_settings(droid["serial"], log_dir=evidence_dir, source="leg end") if mine else {}
+        restored = reset.get("network_restored")
+        if restored:
+            note = (f"android network was {restored['was']} at leg end; restored {restored['now']}"
+                    + (f" (reset: {reset['failed']})" if reset.get("failed") else ""))
+    except (android.AndroidError, subprocess.TimeoutExpired, OSError) as e:
+        note = f"android reset at leg end failed, network may still be offline: {type(e).__name__}: {e}"
+        android.note_network(evidence_dir, droid["serial"], f"leg end: {note}")
+    if note:
+        console.print(f"  [yellow]{droid['serial']}: {note}[/yellow]")
+    if (profile.get("context") or {}).get("android_keep_running"):
+        return note
     try:
         problem = android.stop(droid["avd"], droid["port"])
     except (android.AndroidError, subprocess.TimeoutExpired, OSError) as e:
         problem = f"{type(e).__name__}: {e}"
     if problem:
         console.print(f"  [yellow]emulator not stopped: {problem}[/yellow]")
+    return note
 
 
 # Seconds the app gets to draw its first screen before the health probe reads it.
@@ -1036,12 +1058,15 @@ def run_pending_legs(run: dict, profiles: dict, legs: list[str] | None = None) -
         guarded = guarded_accounts(profile, accounts)
         before = guard_snapshot(guarded)
         before_file = account_guard.save_values(run["evidence_dir"], f"{name}-before", before) if guarded else None
+        net_note = None
         try:
             info = run_leg(run, name, ready or profile, wall_clock_min=settings.uat_leg_wall_clock_min,
                            budget_usd=run.get("budget_usd") or settings.uat_run_budget_usd)
         finally:
             if ready:
-                _stop_android(profile)
+                net_note = _stop_android(profile, run["evidence_dir"])
+        if net_note:
+            info["detail"] = "; ".join(x for x in (info.get("detail"), net_note) if x)
         if guarded:
             _guard_after(run, name, guarded, before, before_file, info)
         rep = info.pop("replayed")

@@ -10,6 +10,14 @@ here passes ``-s <serial>``, and the dispatcher boots, checks and stops only
 the emulator on the profile's own console port, after confirming by name that
 it is the profile's AVD.
 
+Network (n46): android_settings network offline turns airplane mode on, on
+that same serial. It is always undone: by the runner (the tool spec asks it to
+turn the network back right after the offline step), by the MCP server when it
+exits (restore_on_exit: normal exit, exception, SIGTERM/SIGHUP, atexit), and by
+the dispatcher's reset_settings at leg start and leg end, which covers a
+process killed outright. Every toggle and restore is a line in
+<evidence>/android-network.log.
+
 Profile context keys (``UAT_RUNNER_PROFILES_FILE``)::
 
     "android_avd": "tpb_runner_android",      # the leg's own AVD (required)
@@ -26,6 +34,7 @@ import shutil
 import subprocess
 import time
 import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
@@ -35,8 +44,13 @@ ENV_ADB = "UAT_ADB"
 DEFAULT_PORT = 5584
 SDK_DEFAULTS = ("/opt/homebrew/share/android-commandlinetools", "~/Library/Android/sdk")
 # Android's own defaults: every leg starts and ends at these.
-DEFAULTS = {"font_scale": "1.0", "dark_mode": "no"}
+DEFAULTS = {"font_scale": "1.0", "dark_mode": "no", "network": "online"}
 FONT_SCALES = ("0.85", "1.0", "1.15", "1.3", "1.5", "1.8", "2.0")
+# offline = airplane mode on. On the API 36 image it drops every network
+# (no default network, DNS, TCP and ping all fail); online is back within ~2 s.
+NETWORKS = ("online", "offline")
+NETWORK_SETTLE_S = 20
+NETWORK_LOG = "android-network.log"
 KEYS = {"back": "KEYCODE_BACK", "home": "KEYCODE_HOME", "enter": "KEYCODE_ENTER",
         "tab": "KEYCODE_TAB", "delete": "KEYCODE_DEL", "app_switch": "KEYCODE_APP_SWITCH",
         "escape": "KEYCODE_ESCAPE", "search": "KEYCODE_SEARCH"}
@@ -277,8 +291,99 @@ def install(serial: str, apk: Path, package: str | None, run: Runner | None = No
     return package_version(serial, package, run) if package else {}
 
 
-def reset_settings(serial: str, run: Runner | None = None) -> dict:
-    return apply_settings(serial, dict(DEFAULTS), run)
+def reset_settings(serial: str, run: Runner | None = None, *, log_dir: str | Path | None = None,
+                   source: str = "reset") -> dict:
+    """Every setting back to DEFAULTS, the network included. When the network
+    was not online (a case turned it off and never back, or a crash left it
+    so), the answer carries network_restored and the evidence log says so."""
+    before = read_network(serial, run).get("network")
+    out = apply_settings(serial, dict(DEFAULTS), run)
+    if before != "online":
+        now = (out.get("current") or {}).get("network")
+        out["network_restored"] = {"was": before, "now": now}
+        note_network(log_dir, serial, f"{source}: restored online (was {before}, now {now})")
+    return out
+
+
+# ---------------------------------------------------------------- network
+#
+# Serials this process turned offline and has not turned back. The MCP server
+# restores them when it exits however it exits (restore_on_exit); the
+# dispatcher's reset_settings at leg start and end covers a process that died
+# without running any of that.
+_OFFLINE: set[str] = set()
+
+
+def note_network(log_dir: str | Path | None, serial: str, line: str) -> None:
+    """One line in <evidence>/android-network.log. Never raises."""
+    if not log_dir:
+        return
+    try:
+        stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with (Path(log_dir) / NETWORK_LOG).open("a") as f:
+            f.write(f"{stamp} {serial} {line}\n")
+    except OSError:
+        pass
+
+
+def read_network(serial: str, run: Runner | None = None) -> dict:
+    """{network: online|offline|changing, airplane_mode, default_network}.
+    offline means airplane mode is on AND Android has no default network."""
+    r = adb(serial, "shell", "cmd", "connectivity", "airplane-mode", timeout=15, run=run)
+    if r.returncode != 0:
+        raise AndroidError(f"cannot read airplane mode on {serial}: "
+                           f"{(r.stderr or r.stdout or '').strip()[-200:] or f'exit {r.returncode}'}")
+    am = (r.stdout or "").strip()
+    dump = adb(serial, "shell", "dumpsys", "connectivity", timeout=30, run=run).stdout or ""
+    m = re.search(r"Active default network:\s*(\S+)", dump)
+    default = m.group(1) if m else "unknown"
+    if am == "enabled" and default == "none":
+        state = "offline"
+    elif am == "disabled" and default.isdigit():
+        state = "online"
+    else:
+        state = "changing"
+    return {"network": state, "airplane_mode": am or "unknown", "default_network": default}
+
+
+def set_network(serial: str, value: str, run: Runner | None = None, *,
+                settle_s: float | None = None, sleep: Callable[[float], None] | None = None
+                ) -> tuple[str | None, dict]:
+    """Airplane mode on (offline) or off (online), then wait until Android
+    agrees. (error or None, what it reads back)."""
+    if value == "offline":
+        _OFFLINE.add(serial)  # before the call: a crash mid-way still restores
+    r = adb(serial, "shell", "cmd", "connectivity", "airplane-mode",
+            "enable" if value == "offline" else "disable", timeout=15, run=run)
+    if r.returncode != 0:
+        return (r.stderr or r.stdout or "").strip()[-200:] or f"exit {r.returncode}", read_network(serial, run)
+    deadline = time.monotonic() + (NETWORK_SETTLE_S if settle_s is None else settle_s)
+    while True:
+        now = read_network(serial, run)
+        if now["network"] == value or time.monotonic() >= deadline:
+            break
+        (sleep or time.sleep)(1)
+    if value == "online" and now["network"] == "online":
+        _OFFLINE.discard(serial)
+    return None, now
+
+
+def restore_on_exit(log_dir: str | Path | None = None, run: Runner | None = None) -> list[str]:
+    """Turn every serial this process left offline back online. For the MCP
+    server's exit paths; never raises. The serials it restored."""
+    done = []
+    for serial in sorted(_OFFLINE):
+        try:
+            err, now = set_network(serial, "online", run)
+        except (AndroidError, subprocess.TimeoutExpired, OSError) as e:
+            err, now = f"{type(e).__name__}: {e}", {}
+        line = (f"server exit: restored online (now {now.get('network')})" if not err
+                else f"server exit: restore online FAILED: {err}")
+        note_network(log_dir, serial, line)
+        if not err:
+            done.append(serial)
+    _OFFLINE.difference_update(done)
+    return done
 
 
 # ---------------------------------------------------------------- runner tools
@@ -287,6 +392,11 @@ def reset_settings(serial: str, run: Runner | None = None) -> dict:
 def apply_settings(serial: str, changes: dict, run: Runner | None = None) -> dict:
     errors = {}
     for key, value in changes.items():
+        if key == "network":
+            err, _ = set_network(serial, value, run)
+            if err:
+                errors[key] = err
+            continue
         if key == "font_scale":
             r = adb(serial, "shell", "settings", "put", "system", "font_scale", value, timeout=15, run=run)
         else:
@@ -310,7 +420,9 @@ def read_settings(serial: str, run: Runner | None = None) -> dict:
     except ValueError:
         fs = "unknown"
     m = re.search(r"Night mode:\s*(\w+)", night)
-    return {"font_scale": fs, "dark_mode": m.group(1) if m else "unknown"}
+    net = read_network(serial, run)
+    return {"font_scale": fs, "dark_mode": m.group(1) if m else "unknown", "network": net["network"],
+            "airplane_mode": net["airplane_mode"]}
 
 
 _BOUNDS = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
@@ -512,7 +624,12 @@ def tool_call(name: str, args: dict, evidence: str, run: Runner | None = None) -
         if name == "android_app":
             return _app(serial, str(args.get("action") or ""), run)
         if name == "android_settings":
-            return _settings(serial, args, run)
+            out = _settings(serial, args, run)
+            if args.get("network") or args.get("reset"):
+                note_network(evidence, serial, f"android_settings {_arg_line(args)}: network now "
+                                               f"{(out.get('current') or {}).get('network')}"
+                                               + (f" ({out['error']})" if out.get("error") else ""))
+            return out
         if name == "android_record":
             action = args.get("action")
             if action == "start":
@@ -612,9 +729,17 @@ def _settings(serial: str, args: dict, run: Runner | None) -> dict:
         if args["dark_mode"] not in ("yes", "no"):
             return {"error": "bad_arguments", "message": "dark_mode must be yes or no"}
         changes["dark_mode"] = args["dark_mode"]
+    if args.get("network") is not None:
+        if args["network"] not in NETWORKS:
+            return {"error": "bad_arguments", "message": "network must be online or offline"}
+        changes["network"] = args["network"]
     if not changes:
-        return {"error": "bad_arguments", "message": "pass font_scale, dark_mode, or reset: true"}
+        return {"error": "bad_arguments", "message": "pass font_scale, dark_mode, network, or reset: true"}
     return apply_settings(serial, changes, run)
+
+
+def _arg_line(args: dict) -> str:
+    return " ".join(f"{k}={args[k]}" for k in sorted(args))
 
 
 TOOL_ARGS = {
@@ -625,7 +750,7 @@ TOOL_ARGS = {
     "android_swipe": ("direction", "x1", "y1", "x2", "y2", "duration_ms"),
     "android_key": ("key",),
     "android_app": ("action",),
-    "android_settings": ("font_scale", "dark_mode", "reset"),
+    "android_settings": ("font_scale", "dark_mode", "network", "reset"),
     "android_record": ("action", "label"),
 }
 
@@ -652,11 +777,15 @@ TOOL_SPECS = {
     "android_app": ("Launch, stop or restart the app under test (the leg's package only). Answers with the "
                     "installed versionName/versionCode: report it as observed_build.",
                     {"action": {"type": "string", "enum": ["launch", "stop", "restart"]}}),
-    "android_settings": ("Accessibility settings on this leg's emulator: font_scale and dark_mode, read back "
-                         "in `current` (assert on those). reset: true restores 1.0 / no after the last case "
-                         "that changed one.",
+    "android_settings": ("Settings on this leg's emulator, read back in `current` (assert on those): "
+                         "font_scale and dark_mode for accessibility cases; network offline (airplane mode: "
+                         "no Wi-Fi, no mobile data, no default network) or online for offline/no-connection "
+                         "cases. Turn network back online right after the offline step of the case, before "
+                         "the next case. reset: true restores 1.0 / no / online after the last case that "
+                         "changed one. The dispatcher also restores online when the leg ends.",
                          {"font_scale": {"type": "string", "enum": list(FONT_SCALES)},
                           "dark_mode": {"type": "string", "enum": ["yes", "no"]},
+                          "network": {"type": "string", "enum": list(NETWORKS)},
                           "reset": {"type": "boolean"}}),
     "android_record": ("Start or stop recording the emulator screen (WebM under the evidence directory). "
                        "Stop answers with the file; normalize it to MP4 with video-tools.sh.",
