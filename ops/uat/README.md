@@ -61,6 +61,20 @@ a leg whose profile names `context.simulator_udid`, `sim_settings` (Dynamic
 Type, Increase Contrast, light/dark on that simulator only, read back; the
 command restores large / disabled / light before and after the leg).
 
+### Runs on another environment (`--env`, profile `envs`)
+
+A run tests `UAT_TEST_ENV` (integ) unless it names its own environment:
+`testplan uat-run PROJ-123 --env staging` (or `"test_env"` on `POST /uat-runs`).
+Its build answers are then read from that environment's deployment
+(`staging-west` before `integ-west`), the integ branch-line check is skipped,
+and integ waits are not recorded. Each leg runs its profile with the matching
+`envs` override applied: its keys replace the profile's, except `context`, which
+is merged. A key matches the run's environment by name, else by family
+(`staging` matches `staging-west`). A run on another family whose profile has no
+override is closed `blocked_environment` before any runner starts: the profile's
+own hosts belong to the default environment. See `read-only-api` in
+`runner-profiles.example.json`.
+
 ### Android legs
 
 A profile whose context names `android_avd` is an Android leg (example in

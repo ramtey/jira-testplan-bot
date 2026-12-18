@@ -31,7 +31,7 @@ from typing_extensions import Annotated
 from ...app import account_guard
 from ...app.config import settings
 from ...app.services.swarm_autosend import headless_env
-from ...app.services.uat_runs import RunRefused, load_profiles
+from ...app.services.uat_runs import RunRefused, load_profiles, profile_env_problem, profile_for_env
 from ...uat_mcp import server as uat_mcp
 from ...uat_mcp import android, sim_settings
 
@@ -99,6 +99,9 @@ def build_prompt(run: dict, leg: str, profile: dict) -> str:
         f"dry_run: {str(run.get('dry_run', False)).lower()}",
         f"evidence_dir: {run['evidence_dir']}",
     ]
+    if run.get("test_env"):
+        lines.append(f"test_env: {run['test_env']} (this run tests that environment, not the usual one: "
+                     "use only the hosts and accounts this prompt names)")
     for k, v in (profile.get("context") or {}).items():
         if k in PROMPT_SKIP_CONTEXT:
             continue
@@ -1037,10 +1040,13 @@ def run_pending_legs(run: dict, profiles: dict, legs: list[str] | None = None) -
                           "detail": "closed on resume after the runner exited"
                           + (f"; {seen['detail']}" if seen["detail"] else "")})
             continue
-        profile = profiles.get(name) or {}
-        console.print(f"\n[bold]Leg {name}[/bold]")
+        raw = profiles.get(name) or {}
+        # The leg runs as its profile reads in the run's environment (n43).
+        profile = profile_for_env(raw, run.get("test_env"))
+        console.print(f"\n[bold]Leg {name}[/bold]" + (f" on {run['test_env']}" if run.get("test_env") else ""))
         accounts, guard_problem = guard_accounts()
-        problem = (_check_profile(name, profile) or _check_logins(name, profile) or guard_problem
+        problem = (profile_env_problem(name, raw, run.get("test_env"))
+                   or _check_profile(name, profile) or _check_logins(name, profile) or guard_problem
                    or _preflight_device(profile) or _preflight_login(profile))
         if problem:
             console.print(f"  [red]{problem}[/red]")
@@ -1115,6 +1121,7 @@ def uat_run(
     route_only: Annotated[bool, typer.Option("--route-only", help="Start the run and show routing; launch no runner")] = False,
     resume: Annotated[int | None, typer.Option("--run", help="Resume this run: replay spooled results, close legs a runner already ran, launch pending ones")] = None,
     repost: Annotated[int | None, typer.Option("--repost", help="Re-post this approved run: re-make its video and edit its Jira comment in place")] = None,
+    env: Annotated[str | None, typer.Option("--env", help="Test this environment instead of UAT_TEST_ENV (e.g. staging): builds are read there and each leg uses its profile's envs override")] = None,
 ):
     """
     Run a ticket's live plan with the headless UAT runner, ending awaiting review.
@@ -1123,6 +1130,7 @@ def uat_run(
         testplan uat-run PROJ-123
         testplan uat-run PROJ-123 --leg mobile
         testplan uat-run PROJ-123 --route-only
+        testplan uat-run PROJ-123 --env staging
         testplan uat-run PROJ-123 --run 42
         testplan uat-run PROJ-123 --repost 42
     """
@@ -1153,9 +1161,12 @@ def uat_run(
             _summary(run)
             return
     else:
-        console.print(f"Starting a run for {ticket_key.upper()} (reading its PRs and builds)…")
-        run = _post("/uat-runs", {"ticket_key": ticket_key, "dry_run": dry_run,
-                                  "budget_usd": settings.uat_run_budget_usd}, timeout=180)
+        console.print(f"Starting a run for {ticket_key.upper()}" + (f" on {env}" if env else "")
+                      + " (reading its PRs and builds)…")
+        payload = {"ticket_key": ticket_key, "dry_run": dry_run, "budget_usd": settings.uat_run_budget_usd}
+        if env:
+            payload["test_env"] = env
+        run = _post("/uat-runs", payload, timeout=180)
     for b in run["builds"]:
         console.print(f"  build {b['repo']}: {b['status']}" + (f" — {b['detail']}" if b.get("detail") else ""))
     for name, l in run["legs"].items():

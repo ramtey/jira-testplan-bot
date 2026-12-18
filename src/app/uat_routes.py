@@ -35,6 +35,8 @@ class StartRunRequest(BaseModel):
     trigger: str = "command"
     dry_run: bool = False
     budget_usd: float | None = None
+    # Another environment than UAT_TEST_ENV for this run ("staging").
+    test_env: str | None = None
 
 
 class RunnerResultRequest(BaseModel):
@@ -138,7 +140,8 @@ async def start_run(request: StartRunRequest):
     db = get_db()
     try:
         run = await uat_runs.start_run(db, ticket_key=request.ticket_key, trigger=request.trigger,
-                                       dry_run=request.dry_run, budget_usd=request.budget_usd)
+                                       dry_run=request.dry_run, budget_usd=request.budget_usd,
+                                       test_env=request.test_env)
     except RunRefused as e:
         raise _refused(e)
     return await uat_runs.run_view(db, run)

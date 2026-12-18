@@ -68,6 +68,11 @@ class UatRun(DocumentBase):
     # unique index on it is what allows one active run per ticket.
     active_ticket: str | None = None
     dry_run: bool = False
+    # The environment this run tests (``staging``, ``staging-west``; a
+    # comma-separated list like UAT_TEST_ENV) when it is not UAT_TEST_ENV.
+    # None: UAT_TEST_ENV. It picks the build each case is checked against and
+    # the runner profile's ``envs`` override (n43: SkySlope MCP on staging).
+    test_env: str | None = None
     evidence_dir: str | None = None
     # {profile: {repos, surfaces, agent, cwd, status, case_ids, started_at,
     #  finished_at, exit_code, cost_usd, permission_denials, session_id, detail}}

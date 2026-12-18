@@ -99,6 +99,75 @@ def load_profiles(path: str | None = None) -> dict[str, dict]:
     return {name: prof for name, prof in data.items() if isinstance(prof, dict)}
 
 
+def env_labels(test_env: str | None) -> list[str]:
+    """The run's environment names in order: its own, else UAT_TEST_ENV."""
+    raw = test_env if test_env and test_env.strip() else (settings.uat_test_env or "")
+    return [e.strip() for e in raw.split(",") if e.strip()]
+
+
+def profile_for_env(profile: dict, test_env: str | None) -> dict:
+    """``profile`` as it runs in the run's environment.
+
+    A profile may hold per-environment overrides::
+
+        "envs": {"staging": {"http_allowed_hosts": ["mcp-staging.example.com"],
+                             "context": {"mcp_connector": "...staging..."}}}
+
+    A key matches when it is one of the run's environment names, else when it
+    is in the same family (``staging`` for ``staging-west``). Its keys replace
+    the profile's, except ``context``, which is merged (the override wins).
+    With no run environment (UAT_TEST_ENV) or no matching key the profile is
+    used as written, so integ runs never change (n43). ``envs`` itself is
+    never handed on.
+    """
+    from ..deploy_check import env_family
+
+    base = {k: v for k, v in profile.items() if k != "envs"}
+    envs = profile.get("envs")
+    if not test_env or not isinstance(envs, dict):
+        return base
+    labels = env_labels(test_env)
+    fams = [env_family(e) for e in labels]
+    key = next((k for k in labels if isinstance(envs.get(k), dict)), None)
+    if key is None:
+        key = next((k for k, v in envs.items()
+                    if isinstance(v, dict) and env_family(k) and env_family(k) in fams), None)
+    if key is None:
+        return base
+    over = envs[key]
+    out = {**base, **{k: v for k, v in over.items() if k != "context"}}
+    if isinstance(over.get("context"), dict):
+        out["context"] = {**(base.get("context") or {}), **over["context"]}
+    return out
+
+
+def profile_env_problem(name: str, profile: dict, test_env: str | None) -> str | None:
+    """Why `profile` cannot run a leg in the run's environment, or None.
+
+    A run on another environment family than UAT_TEST_ENV's needs an ``envs``
+    override for it: the profile's own hosts, logins and app are the default
+    environment's, so running it as written would test the wrong one.
+    """
+    from ..deploy_check import env_family, families_for
+
+    envs = profile.get("envs")
+    if envs is not None:
+        if not isinstance(envs, dict) or not all(isinstance(v, dict) for v in envs.values()):
+            return f"profile {name}: envs must map an environment name to an object of overrides"
+        bad = [k for k in envs if env_family(k) is None]
+        if bad:
+            return f"profile {name}: envs key {', '.join(bad)} is not an integ, staging or prod name"
+    if not test_env:
+        return None
+    if set(families_for("uat", env_labels(test_env))) == set(families_for("uat", env_labels(None))):
+        return None
+    if profile_for_env(profile, test_env) != {k: v for k, v in profile.items() if k != "envs"}:
+        return None
+    return (f"profile {name} has no envs override for {test_env}; as written it tests "
+            f"{settings.uat_test_env or 'integ'} (add envs.{env_labels(test_env)[0]} with that "
+            "environment's hosts)")
+
+
 def _profile_for(case: dict, repos: list[str], profiles: dict[str, dict]) -> str | None:
     """The profile that runs `case`: it covers the case's surface and, when the
     case exercises repos, the first of them (the one its surface runs on)."""
@@ -127,7 +196,7 @@ def _profile_for(case: dict, repos: list[str], profiles: dict[str, dict]) -> str
 # ---------------------------------------------------------------------------
 
 
-def _build_for(target: dict, prs: list[dict]) -> dict:
+def _build_for(target: dict, prs: list[dict], test_env: str | None = None) -> dict:
     """Whether `target`'s change is in the build the runner will test.
 
     One of: included, not_included, unverifiable (a source exists and could not
@@ -139,13 +208,13 @@ def _build_for(target: dict, prs: list[dict]) -> dict:
     does not test on (``build_line.check``). The status is left as read: a
     reskin build can contain the fix and still not be the build to test.
     """
-    out = _build_status(target, prs)
+    out = _build_status(target, prs, test_env)
     if out["status"] == "pr_not_merged":
         return out
     from .. import build_line
     from ..deploy_check import families_for
 
-    if "integ" not in families_for("uat"):
+    if "integ" not in families_for("uat", env_labels(test_env)):
         return out
     copies = [d for d in target.get("deploy") or [] if d.get("ships") is not False]
     checks = build_line.for_target(target, copies)
@@ -155,7 +224,7 @@ def _build_for(target: dict, prs: list[dict]) -> dict:
     return out
 
 
-def _build_status(target: dict, prs: list[dict]) -> dict:
+def _build_status(target: dict, prs: list[dict], test_env: str | None = None) -> dict:
     repo = target["repo"]
     gate = (target.get("gate") or {}).get("prs")
     # Only the PRs that are this ticket's change (build_targets.gate_prs): an
@@ -190,7 +259,9 @@ def _build_status(target: dict, prs: list[dict]) -> dict:
     # and broker-wrapped had integ copies the exact match never saw).
     from ..deploy_check import env_family
 
-    wanted = [e.strip() for e in (settings.uat_test_env or "").split(",") if e.strip()]
+    wanted = env_labels(test_env)
+    setting = (f"the run's environment {test_env}" if test_env and test_env.strip()
+               else f"UAT_TEST_ENV={settings.uat_test_env}")
     have = {d.get("env") for d in deploys}
     env = next((e for e in wanted if any(_env_base(d.get("env")) == e for d in deploys)), None)
     if env is not None:
@@ -206,8 +277,8 @@ def _build_status(target: dict, prs: list[dict]) -> dict:
         # SK-3071, SK-3127, SK-3210 and SK-3211 before any runner started,
         # because their repos only have staging/prod sources.
         envs = ", ".join(sorted(str(e) for e in have))
-        return {**out, "detail": f"{repo} has no deploy-state source for UAT_TEST_ENV="
-                                 f"{settings.uat_test_env} (has: {envs}); the UI gate is the only check"}
+        return {**out, "detail": f"{repo} has no deploy-state source for {setting} "
+                                 f"(has: {envs}); the UI gate is the only check"}
     if len(chosen) > 1 and not wanted:
         envs = ", ".join(sorted(str(d.get("env")) for d in chosen))
         return {**out, "status": "unverifiable", "source": "deploy_state",
@@ -257,8 +328,12 @@ def _build_from_copies(out: dict, chosen: list[dict]) -> dict:
     return {**out, "status": "included", "detail": notes or None}
 
 
-async def read_ticket_builds(ticket_key: str, *, jira: JiraClient | None = None) -> dict:
+async def read_ticket_builds(ticket_key: str, *, jira: JiraClient | None = None,
+                             test_env: str | None = None) -> dict:
     """The ticket's PRs, build targets and per-repo build answer, read now.
+
+    ``test_env`` (a run's own environment) picks which deployment each build
+    answer is read from; None means UAT_TEST_ENV.
 
     Raises the Jira error family when the ticket cannot be read: without its PRs
     no case can be routed, so the caller refuses the run rather than guessing.
@@ -293,7 +368,7 @@ async def read_ticket_builds(ticket_key: str, *, jira: JiraClient | None = None)
         "status": issue.status,
         "dev_status_unavailable": bool(getattr(issue, "dev_status_unavailable", False)),
         "targets": targets,
-        "builds": [_build_for(t, prs) for t in targets],
+        "builds": [_build_for(t, prs, test_env) for t in targets],
         "pr_count": len(prs),
     }
 
@@ -632,9 +707,9 @@ def evidence_folder_name(ticket_key: str) -> str:
 
 
 async def _create(db, key, run_row, plan, *, trigger, dry_run, budget_usd, status,
-                  ticket_status=None) -> UatRun:
+                  ticket_status=None, test_env: str | None = None) -> UatRun:
     run = UatRun(
-        ticket_key=key, plan_id=plan.id, plan_version=plan.version,
+        ticket_key=key, plan_id=plan.id, plan_version=plan.version, test_env=test_env,
         progress_key=progress_key_service.build_progress_key(list(run_row.ticket_keys or []), plan.body),
         trigger=trigger, dry_run=dry_run, budget_usd=budget_usd, status=status,
         covered_keys=(
@@ -666,13 +741,17 @@ async def _create(db, key, run_row, plan, *, trigger, dry_run, budget_usd, statu
 
 async def start_run(db: AsyncIOMotorDatabase, *, ticket_key: str, trigger: str = "command",
                     dry_run: bool = False, budget_usd: float | None = None,
-                    jira: JiraClient | None = None, profiles: dict | None = None) -> UatRun:
+                    jira: JiraClient | None = None, profiles: dict | None = None,
+                    test_env: str | None = None) -> UatRun:
     """Pin a run to the ticket's live plan and route every case, now.
 
     Refuses (never queues silently) when the plan is not posted, when another
-    run is active, or when the ticket cannot be read.
+    run is active, or when the ticket cannot be read. ``test_env`` runs it on
+    another environment than UAT_TEST_ENV (``staging``): builds are read there
+    and each leg uses its profile's override for it (``profile_for_env``).
     """
     key = ticket_key.upper()
+    test_env = normalize_test_env(test_env)
     found = await _live_run_plan(db, key)
     if found is None:
         await _refuse_without_live_plan(db, key)
@@ -682,20 +761,50 @@ async def start_run(db: AsyncIOMotorDatabase, *, ticket_key: str, trigger: str =
         raise RunRefused("run_active", f"run {existing.id} is already {existing.status} for {key}",
                          run_id=existing.id)
     profiles = load_profiles() if profiles is None else profiles
-    ticket = await _read_ticket(key, jira, db)
+    ticket = await _read_ticket(key, jira, db, test_env=test_env)
     run = await _create(db, key, run_row, plan, trigger=trigger, dry_run=dry_run,
-                        budget_usd=budget_usd, status="running")
+                        budget_usd=budget_usd, status="running", test_env=test_env)
     return await route_round(db, run, ticket=ticket, profiles=profiles)
 
 
-async def _read_ticket(key: str, jira: JiraClient | None, db=None, run_id: int | None = None) -> dict:
+def normalize_test_env(test_env: str | None) -> str | None:
+    """A run's own environment, or None for UAT_TEST_ENV. Refused when a name
+    is not an integ, staging or prod environment: a typo would otherwise read
+    no build at all and every case would run unchecked."""
+    from ..deploy_check import env_family
+
+    labels = [e.strip() for e in (test_env or "").split(",") if e.strip()]
+    if not labels:
+        return None
+    bad = [e for e in labels if env_family(e) is None]
+    if bad:
+        raise RunRefused("bad_test_env", f"{', '.join(bad)} is not an integ, staging or prod "
+                         "environment name", status=400)
+    if len({env_family(e) for e in labels}) > 1:
+        raise RunRefused("bad_test_env", f"{test_env} names more than one environment; a run "
+                         "tests one", status=400)
+    return ",".join(labels)
+
+
+def _is_integ(test_env: str | None) -> bool:
+    from ..deploy_check import families_for
+
+    return "integ" in families_for("uat", env_labels(test_env))
+
+
+async def _read_ticket(key: str, jira: JiraClient | None, db=None, run_id: int | None = None,
+                       test_env: str | None = None) -> dict:
     try:
-        ticket = await read_ticket_builds(key, jira=jira)
+        # Only a run's own environment is passed: every other caller (and the
+        # tests' stand-ins) reads UAT_TEST_ENV as before.
+        extra = {"test_env": test_env} if test_env else {}
+        ticket = await read_ticket_builds(key, jira=jira, **extra)
     except Exception as e:
         raise RunRefused("ticket_unreadable",
                          f"{key} could not be read ({type(e).__name__}: {e}); no case was routed",
                          status=503)
-    if db is not None and not ticket["dev_status_unavailable"]:
+    # Integ waits track integ builds; a staging run's answers are not about integ.
+    if db is not None and not ticket["dev_status_unavailable"] and _is_integ(test_env):
         from . import integ_waits
 
         await integ_waits.safely(integ_waits.observe, db, key, ticket["builds"], source="build_check",
@@ -734,7 +843,8 @@ async def route_round(db: AsyncIOMotorDatabase, run: UatRun, *, ticket: dict | N
     a person passes while the run waits is not routed again.
     """
     profiles = load_profiles() if profiles is None else profiles
-    ticket = ticket or await _read_ticket(run.ticket_key, jira, db, run.id)
+    profiles = {n: profile_for_env(p, run.test_env) for n, p in profiles.items()}
+    ticket = ticket or await _read_ticket(run.ticket_key, jira, db, run.id, test_env=run.test_env)
     found = await plan_repository.get_plan_with_cases(db, plan_id=run.plan_id)
     if found is None:
         raise RunRefused("plan_missing", f"plan {run.plan_id} of run {run.id} is gone", status=500)
@@ -755,7 +865,7 @@ async def route_round(db: AsyncIOMotorDatabase, run: UatRun, *, ticket: dict | N
     run.builds = ticket["builds"]
     run.ticket_snapshot = {**(run.ticket_snapshot or {}), "pr_count": ticket["pr_count"],
                            "status": (run.ticket_snapshot or {}).get("status") or ticket["status"],
-                           "environment": settings.uat_test_env}
+                           "environment": run.test_env or settings.uat_test_env}
     for cid in routing:
         if cid in skipped:
             run.routing[cid] = {**routing[cid], "leg": None, "not_run": None, "skipped": skipped[cid]}
@@ -1058,6 +1168,8 @@ async def run_view(db: AsyncIOMotorDatabase, run: UatRun, *, leg: str | None = N
         })
     out = {
         "run_id": run.id, "ticket_key": run.ticket_key, "plan_id": run.plan_id,
+        # None: UAT_TEST_ENV. The runner applies its profile's override for it.
+        "test_env": run.test_env,
         "plan_version": run.plan_version, "progress_key": run.progress_key,
         "status": run.status, "status_reason": run.status_reason, "dry_run": run.dry_run,
         "evidence_dir": run.evidence_dir, "issue_type": run.issue_type,

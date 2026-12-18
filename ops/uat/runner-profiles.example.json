@@ -92,5 +92,40 @@
       "bundle_id": "com.example.app",
       "rebuild_hint": "~/scripts/refresh-sim-app.sh <udid>  (builds main, installs it on the leg's simulator, re-reads the commit)"
     }
+  },
+  "read-only-api": {
+    "repos": [
+      "your-org/assistant-mcp"
+    ],
+    "surfaces": [
+      "backend_http"
+    ],
+    "agent": "qa-runner",
+    "cwd": "/abs/path/to/uat-walkthroughs",
+    "settings": "/abs/path/to/.config/jira-testplan-bot/uat-runner-settings-readonly.json",
+    "http_allowed_hosts": [
+      "mcp.integ.example.com"
+    ],
+    "http_allowed_methods": [
+      "GET",
+      "HEAD"
+    ],
+    "context": {
+      "scripts_dir": "/abs/path/to/.claude/agents/qa-runner/scripts",
+      "read_only": "read-only leg: http_request GET/HEAD only; anything that writes is not_run permission_denied",
+      "mcp_connector": "<the Claude connector for the integ server>",
+      "host_source": "your-org/deployments assistant-mcp/integ-west/values.yaml"
+    },
+    "envs": {
+      "staging": {
+        "http_allowed_hosts": [
+          "mcp.staging.example.com"
+        ],
+        "context": {
+          "mcp_connector": "<the Claude connector for the staging server>",
+          "host_source": "your-org/deployments assistant-mcp/staging-west/values.yaml"
+        }
+      }
+    }
   }
 }
