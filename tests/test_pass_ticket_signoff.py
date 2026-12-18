@@ -201,6 +201,27 @@ def test_fail_reason_line(run_script, capsys, argv, note, said):
     assert "passed" not in out.split("results message reason: ")[-1].splitlines()[0]
 
 
+# SK-3414 (Dec 18): a normal one-sentence reason keeps its ending (cap 220);
+# past the cap the script warns before anything changes.
+def test_a_200_char_fail_reason_is_kept_whole_and_not_warned(run_script, capsys):
+    run, _events = run_script
+    run.note.write_text("Issue: x")
+    reason = ("Mobile embedding doc Forms onboarding section is present but the sample snippet calls an "
+              "endpoint that no longer exists, which the doc's own checklist says must be verified before release.")
+    assert 180 < len(reason) <= 220
+    assert run("--target", "progress", "--dry-run", "--fail-reason", reason) == 0
+    out = capsys.readouterr().out
+    assert f"results message reason: {reason}\n" in out and "WARNING" not in out
+
+
+def test_a_fail_reason_past_the_cap_warns(run_script, capsys):
+    run, _events = run_script
+    run.note.write_text("Issue: x")
+    assert run("--target", "progress", "--dry-run", "--fail-reason", "word " * 60) == 0
+    out = capsys.readouterr().out
+    assert "WARNING: --fail-reason is 299 chars" in out and "<= 180 chars" in out
+
+
 def test_fail_reason_is_refused_on_a_pass(run_script):
     run, _events = run_script
     with pytest.raises(SystemExit):

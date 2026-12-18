@@ -121,7 +121,7 @@ _CHANNEL_ID = re.compile(r"^[CG][A-Z0-9]{6,}$")
 # one (SK-3325's deploy line printed the signer's), so ``render`` scrubs the
 # finished text as a last guard.
 _EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
-FAIL_REASON_MAX = 120
+FAIL_REASON_MAX = 220  # 1-2 Slack lines; a normal sentence keeps its ending (SK-3414)
 DEPLOY_UNCONFIRMED = "Deploy not yet confirmed"
 # Where the verdicts came from, as the stored facts say it, in this order.
 TESTED_KINDS = ("Swarm", "local runner", "hand-tested")
