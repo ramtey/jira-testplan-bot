@@ -428,6 +428,21 @@ class Settings(BaseSettings):
     watch_auto_intake_max_uat_backlog: int = 3
     # A ticket whose move failed on a Jira error is tried again after this.
     watch_auto_intake_retry_minutes: int = 30
+    # n51 gap-ready: after intake, a UAT run that waits for review with
+    # nothing tested (0 passed, 0 failed) is announced once, in one batched
+    # message per sweep, to a T3 thread (the In Testing lead) via
+    # `t3 thread send`, so that lead starts read-only gap workers
+    # (services/gap_ready.py). Never writes to Jira or Slack. Off by default.
+    watch_gap_ready_enabled: bool = False
+    # On: log the message the sweep would send and write nothing.
+    watch_gap_ready_dry_run: bool = False
+    # The T3 thread id to message (e.g. "mcp:launch:<id>"). Unset: nothing sent.
+    watch_gap_ready_thread_id: str = ""
+    # Runs created longer ago than this are left alone (no flood of old runs
+    # the first time the flag is turned on).
+    watch_gap_ready_max_age_hours: int = 72
+    # The t3 CLI. Empty: ~/.t3/bin/t3, else `t3` on PATH.
+    watch_gap_ready_t3_bin: str = ""
     # Who a tick in the browser is recorded as. The app has no login, so a
     # person's results name whoever this email belongs to (a `users` row).
     # Unset: results are still recorded as human, with no identity.

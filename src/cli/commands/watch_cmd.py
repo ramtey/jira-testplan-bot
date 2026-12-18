@@ -318,6 +318,11 @@ def watch(
             # Its trouble never fails the plan sweep; it prints what changed.
             for line in await queue_watcher.sweep_swarm(dry_run=dry_run):
                 print(line)
+            # n51: announce intaken runs that tested nothing to the In
+            # Testing lead's T3 thread (once each). Off unless
+            # WATCH_GAP_READY_ENABLED; never writes Jira or Slack.
+            for line in await queue_watcher.sweep_gap_ready(dry_run=dry_run):
+                print(line)
             # A dry run shows what a sweep would do; it says nothing about
             # whether the launchd job is alive, so it leaves no heartbeat.
             if not dry_run:

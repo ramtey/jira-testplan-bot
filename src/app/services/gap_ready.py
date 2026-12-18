@@ -1,0 +1,357 @@
+"""Gap-ready (n51): tell the In Testing lead when an intaken ticket's run tested nothing.
+
+Auto-intake (n31, ``auto_intake.py``) moves a ticket to In Testing and the
+dispatcher queues its UAT run. For a backend, MCP, web or infra ticket that
+run often ends ``awaiting_review`` with nothing tested: no leg could run any
+case, or every leg reported every case Not Run. Until now nothing started a
+gap worker for it until a person asked.
+
+Each watcher sweep now finds such runs and announces them once, all in one
+message, to a T3 thread (``WATCH_GAP_READY_THREAD_ID``, the In Testing lead)
+through ``t3 thread send``, the same headless path the personal Slack bot
+uses to reach T3. That lead starts read-only gap workers; nothing here
+starts one, writes to Jira or Slack, or passes a ticket.
+
+A run is announced when:
+
+* a ticket it covers was moved by auto-intake (an ``auto_intake_events``
+  row with action ``moved``) at or before the run was created;
+* it is ``awaiting_review``, created within ``WATCH_GAP_READY_MAX_AGE_HOURS``;
+* nothing was tested: its counts and its recorded results have no pass and no
+  failure, from any leg;
+* it has no gap marks yet (no result on leg ``gap``);
+* ``uat_gap.gap`` lists at least one case a worker can try;
+* it has no ``gap_ready_dispatches`` row.
+
+Dedupe is that collection, keyed by run id (``_id``): a run is claimed
+(insert, so two sweeps cannot both claim it) before the message is sent and
+marked ``sent`` with the message and time after. A send that clearly failed
+(t3 missing, non-zero exit) releases the claims, so the next sweep retries;
+a send that timed out may have landed, so it is kept as ``send_unknown`` and
+never resent (at most once beats twice). ``testplan gap-ready --list`` shows
+the rows.
+
+Off by default (``WATCH_GAP_READY_ENABLED``). ``WATCH_GAP_READY_DRY_RUN``
+logs the message a sweep would send and writes nothing.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import shutil
+import subprocess
+import uuid
+from collections import Counter
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from typing import Any, Awaitable, Callable
+
+from pymongo.errors import DuplicateKeyError
+
+from ..config import settings
+from ..db.base import utcnow
+from ..db.models.uat_run import UatRun
+from . import uat_gap
+
+logger = logging.getLogger(__name__)
+
+DISPATCHES = "gap_ready_dispatches"
+INTAKE_EVENTS = "auto_intake_events"
+CASE_RESULTS = "case_results"
+JIRA_BROWSE = "https://skyslope.atlassian.net/browse/"
+
+STATE_CLAIMED = "claimed"
+STATE_SENT = "sent"
+STATE_SEND_UNKNOWN = "send_unknown"
+
+SEND_TIMEOUT_SECONDS = 60
+
+# Sweep-wide reasons nothing was sent.
+SKIP_DISABLED = "disabled"
+SKIP_NO_THREAD = "no_thread_configured"
+SKIP_NONE_READY = "none_ready"
+
+GUIDANCE = (
+    "For each run: a read-only gap worker on its TEST cases only "
+    "(`cd ~/jira-testplan-bot && .venv/bin/testplan uat-gap <KEY>`; record with "
+    "mark-gap.sh, never mark-passed.sh).\n"
+    "- 0 heavy slots: no builds, no full suites, no simulator or emulator.\n"
+    "- Start a worker only while the 1-minute load (`sysctl -n vm.loadavg`, first "
+    "number) is below 38.\n"
+    "- Only 1 MCP-leg worker at a time (the MCP limit is 20 calls/min).\n"
+    "- No Jira or Slack writes.\n"
+    "- Never pass a ticket automatically; sign-off stays with Ram."
+)
+
+GapFn = Callable[[Any, UatRun], Awaitable[dict]]
+SendFn = Callable[[str, str], Awaitable["SendResult"]]
+
+
+@dataclass
+class SendResult:
+    ok: bool
+    # True when the message may have landed although ok is False (a timeout).
+    maybe_sent: bool = False
+    detail: str | None = None
+
+
+@dataclass
+class ReadyRun:
+    run_id: int
+    ticket_key: str
+    covered_keys: list[str]
+    plan_id: int
+    plan_version: int
+    case_count: int
+    worker_case_ids: list[str]
+    why: str
+
+    def line(self) -> str:
+        keys = [self.ticket_key] + [k for k in self.covered_keys if k != self.ticket_key]
+        links = ", ".join(f"[{k}]({JIRA_BROWSE}{k})" for k in keys)
+        return (f"- {links}: run {self.run_id}, plan {self.plan_id} v{self.plan_version}, "
+                f"{self.case_count} cases ({len(self.worker_case_ids)} a worker can try). "
+                f"Why nothing ran: {self.why}")
+
+
+@dataclass
+class GapReadyResult:
+    enabled: bool
+    dry_run: bool
+    ready: list[ReadyRun] = field(default_factory=list)
+    sent: list[int] = field(default_factory=list)
+    skipped: list[tuple[int, str]] = field(default_factory=list)
+    reason: str | None = None
+    message: str | None = None
+    error: str | None = None
+
+    def log_lines(self) -> list[str]:
+        if self.reason == SKIP_DISABLED:
+            return []
+        out = []
+        # Skips repeat every sweep, so only a dry run (a person asking) lists them.
+        if self.dry_run:
+            for run_id, why in self.skipped:
+                out.append(f"gap-ready run {run_id}: skipped ({why})")
+        if self.reason and self.reason != SKIP_NONE_READY:
+            out.append(f"gap-ready: nothing sent ({self.reason})")
+        if self.dry_run and self.message:
+            out.append(f"gap-ready (dry run) would send to {settings.watch_gap_ready_thread_id or '<unset>'}:")
+            out.extend("  " + ln for ln in self.message.splitlines())
+        elif self.sent:
+            out.append(f"gap-ready: announced runs {', '.join(map(str, self.sent))} "
+                       f"to {settings.watch_gap_ready_thread_id}")
+        if self.error:
+            out.append(f"gap-ready: {self.error}")
+        return out
+
+
+def _aware(dt: datetime | None) -> datetime | None:
+    if isinstance(dt, datetime) and dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+async def _intake_moves(db) -> dict[str, datetime]:
+    """Ticket key -> earliest time auto-intake moved it."""
+    out: dict[str, datetime] = {}
+    async for e in db[INTAKE_EVENTS].find({"action": "moved"}, {"ticket_key": 1, "at": 1}):
+        key, at = (e.get("ticket_key") or "").upper(), _aware(e.get("at"))
+        if key and at and (key not in out or at < out[key]):
+            out[key] = at
+    return out
+
+
+def _why_nothing_ran(run: UatRun, gap: dict) -> str:
+    """Plain words: no leg, or legs that reported every case Not Run, and the codes."""
+    codes = Counter(g.get("code") or "no_result" for g in gap.get("gap") or [])
+    code_text = ", ".join(f"{c} x{n}" for c, n in codes.most_common())
+    legs = run.legs or {}
+    if not legs:
+        head = "no runner leg could take any case"
+    else:
+        names = ", ".join(f"`{n}` ({(l or {}).get('status') or '?'})" for n, l in sorted(legs.items()))
+        head = f"{'legs' if len(legs) > 1 else 'leg'} {names} reported every case Not Run"
+    if run.status_reason:
+        head += f"; run status reason: {run.status_reason}"
+    return f"{head}. Not Run codes: {code_text or 'none recorded'}"
+
+
+async def find_ready(db, *, now: datetime | None = None, gap_fn: GapFn | None = None
+                     ) -> tuple[list[ReadyRun], list[tuple[int, str]]]:
+    """Runs to announce, and (run id, reason) for intaken runs left out.
+
+    Reads only. Runs never touched by intake are not listed as skipped.
+    """
+    gap_fn = gap_fn or uat_gap.gap
+    now = now or utcnow()
+    moves = await _intake_moves(db)
+    if not moves:
+        return [], []
+    since = now - timedelta(hours=max(1, settings.watch_gap_ready_max_age_hours))
+    keys = list(moves)
+    cursor = db[UatRun.__collection__].find({
+        "status": "awaiting_review",
+        "created_at": {"$gte": since},
+        "$or": [{"ticket_key": {"$in": keys}}, {"covered_keys": {"$in": keys}}],
+    }).sort("_id", 1)
+    runs = [UatRun.from_doc(d) async for d in cursor]
+    if not runs:
+        return [], []
+    ids = [r.id for r in runs]
+    announced = {d["_id"] async for d in db[DISPATCHES].find({"_id": {"$in": ids}}, {"_id": 1})}
+    tested = set()
+    gap_marked = set()
+    async for r in db[CASE_RESULTS].find(
+            {"run_id": {"$in": ids}, "$or": [{"status": {"$in": ["passed", "failed"]}}, {"leg": uat_gap.GAP_LEG}]},
+            {"run_id": 1, "status": 1, "leg": 1}):
+        if r.get("leg") == uat_gap.GAP_LEG:
+            gap_marked.add(r["run_id"])
+        if r.get("status") in ("passed", "failed"):
+            tested.add(r["run_id"])
+
+    ready, skipped = [], []
+    for run in runs:
+        run_keys = [run.ticket_key.upper()] + [k.upper() for k in run.covered_keys or []]
+        moved_at = min((moves[k] for k in run_keys if k in moves), default=None)
+        created = _aware(run.created_at)
+        if moved_at is None or (created and created < moved_at):
+            continue  # a run from before intake moved the ticket
+        if run.id in announced:
+            continue  # already announced: silent, every sweep
+        if run.id in gap_marked:
+            skipped.append((run.id, "already has gap marks"))
+            continue
+        counts = run.counts or {}
+        if counts.get("passed") or counts.get("failed") or run.id in tested:
+            continue  # something was tested: the dispatcher's run did its job
+        try:
+            gap = await gap_fn(db, run)
+        except Exception as e:  # noqa: BLE001 — one unreadable run costs the others nothing
+            logger.warning("gap-ready: gap for run %s raised: %s", run.id, e)
+            skipped.append((run.id, f"gap list unreadable: {type(e).__name__}"))
+            continue
+        worker_ids = list(gap.get("worker_case_ids") or [])
+        if not worker_ids:
+            skipped.append((run.id, "no case a gap worker can try"))
+            continue
+        ready.append(ReadyRun(
+            run_id=run.id, ticket_key=run.ticket_key.upper(),
+            covered_keys=[k.upper() for k in run.covered_keys or []],
+            plan_id=run.plan_id, plan_version=run.plan_version,
+            case_count=int(gap.get("total_cases") or len(run.routing or {})),
+            worker_case_ids=worker_ids, why=_why_nothing_ran(run, gap)))
+    return ready, skipped
+
+
+def compose(ready: list[ReadyRun]) -> str:
+    """One message for every run of the sweep."""
+    n = len(ready)
+    head = (f"[gap-ready] {n} intaken ticket run{'s' if n != 1 else ''} finished awaiting review "
+            f"with nothing tested by the automated runner. Please start read-only gap workers.")
+    body = "\n".join(r.line() for r in ready)
+    return f"{head}\n\n{body}\n\n{GUIDANCE}\n\n(Sent once per run by the Test Plan Bot watcher, n51.)"
+
+
+def t3_bin() -> str:
+    configured = settings.watch_gap_ready_t3_bin.strip()
+    if configured:
+        return configured
+    home = os.path.expanduser("~/.t3/bin/t3")
+    if os.path.exists(home):
+        return home
+    return shutil.which("t3") or "t3"
+
+
+async def send_via_t3(thread_id: str, message: str) -> SendResult:
+    """``t3 thread send <thread> -`` with the message on stdin. Never raises."""
+    def _run() -> SendResult:
+        try:
+            p = subprocess.run([t3_bin(), "thread", "send", thread_id, "-"], input=message,
+                               capture_output=True, text=True, timeout=SEND_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            return SendResult(ok=False, maybe_sent=True,
+                              detail=f"t3 thread send timed out after {SEND_TIMEOUT_SECONDS}s")
+        except OSError as e:
+            return SendResult(ok=False, detail=f"t3 could not start: {e}")
+        if p.returncode != 0:
+            err = (p.stderr or p.stdout or "").strip()[:300]
+            return SendResult(ok=False, detail=f"t3 thread send exited {p.returncode}: {err}")
+        return SendResult(ok=True)
+
+    return await asyncio.to_thread(_run)
+
+
+async def sweep(db, *, dry_run: bool | None = None, force: bool = False,
+                now: datetime | None = None, gap_fn: GapFn | None = None,
+                send: SendFn | None = None) -> GapReadyResult:
+    """One pass: find, claim, send one batch, record. Never raises.
+
+    ``dry_run`` None follows ``WATCH_GAP_READY_DRY_RUN``. ``force`` runs it
+    with the flag off (the CLI's ``--dry-run`` preview).
+    """
+    dry = settings.watch_gap_ready_dry_run if dry_run is None else dry_run
+    result = GapReadyResult(enabled=settings.watch_gap_ready_enabled, dry_run=dry)
+    if not settings.watch_gap_ready_enabled and not force:
+        result.reason = SKIP_DISABLED
+        return result
+    thread_id = settings.watch_gap_ready_thread_id.strip()
+    if not thread_id and not dry:
+        result.reason = SKIP_NO_THREAD
+        return result
+    try:
+        ready, skipped = await find_ready(db, now=now, gap_fn=gap_fn)
+    except Exception as e:  # noqa: BLE001 — a bad read costs the sweep nothing
+        logger.exception("gap-ready: finding runs raised")
+        result.error = f"could not read runs ({type(e).__name__}: {e})"[:300]
+        return result
+    result.skipped = skipped
+    if not ready:
+        result.reason = SKIP_NONE_READY
+        return result
+    if dry:
+        result.ready = ready
+        result.message = compose(ready)
+        return result
+
+    batch_id = uuid.uuid4().hex
+    claimed: list[ReadyRun] = []
+    for r in ready:
+        try:
+            await db[DISPATCHES].insert_one({
+                "_id": r.run_id, "run_id": r.run_id, "ticket_key": r.ticket_key,
+                "covered_keys": r.covered_keys, "plan_id": r.plan_id, "plan_version": r.plan_version,
+                "case_count": r.case_count, "worker_case_ids": r.worker_case_ids, "why": r.why,
+                "thread_id": thread_id, "batch_id": batch_id, "state": STATE_CLAIMED,
+                "claimed_at": utcnow()})
+            claimed.append(r)
+        except DuplicateKeyError:
+            pass  # another sweep claimed it first
+    if not claimed:
+        result.reason = SKIP_NONE_READY
+        return result
+    result.ready = claimed
+    result.message = compose(claimed)
+    ids = [r.run_id for r in claimed]
+    sent = await (send or send_via_t3)(thread_id, result.message)
+    if sent.ok:
+        await db[DISPATCHES].update_many(
+            {"_id": {"$in": ids}},
+            {"$set": {"state": STATE_SENT, "sent_at": utcnow(), "message": result.message}})
+        result.sent = ids
+    elif sent.maybe_sent:
+        await db[DISPATCHES].update_many(
+            {"_id": {"$in": ids}},
+            {"$set": {"state": STATE_SEND_UNKNOWN, "error": sent.detail, "attempted_at": utcnow(),
+                      "message": result.message}})
+        result.error = (f"send may not have landed ({sent.detail}); runs {', '.join(map(str, ids))} "
+                        f"kept as send_unknown and not resent")
+    else:
+        await db[DISPATCHES].delete_many({"_id": {"$in": ids}, "batch_id": batch_id})
+        result.error = f"send failed ({sent.detail}); will retry next sweep"
+    return result
+
+
+async def list_dispatches(db, *, limit: int = 50) -> list[dict]:
+    return [d async for d in db[DISPATCHES].find({}).sort("_id", -1).limit(limit)]

@@ -1516,6 +1516,21 @@ async def sweep_swarm(*, dry_run: bool = False) -> list[str]:
         return [f"swarm sweep raised {type(e).__name__}: {e}"[:300]]
 
 
+async def sweep_gap_ready(*, dry_run: bool = False) -> list[str]:
+    """n51: announce intaken runs that tested nothing to the In Testing lead's
+    T3 thread, once each (``gap_ready.sweep``). A watcher ``--dry-run`` makes
+    it a dry run too. Returns log lines; never raises."""
+    from ..db.mongo import get_db
+    from . import gap_ready
+
+    try:
+        result = await gap_ready.sweep(get_db(), dry_run=True if dry_run else None)
+        return result.log_lines()
+    except Exception as e:  # noqa: BLE001 — never costs the plan sweep anything
+        logger.exception("watcher: gap-ready sweep raised")
+        return [f"gap-ready sweep raised {type(e).__name__}: {e}"[:300]]
+
+
 async def watch(
     *,
     projects: list[str] | None = None,
@@ -1559,6 +1574,8 @@ async def watch(
         except Exception:
             logger.exception("watcher: auto-post sweep raised; retrying next cycle")
         for line in await sweep_swarm(dry_run=dry_run):
+            logger.warning("watcher: %s", line)
+        for line in await sweep_gap_ready(dry_run=dry_run):
             logger.warning("watcher: %s", line)
         # A sweep that raised is not a heartbeat: leaving it out lets the
         # header say the watcher stopped working, which it has.
