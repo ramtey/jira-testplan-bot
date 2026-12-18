@@ -48,8 +48,10 @@ class FakeJira:
 
     def add(self, key, *, prs=None, assignee=DEV, changes=None, status=QUEUE,
             unavailable=False, transitions=None, issue_type="Story", description=None,
-            comments=None, text_error=None, summary="A ticket", labels=None):
+            comments=None, text_error=None, summary="A ticket", labels=None,
+            entered_by=None, prior_assignee=None):
         self.tickets[key] = {
+            "entered_by": entered_by, "prior_assignee": prior_assignee,
             "summary": summary, "labels": labels or [],
             "status": status, "assignee": assignee, "changes": changes or [],
             "issue_type": issue_type, "description": description,
@@ -75,6 +77,8 @@ class FakeJira:
             "status": t["status"], "status_category": "indeterminate",
             "assignee_account_id": t["assignee"], "assignee_name": t["assignee"],
             "entered_at": "2026-12-16T10:00:00.000-0800",
+            "entered_by": t["entered_by"], "entered_by_account_id": t["entered_by"],
+            "prior_assignee_account_id": t["prior_assignee"],
             "assignee_changes": list(t["changes"]),
         }
         if self.after_snapshot:
@@ -368,6 +372,61 @@ async def test_someone_else_took_it(env):
     assert env.jira.transitions_made == [] and env.jira.assigned == []
 
 
+def _chg(to, by, at="2026-12-16T10:00:01.000-0800", frm=None):
+    return {"at": at, "from_account_id": frm, "to_account_id": to, "to_name": to,
+            "by": by, "by_account_id": by}
+
+
+async def test_dev_self_assign_at_handoff_is_not_a_claim(env):
+    """n58, SK-3488: the dev moves it to Ready to Test, then assigns it to
+    themselves in a separate entry a second later. Intake takes it."""
+    env.jira.add("SK-1", assignee=DEV, entered_by=DEV,
+                 changes=[_chg(DEV, DEV)])
+    out = _by_key(await _sweep(env))["SK-1"]
+    assert out.action == auto_intake.MOVED
+    assert env.jira.assigned == [("SK-1", RAM)]
+
+
+@pytest.mark.parametrize("snap,taken", [
+    # Same entry as the move: not a change at all, so no claim.
+    ({"assignee_account_id": DEV, "entered_by_account_id": DEV,
+      "assignee_changes": []}, False),
+    # Separate entry, within a second, by the mover, to themselves.
+    ({"assignee_account_id": DEV, "entered_by_account_id": DEV,
+      "assignee_changes": [_chg(DEV, DEV)]}, False),
+    # Five minutes later, still the mover to themselves: decided handoff (no window).
+    ({"assignee_account_id": DEV, "entered_by_account_id": DEV,
+      "assignee_changes": [_chg(DEV, DEV, at="2026-12-16T10:05:00.000-0800")]}, False),
+    # A lead moved it in and handed it back to the In Progress assignee.
+    ({"assignee_account_id": DEV, "entered_by_account_id": "acct-lead",
+      "prior_assignee_account_id": DEV,
+      "assignee_changes": [_chg(DEV, "acct-lead", frm=None)]}, False),
+    # The mover fiddled (to QA and back to themselves): still only the mover.
+    ({"assignee_account_id": DEV, "entered_by_account_id": DEV,
+      "assignee_changes": [_chg("acct-megan", DEV), _chg(DEV, DEV)]}, False),
+    # Third party claims it.
+    ({"assignee_account_id": "acct-megan", "entered_by_account_id": DEV,
+      "assignee_changes": [_chg("acct-megan", "acct-megan")]}, True),
+    # Third party assigns it to the dev: someone else touched it, so a claim.
+    ({"assignee_account_id": DEV, "entered_by_account_id": DEV,
+      "assignee_changes": [_chg(DEV, "acct-megan")]}, True),
+    # Dev self-assigns, then someone else re-assigns it to themselves.
+    ({"assignee_account_id": "acct-megan", "entered_by_account_id": DEV,
+      "assignee_changes": [_chg(DEV, DEV), _chg("acct-megan", "acct-megan")]}, True),
+    # The dev hands it to another QA person.
+    ({"assignee_account_id": "acct-megan", "entered_by_account_id": DEV,
+      "assignee_changes": [_chg("acct-megan", DEV)]}, True),
+    # The prior assignee (a QA it bounced from) is not the mover: a claim.
+    ({"assignee_account_id": "acct-megan", "entered_by_account_id": DEV,
+      "prior_assignee_account_id": "acct-megan",
+      "assignee_changes": [_chg("acct-megan", "acct-megan")]}, True),
+    # Unknown mover (old snapshot shape): no exemption.
+    ({"assignee_account_id": DEV, "assignee_changes": [_chg(DEV, DEV)]}, True),
+])
+async def test_taken_by_dev_handoff_vs_claim(snap, taken):
+    assert (auto_intake._taken_by(snap, RAM) is not None) is taken
+
+
 async def test_status_changed_just_before_the_move(env):
     """The re-read right before the transition sees a person's move."""
     env.jira.add("SK-1")
@@ -518,6 +577,64 @@ async def test_intake_snapshot_finds_assignee_changes_after_entry(monkeypatch):
     assert [c["to_account_id"] for c in snap["assignee_changes"]] == ["acct-megan"]
     assert auto_intake._taken_by(snap, RAM).startswith("Megan assigned it to Megan")
     assert auto_intake._taken_by({**snap, "assignee_changes": []}, RAM) is None
+
+
+async def test_intake_snapshot_sk3488_shape_is_a_handoff(monkeypatch):
+    """The real SK-3488 changelog (2026-12-18): Kyle moves it to Ready To Test,
+    then assigns it to himself in the next entry 0.7 s later."""
+    from src.app import jira_client
+
+    kyle = {"accountId": "acct-kyle", "displayName": "Kyle"}
+    payload = {
+        "id": "10002",
+        "fields": {"status": {"name": "Ready To Test", "statusCategory": {"key": "indeterminate"}},
+                   "assignee": kyle},
+        "changelog": {"histories": [
+            {"created": "2026-12-18T10:40:04.418-0800", "author": kyle,
+             "items": [{"field": "status", "toString": "In Progress"}]},
+            {"created": "2026-12-18T15:31:22.373-0800", "author": kyle,
+             "items": [{"field": "status", "toString": "Ready To Test"}]},
+            {"created": "2026-12-18T15:31:23.089-0800", "author": kyle,
+             "items": [{"field": "assignee", "from": None, "to": "acct-kyle",
+                        "toString": "Kyle"}]},
+        ]},
+    }
+
+    class Resp:
+        status_code = 200
+
+        def json(self):
+            return payload
+
+        def raise_for_status(self):
+            pass
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, *a, **kw):
+            return Resp()
+
+    monkeypatch.setattr(jira_client, "retrying_client", lambda **kw: Client())
+    jira = jira_client.JiraClient.__new__(jira_client.JiraClient)
+    jira.base_url = "https://example.atlassian.net"
+    jira._headers = lambda: {}
+    snap = await jira.intake_snapshot("SK-3488", "Ready To Test")
+    assert snap["entered_by_account_id"] == "acct-kyle"
+    assert snap["prior_assignee_account_id"] is None
+    assert [c["by_account_id"] for c in snap["assignee_changes"]] == ["acct-kyle"]
+    assert auto_intake._taken_by(snap, RAM) is None
+    # The same shape with Megan's claim on top is still a claim.
+    megan = {"at": "2026-12-18T15:40:00.000-0800", "from_account_id": "acct-kyle",
+             "to_account_id": "acct-megan", "to_name": "Megan", "by": "Megan",
+             "by_account_id": "acct-megan"}
+    claimed = {**snap, "assignee_account_id": "acct-megan",
+               "assignee_changes": snap["assignee_changes"] + [megan]}
+    assert auto_intake._taken_by(claimed, RAM).startswith("Megan assigned it to Megan")
 
 
 # ---------------------------------------------------------------------------

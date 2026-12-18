@@ -28,7 +28,8 @@ Writes to Jira unattended, so it is off by default
   overlapping cannot both move it. Its status is read again right before the
   transition: a ticket already past Ready to Test is left alone, and so is
   one whose assignee someone changed to another person after it entered the
-  queue (they took it).
+  queue (they took it). The developer assigning it to themselves at handoff
+  is not a taker (n58).
 * The transition is found by the target status's name, never by id.
 * A Jira error is recorded as an error and the ticket is tried again after
   ``watch_auto_intake_retry_minutes``. It is never reported as a fact about
@@ -329,22 +330,45 @@ async def _pr_gate(jira: JiraClient, key: str, issue_id: str | None,
     return None, source
 
 
+def _developers(snap: dict) -> set[str]:
+    """The ticket's developer, as the changelog shows them: whoever moved it
+    into the queue and whoever was last assigned up to that move."""
+    return {a for a in (snap.get("entered_by_account_id"),
+                        snap.get("prior_assignee_account_id")) if a}
+
+
 def _taken_by(snap: dict, assignee: str) -> str | None:
     """Who took the ticket, when its current assignee is someone other than
     `assignee` whom a person set after it entered the queue; else None.
 
     The assignee it arrived with (the developer handing it over) is not a
     taker: changing that is exactly what intake does.
+
+    Nor is the developer re-assigning it to themselves at handoff (n58): many
+    developers move a ticket to Ready to Test and then assign it to themselves
+    in a separate changelog entry a second later (SK-3488, SK-3492). When every
+    assignee change since the move was made by the person who moved it in, and
+    the ticket now sits with the developer (that mover, or whoever was last
+    assigned up to the move), it is a handoff. There is no time window: the
+    mover assigning themselves five minutes later is still not a QA claim; a
+    developer who wants it back moves it out of the queue. Anyone else
+    touching the assignee (even the prior assignee, who may be a QA it bounced
+    from), or the mover handing it to someone who is not the developer
+    (another QA), is a claim.
     """
     current = snap.get("assignee_account_id")
     if not current or current == assignee:
         return None
     changes = snap.get("assignee_changes") or []
-    if changes and changes[-1].get("to_account_id") == current:
-        last = changes[-1]
-        by = last.get("by") or "someone"
-        return f"{by} assigned it to {last.get('to_name') or current} at {last.get('at')}"
-    return None
+    if not changes or changes[-1].get("to_account_id") != current:
+        return None
+    mover = snap.get("entered_by_account_id")
+    if (mover and current in _developers(snap)
+            and all(c.get("by_account_id") == mover for c in changes)):
+        return None
+    last = changes[-1]
+    by = last.get("by") or "someone"
+    return f"{by} assigned it to {last.get('to_name') or current} at {last.get('at')}"
 
 
 def _find_transition(transitions: list[dict], target: str) -> dict | None:

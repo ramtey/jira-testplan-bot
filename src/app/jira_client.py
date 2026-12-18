@@ -4808,11 +4808,16 @@ class JiraClient:
         entered `status_name`, from one read (auto-intake, n31).
 
         Returns ``{"issue_id", "issue_type", "status", "status_category", "assignee_account_id",
-        "assignee_name", "entered_at", "assignee_changes"}``, where
-        ``assignee_changes`` lists ``{"at", "to_account_id", "to_name", "by"}``
-        for each assignee change made after the move into `status_name` (in a
-        later changelog entry than the move itself). Raises the Jira error
-        family when the issue cannot be read, never returns a guess.
+        "assignee_name", "entered_at", "entered_by", "entered_by_account_id",
+        "prior_assignee_account_id", "assignee_changes"}``, where
+        ``assignee_changes`` lists ``{"at", "from_account_id", "to_account_id",
+        "to_name", "by", "by_account_id"}`` for each assignee change made after
+        the move into `status_name` (in a later changelog entry than the move
+        itself). ``entered_by*`` is who made that move and
+        ``prior_assignee_account_id`` the last person assigned up to and
+        including it (the developer, even one who unassigned themselves);
+        auto-intake reads both as the ticket's developer (n58). Raises the Jira
+        error family when the issue cannot be read, never returns a guess.
         """
         url = f"{self.base_url}/rest/api/3/issue/{issue_key}"
         params = {"fields": "status,assignee,issuetype", "expand": "changelog"}
@@ -4844,16 +4849,28 @@ class JiraClient:
                    for item in history.get("items") or []):
                 entered_idx = i
         changes = []
+        prior = None
+        entered_by = {}
         if entered_idx is not None:
+            entered_by = histories[entered_idx].get("author") or {}
+            for history in histories[:entered_idx + 1]:
+                for item in history.get("items") or []:
+                    if item.get("field") == "assignee" and (item.get("to") or item.get("from")):
+                        prior = item.get("to") or item.get("from")
             for history in histories[entered_idx + 1:]:
+                author = history.get("author") or {}
                 for item in history.get("items") or []:
                     if item.get("field") == "assignee":
                         changes.append({
                             "at": history.get("created"),
+                            "from_account_id": item.get("from"),
                             "to_account_id": item.get("to"),
                             "to_name": item.get("toString"),
-                            "by": (history.get("author") or {}).get("displayName"),
+                            "by": author.get("displayName"),
+                            "by_account_id": author.get("accountId"),
                         })
+            if prior is None and changes:
+                prior = changes[0].get("from_account_id")
         return {
             "issue_id": data.get("id"),
             "issue_type": (fields.get("issuetype") or {}).get("name"),
@@ -4862,6 +4879,9 @@ class JiraClient:
             "assignee_account_id": assignee.get("accountId"),
             "assignee_name": assignee.get("displayName"),
             "entered_at": histories[entered_idx].get("created") if entered_idx is not None else None,
+            "entered_by": entered_by.get("displayName"),
+            "entered_by_account_id": entered_by.get("accountId"),
+            "prior_assignee_account_id": prior,
             "assignee_changes": changes,
         }
 
