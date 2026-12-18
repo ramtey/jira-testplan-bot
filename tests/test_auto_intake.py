@@ -48,8 +48,9 @@ class FakeJira:
 
     def add(self, key, *, prs=None, assignee=DEV, changes=None, status=QUEUE,
             unavailable=False, transitions=None, issue_type="Story", description=None,
-            comments=None, text_error=None):
+            comments=None, text_error=None, summary="A ticket", labels=None):
         self.tickets[key] = {
+            "summary": summary, "labels": labels or [],
             "status": status, "assignee": assignee, "changes": changes or [],
             "issue_type": issue_type, "description": description,
             "comments": comments or [], "text_error": text_error,
@@ -92,6 +93,15 @@ class FakeJira:
         if t["text_error"]:
             raise t["text_error"]
         return pr_urls_in(t["description"], [{"body": c} for c in t["comments"]])
+
+    async def get_doc_only_links(self, key):
+        from src.app.doc_deliverable import doc_only_links
+
+        t = self.tickets[key]
+        self.doc_reads = getattr(self, "doc_reads", 0) + 1
+        return doc_only_links(issue_type=t["issue_type"], summary=t["summary"],
+                              labels=t["labels"],
+                              texts=[t["description"], [{"body": c} for c in t["comments"]]])
 
     async def list_transitions(self, key):
         return self.tickets[key]["transitions"]
@@ -641,3 +651,89 @@ async def test_dry_run_with_comment_prs_writes_nothing(env):
     assert await env.db[auto_intake.EVENTS].count_documents({}) == 0
     assert await env.db[auto_intake.OUTCOMES].count_documents({}) == 0
     assert await env.db[auto_intake.CLAIMS].count_documents({}) == 0
+
+
+# ---------------------------------------------------------------------------
+# n57: doc-only tickets
+# ---------------------------------------------------------------------------
+
+GDOC = "https://docs.google.com/document/d/1Ko82ZH9KgDxmMSnblutg/edit"
+DOC_SUMMARY = "Mobile embedding doc: add a Forms onboarding section"
+
+
+async def test_doc_only_ticket_passes_with_its_reason(env):
+    env.jira.add("SK-1", prs=[], issue_type="Task", summary=DOC_SUMMARY,
+                 comments=[_adf_comment(GDOC)])
+    out = _by_key(await _sweep(env))["SK-1"]
+    assert out.action == auto_intake.MOVED
+    assert out.pr_source == auto_intake.PR_SOURCE_NONE_DOC_ONLY
+    assert "[PRs: none_doc_only]" in out.log_line()
+    row = await env.db[auto_intake.EVENTS].find_one({"ticket_key": "SK-1"})
+    assert row["pr_source"] == "none_doc_only"
+
+
+async def test_doc_link_with_an_open_comment_pr_still_waits(env):
+    url = "https://github.com/org/mcp/pull/301"
+    env.jira.add("SK-1", prs=[], issue_type="Task", summary=DOC_SUMMARY,
+                 comments=[_adf_comment(GDOC), _adf_comment(url)])
+    env.jira.add("SK-2", prs=[_pr(2, status="OPEN", branch="SK-2-a")], issue_type="Task",
+                 summary=DOC_SUMMARY, comments=[_adf_comment(GDOC)])
+    _metas(env, {url: _meta("open"), "https://github.com/org/app/pull/2": {"state": "open"}})
+    outs = _by_key(await _sweep(env))
+    assert outs["SK-1"].reason == auto_intake.SKIP_PR_OPEN
+    assert outs["SK-2"].reason == auto_intake.SKIP_PR_OPEN
+    assert env.jira.transitions_made == []
+    assert getattr(env.jira, "doc_reads", 0) == 0
+
+
+async def test_doc_link_with_a_merged_pr_takes_the_code_path(env):
+    env.jira.add("SK-1", prs=[_pr(1, branch="SK-1-a")], issue_type="Task",
+                 summary=DOC_SUMMARY, comments=[_adf_comment(GDOC)])
+    out = _by_key(await _sweep(env))["SK-1"]
+    assert out.action == auto_intake.MOVED
+    assert out.pr_source == auto_intake.PR_SOURCE_DEV_PANEL
+    assert getattr(env.jira, "doc_reads", 0) == 0
+
+
+async def test_doc_link_with_only_a_declined_pr_is_no_pr(env):
+    url = "https://github.com/org/mcp/pull/302"
+    env.jira.add("SK-1", prs=[], issue_type="Task", summary=DOC_SUMMARY,
+                 comments=[_adf_comment(GDOC), _adf_comment(url)])
+    _metas(env, {url: _meta("closed")})
+    out = _by_key(await _sweep(env))["SK-1"]
+    assert out.reason == auto_intake.SKIP_NO_PR
+
+
+async def test_doc_summary_without_a_doc_link_keeps_no_pr(env):
+    env.jira.add("SK-1", prs=[], issue_type="Task", summary=DOC_SUMMARY,
+                 comments=[_adf_comment("https://example.com/notes")])
+    out = _by_key(await _sweep(env))["SK-1"]
+    assert out.reason == auto_intake.SKIP_NO_PR
+    assert env.jira.transitions_made == []
+
+
+async def test_doc_link_on_a_bug_keeps_no_pr(env):
+    env.jira.add("SK-1", prs=[], issue_type="Bug", summary="Docs page crashes",
+                 comments=[_adf_comment(GDOC)])
+    out = _by_key(await _sweep(env))["SK-1"]
+    assert out.reason == auto_intake.SKIP_NO_PR
+
+
+async def test_doc_only_read_failure_is_check_failed(env):
+    env.jira.add("SK-1", prs=[], issue_type="Task", summary=DOC_SUMMARY,
+                 comments=[_adf_comment(GDOC)])
+
+    async def boom(key):
+        raise JiraConnectionError("down")
+
+    env.jira.get_doc_only_links = boom
+    out = _by_key(await _sweep(env))["SK-1"]
+    assert out.action == auto_intake.FAILED and out.reason == auto_intake.FAIL_CHECK
+
+
+async def test_keys_replace_the_queue_read(env):
+    env.jira.add("SK-1")
+    env.jira.add("SK-2", status="In Testing")
+    res = await _sweep(env, dry_run=True, keys=["sk-2"])
+    assert [o.ticket_key for o in res.outcomes] == ["SK-2"]
+    assert res.outcomes[0].reason == auto_intake.SKIP_NOT_IN_QUEUE

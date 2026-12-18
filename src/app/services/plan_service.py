@@ -514,6 +514,25 @@ async def _borrow_sibling_sources(ticket_key: str, parent_key: str | None,
     return out
 
 
+def _doc_only_links(request: GenerateTestPlanRequest, original_dev_info: dict | None) -> list[str]:
+    """n57: the linked doc when this ticket is doc-only, else [].
+
+    Only a ticket with no PR at all (not even a declined one) whose comments
+    were read; the watcher's links (which may include remote links) win, and
+    a browser payload derives them from the summary, description and comments.
+    """
+    from ..doc_deliverable import doc_only_links
+
+    if request.comments_unavailable:
+        return []
+    if [p for p in ((original_dev_info or {}).get("pull_requests") or []) if isinstance(p, dict)]:
+        return []
+    if request.doc_links:
+        return list(request.doc_links)
+    return doc_only_links(issue_type=request.issue_type, summary=request.summary,
+                          texts=[request.description, request.comments or []])
+
+
 async def _write_from_acs(
     request: GenerateTestPlanRequest,
     original_dev_info: dict | None,
@@ -521,22 +540,34 @@ async def _write_from_acs(
     *,
     ac_count: int,
     parent_key: str | None,
+    doc_links: list[str] | None = None,
 ) -> tuple[GenerateTestPlanRequest, dict, dict]:
     """Switch a PR-less ticket with ACs into spec-only mode.
+
+    A doc-only ticket (n57, ``doc_links``) borrows no sibling PRs: its
+    deliverable is the linked doc, and code from a sibling would turn a doc
+    review into an app test.
 
     Returns the request (with any borrowed sibling PRs in its
     development_info), the provenance (with those PRs recorded against the
     sibling they came from), and the ``spec_only`` record that the prompt and
     the rendered plan both read.
     """
-    borrowed = await _borrow_sibling_sources(
-        request.ticket_key, parent_key, request.summary, request.description
-    )
+    if doc_links:
+        borrowed = {"borrowed_from": [], "lookup_failed": False,
+                    "dev_status_unavailable": False, "siblings_considered": 0,
+                    "prs_considered": 0, "pull_requests": [], "prs_dropped": []}
+    else:
+        borrowed = await _borrow_sibling_sources(
+            request.ticket_key, parent_key, request.summary, request.description
+        )
     spec_only = {
         "ac_count": ac_count,
         # A Spike with no PR is planned even without ACs (n50): its outcome,
         # as the description and comments state it, is the spec.
         "spike": (request.issue_type or "").strip().lower() == "spike",
+        # n57: the deliverable is this doc; the plan reviews it.
+        "doc_links": list(doc_links or []),
         "parent_key": parent_key,
         "borrowed_from": borrowed["borrowed_from"],
         "sibling_lookup_failed": borrowed["lookup_failed"],
@@ -857,13 +888,15 @@ async def generate_single(
         and not request.dev_status_unavailable
     ):
         own_acs = extract_acceptance_criteria(request.description)
-        if own_acs or (request.issue_type or "").strip().lower() == "spike":
+        doc_links = _doc_only_links(request, original_dev_info)
+        if own_acs or doc_links or (request.issue_type or "").strip().lower() == "spike":
             request, provenance, spec_only = await _write_from_acs(
                 request,
                 original_dev_info,
                 provenance,
                 ac_count=len(own_acs),
                 parent_key=parent_key_clean,
+                doc_links=doc_links,
             )
 
     # A design the ticket linked and we could not read. Recorded on the plan so

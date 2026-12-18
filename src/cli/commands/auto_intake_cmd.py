@@ -21,6 +21,10 @@ def auto_intake_cmd(
         Optional[List[str]],
         typer.Option("--project", "-p", help="Jira project key (repeatable). Defaults to the watched projects."),
     ] = None,
+    key: Annotated[
+        Optional[List[str]],
+        typer.Option("--key", "-k", help="Check only this ticket (repeatable) instead of reading the queue."),
+    ] = None,
 ):
     """
     Move tickets from the QA queue (WATCH_STATUS) to AUTO_POST_STATUS and
@@ -30,6 +34,7 @@ def auto_intake_cmd(
 
     Examples:
         testplan auto-intake --dry-run
+        testplan auto-intake --dry-run -k SK-3414
     """
     if not config_manager.is_configured():
         typer.echo("Configuration incomplete. Run `testplan config show`.", err=True)
@@ -39,7 +44,8 @@ def auto_intake_cmd(
     if not projects:
         typer.echo("No projects to look at. Pass --project or set WATCH_PROJECTS.", err=True)
         raise typer.Exit(1)
-    result = asyncio.run(auto_intake.sweep(projects=projects, dry_run=dry_run))
+    result = asyncio.run(auto_intake.sweep(projects=projects, dry_run=dry_run,
+                                           keys=[k.upper() for k in key] if key else None))
     mode = "dry run" if dry_run else ("live" if settings.watch_auto_intake_enabled else "disabled")
     print(f"auto-intake ({mode}): {settings.watch_status!r} -> {settings.auto_post_status!r}, "
           f"{result.scanned} in the queue across {', '.join(projects)}")

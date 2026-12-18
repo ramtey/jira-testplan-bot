@@ -227,6 +227,15 @@ def watch(
             help="Sweep even outside WATCH_ACTIVE_DAYS / WATCH_ACTIVE_HOURS.",
         ),
     ] = False,
+    key: Annotated[
+        Optional[List[str]],
+        typer.Option(
+            "--key",
+            "-k",
+            help="With --once: plan-check and intake-check only this ticket (repeatable), "
+                 "whatever its status; skips the auto-post, Swarm and gap-ready sweeps.",
+        ),
+    ] = None,
 ):
     """
     Pre-generate test plans for tickets sitting in the QA queue.
@@ -243,6 +252,7 @@ def watch(
 
     Examples:
         testplan watch --dry-run --once
+        testplan watch --dry-run --once -k SK-3414
         testplan watch --once
         testplan watch --interval 600
         testplan watch -p SK -p SL --status "Ready for QA"
@@ -279,6 +289,26 @@ def watch(
         # "never" — either would hide the mistake for days.
         console.print(f"[red]✗ Bad watcher schedule:[/red] {e}")
         raise typer.Exit(1)
+
+    keys = [k.upper() for k in key] if key else None
+    if keys and not once:
+        console.print("[red]✗ --key needs --once.[/red]")
+        raise typer.Exit(1)
+
+    if once and keys:
+        async def _keys():
+            generated = await queue_watcher.sweep_once(
+                projects=projects, status_name=status_name, dry_run=dry_run,
+                max_per_cycle=max_per_sweep, keys=keys,
+            )
+            intake = await auto_intake.sweep(projects=projects, dry_run=dry_run, keys=keys)
+            return generated, intake
+
+        result, intake = asyncio.run(_keys())
+        _render(result, quiet=quiet)
+        for line in intake.log_lines():
+            print(line)
+        return
 
     if once and not active:
         # launchd still fires every five minutes; this is the cheap exit.

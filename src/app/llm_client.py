@@ -4253,7 +4253,25 @@ TICKET INFORMATION
             prompt += "\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
             prompt += "NO PULL REQUEST OF THIS TICKET'S OWN — WRITE FROM THE ACCEPTANCE CRITERIA\n"
             prompt += "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            if spec_only.get("spike") and not spec_only.get("ac_count"):
+            if spec_only.get("doc_links"):
+                links = "\n".join(f"  - {u}" for u in spec_only["doc_links"])
+                prompt += (
+                    "This ticket's deliverable is a document, not code: it has no PR "
+                    "anywhere, and it links the doc:\n" + links + "\n"
+                    "Write the plan as a review of that doc. Cases open the doc (the "
+                    "link above) and check, one case per item the description, its "
+                    "acceptance criteria and the comments ask for: the section or "
+                    "change is present where the ticket says; its content says what "
+                    "the ticket asks (quote the ask in `expected`, "
+                    "`expected_verified: false`); every link, code sample and name it "
+                    "gives resolves or matches what it points to; and anything a comment "
+                    "says is still to do (e.g. a table of contents refresh) is done. "
+                    "Use the description and comments as the spec; where a Confluence "
+                    "page body is supplied below, check against it, otherwise the "
+                    "tester reads the doc. Do NOT write app, API or device steps unless "
+                    "an AC asks for one.\n"
+                )
+            elif spec_only.get("spike") and not spec_only.get("ac_count"):
                 prompt += (
                     "This ticket is a Spike with no merged or open PR and no written "
                     "acceptance criteria. Its deliverable is the outcome its description "

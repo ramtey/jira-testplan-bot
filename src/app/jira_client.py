@@ -2939,6 +2939,73 @@ class JiraClient:
         comments = await self.get_comments(issue_key)
         return pr_urls_in(description, comments)
 
+    async def get_remote_link_urls(self, issue_key: str) -> list[str]:
+        """URLs of the issue's remote links (``/remotelink``: Confluence
+        pages, docs and the like attached outside the description).
+
+        Raises the Jira error family when the read fails.
+        """
+        url = f"{self.base_url}/rest/api/3/issue/{issue_key}/remotelink"
+        try:
+            async with retrying_client(timeout=20) as client:
+                r = await client.get(url, headers=self._headers())
+        except (httpx.ConnectError, httpx.TimeoutException) as exc:
+            raise JiraConnectionError(f"Failed to reach Jira: {exc}") from exc
+        if r.status_code == 404:
+            raise JiraNotFoundError(f"Issue not found: {issue_key}")
+        if r.status_code == 401:
+            error_message, error_type = self._parse_auth_error(r)
+            raise JiraAuthError(error_message, status_code=401, error_type=error_type)
+        r.raise_for_status()
+        out = []
+        for link in r.json() or []:
+            u = ((link or {}).get("object") or {}).get("url") if isinstance(link, dict) else None
+            if isinstance(u, str) and u:
+                out.append(u)
+        return out
+
+    async def get_doc_only_links(self, issue_key: str) -> list[str]:
+        """The doc links that make this (PR-less) issue doc-only (n57,
+        ``doc_deliverable``), or [] when it is not.
+
+        Reads summary, labels, type and description, then the comments, and
+        the remote links only when neither text links a doc. The caller has
+        already found no PR anywhere. A failed description or comment read
+        raises (never "not doc-only" from a read that did not happen); a
+        failed remote-link read counts as no remote link, which can only keep
+        the ticket on its existing, stricter path.
+        """
+        from .doc_deliverable import could_be_doc_only, doc_links_in, doc_only_links
+
+        url = f"{self.base_url}/rest/api/3/issue/{issue_key}"
+        try:
+            async with retrying_client(timeout=20) as client:
+                r = await client.get(url, headers=self._headers(), params={
+                    "fields": "summary,labels,issuetype,description"})
+        except (httpx.ConnectError, httpx.TimeoutException) as exc:
+            raise JiraConnectionError(f"Failed to reach Jira: {exc}") from exc
+        if r.status_code == 404:
+            raise JiraNotFoundError(f"Issue not found: {issue_key}")
+        if r.status_code == 401:
+            error_message, error_type = self._parse_auth_error(r)
+            raise JiraAuthError(error_message, status_code=401, error_type=error_type)
+        r.raise_for_status()
+        fields = (r.json() or {}).get("fields") or {}
+        kw = {"issue_type": (fields.get("issuetype") or {}).get("name"),
+              "summary": fields.get("summary"), "labels": fields.get("labels") or []}
+        if not could_be_doc_only(**kw):
+            return []  # wrong type or no doc deliverable named: nothing else to read
+        comments = await self.get_comments(issue_key)
+        texts = [fields.get("description"), comments]
+        remote: list[str] = []
+        if not doc_links_in(*texts):
+            try:
+                remote = await self.get_remote_link_urls(issue_key)
+            except Exception:
+                logger.warning("could not read %s's remote links; treating it as having none",
+                               issue_key, exc_info=True)
+        return doc_only_links(**kw, texts=texts, remote_urls=remote)
+
     async def get_issue_pull_requests(
         self, issue_id: str, issue_key: str
     ) -> tuple[list[PullRequest], bool]:

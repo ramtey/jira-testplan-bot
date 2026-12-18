@@ -510,6 +510,14 @@ def spec_only_notice(spec_only: dict) -> dict:
     email template) was checked only if a borrowed sibling PR showed it.
     """
     borrowed = spec_only.get("borrowed_from") or []
+    if spec_only.get("doc_links"):
+        # n57: no sibling lookup ran, so say nothing about siblings.
+        links = ", ".join(spec_only["doc_links"])
+        return {"mode": "spec_only", "message": (
+            "This ticket's deliverable is a document and it has no pull request, so "
+            f"this plan reviews the linked doc ({links}) against what its description, "
+            "acceptance criteria and comments ask for. No code was checked."
+        ), **spec_only}
     if spec_only.get("spike") and not spec_only.get("ac_count"):
         parts = [
             "This Spike has no merged or open pull request of its own, so this "

@@ -216,6 +216,8 @@ def _pr_label(pr: dict) -> str:
 PR_SOURCE_DEV_PANEL = "dev_panel"
 PR_SOURCE_COMMENT = "comment"  # the description or a comment (pr_links)
 PR_SOURCE_NONE = "none"
+# No PR anywhere, and the deliverable is a linked doc (n57, doc_deliverable).
+PR_SOURCE_NONE_DOC_ONLY = "none_doc_only"
 
 
 def _is_spike(issue_type: str | None) -> bool:
@@ -264,7 +266,9 @@ async def _pr_gate(jira: JiraClient, key: str, issue_id: str | None,
     and comments (``pr_links``: the team's orgs only), each read from GitHub;
     a failed Jira read there raises (the sweep records check_failed). A Spike
     with no PR anywhere passes: its outcome is tested from its spec. A Spike
-    with PRs is gated like any ticket.
+    with PRs is gated like any ticket. A doc-only ticket (n57: no PR anywhere,
+    a doc deliverable named and a Confluence or Google doc linked) passes with
+    ``pr_source`` ``none_doc_only``; any PR at all keeps the gates below.
     """
     from dataclasses import asdict
 
@@ -288,6 +292,8 @@ async def _pr_gate(jira: JiraClient, key: str, issue_id: str | None,
     if not prs:
         if _is_spike(issue_type):
             return None, PR_SOURCE_NONE
+        if await jira.get_doc_only_links(key):
+            return None, PR_SOURCE_NONE_DOC_ONLY
         return (IntakeOutcome(key, SKIPPED, SKIP_NO_PR,
                               "no PR in the development panel, description or comments"),
                 PR_SOURCE_NONE)
@@ -505,8 +511,12 @@ async def _intake_one(jira: JiraClient, db, key: str, *, queue: str, target: str
 # ---------------------------------------------------------------------------
 
 async def sweep(*, projects: list[str], dry_run: bool = False,
-                max_moves: int | None = None, jira: JiraClient | None = None) -> AutoIntakeResult:
+                max_moves: int | None = None, jira: JiraClient | None = None,
+                keys: list[str] | None = None) -> AutoIntakeResult:
     """One intake pass over `projects`' queue. Never raises.
+
+    ``keys`` replaces the queue read with exactly these tickets; each still
+    passes every gate, including "still in the queue".
 
     A dry run checks every gate, writes nothing (no lease, no event, no Jira
     write) and runs whether or not intake is enabled, so it can be previewed
@@ -557,9 +567,10 @@ async def sweep(*, projects: list[str], dry_run: bool = False,
         result.paused_detail = f"could not read the UAT backlog: {_error(e)}"
         return result
 
-    keys: list[str] = []
+    wanted = [k.upper() for k in keys or []]
+    keys = list(dict.fromkeys(wanted))
     errors = []
-    for project in projects:
+    for project in ([] if wanted else projects):
         try:
             rows = await jira.search_project_issues(project, queue)
         except Exception as e:

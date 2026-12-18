@@ -943,3 +943,45 @@ async def test_a_story_with_no_pr_and_no_acs_is_still_refused():
 async def test_an_epic_is_still_refused():
     with pytest.raises(plan_service.NonTestableIssueError):
         await _generate(None, ticket_key="SK-1", issue_type="Epic")
+
+
+# ─── n57: a doc-only ticket is planned as a review of its doc ──────────────
+
+DOC_URL = "https://docs.google.com/document/d/1Ko82ZH9KgDxmMSnblutg/edit"
+
+
+@pytest.mark.asyncio
+async def test_a_doc_only_task_with_no_acs_is_planned_as_a_doc_review():
+    from src.app.models import GenerateTestPlanRequest
+
+    captured: dict = {}
+    request = GenerateTestPlanRequest(
+        ticket_key="SK-3414", summary="Mobile embedding doc: add a Forms onboarding section",
+        description=f"Add an onboarding section to the doc Rechat uses: {DOC_URL}",
+        issue_type="Task", parent_info={"key": "SK-2931", "summary": "Parent"})
+    with (
+        patch.object(plan_service.JiraClient, "download_image_as_base64",
+                     AsyncMock(return_value=None)),
+        patch.object(plan_service, "classify_deliverable", AsyncMock(return_value=None)),
+        patch.object(plan_service, "_borrow_sibling_sources",
+                     AsyncMock(side_effect=AssertionError("no borrowing for a doc"))),
+    ):
+        response = await plan_service.generate_single(request, llm=_StubLLM(captured, None))
+    assert "no_source" not in response
+    spec = captured["development_info"]["spec_only"]
+    assert spec["doc_links"] == [DOC_URL]
+    assert DOC_URL in response["source_notice"]["message"]
+
+
+@pytest.mark.asyncio
+async def test_a_story_without_a_doc_deliverable_and_no_acs_is_still_refused():
+    response, captured = await _generate(
+        None, ticket_key="SK-2609", description=f"Spec: {DOC_URL}")
+    assert response["no_source"] is True and captured == {}
+
+
+def test_doc_only_prompt_asks_for_a_review_of_the_doc():
+    prompt = _prompt_for({"spec_only": {"ac_count": 2, "doc_links": [DOC_URL]}})
+    assert "deliverable is a document" in prompt
+    assert DOC_URL in prompt
+    assert "Do NOT write app, API or device steps" in prompt

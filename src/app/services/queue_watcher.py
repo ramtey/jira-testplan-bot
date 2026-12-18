@@ -77,6 +77,7 @@ from ..repositories import (
     ticket_lease_repository,
     watcher_heartbeat_repository,
 )
+from ..doc_deliverable import could_be_doc_only, doc_links_in, doc_only_links
 from ..source_grounding import PR_STATE_MERGED, classify_pr_state
 from . import auto_post, integ_waits, live_plan, plan_service, related_tickets
 
@@ -156,16 +157,46 @@ def watched_projects() -> list[str]:
     return [p.upper() for p in (settings.watch_projects or settings.workflow_project_prefixes)]
 
 
+def _has_no_prs(payload: dict) -> bool:
+    """No PR at all: none in the dev panel, none pasted in the description or
+    comments (``get_issue`` merges both into ``development_info``). False
+    when either source could not be read: that is "could not tell"."""
+    if payload.get("dev_status_unavailable") or payload.get("comments_unavailable"):
+        return False  # could not tell whether it has PRs (panel or pasted links)
+    dev = payload.get("development_info") or {}
+    return not [p for p in (dev.get("pull_requests") or []) if isinstance(p, dict)]
+
+
 def _is_spike_without_prs(payload: dict) -> bool:
     """A Spike with no PR at all (dev panel, description or comments): its
     outcome is planned from its description and comments (n50). A Spike
     with an open PR still waits for the merge like any ticket."""
     if (payload.get("issue_type") or "").strip().lower() != "spike":
         return False
-    if payload.get("dev_status_unavailable") or payload.get("comments_unavailable"):
-        return False  # could not tell whether it has PRs (panel or pasted links)
-    dev = payload.get("development_info") or {}
-    return not [p for p in (dev.get("pull_requests") or []) if isinstance(p, dict)]
+    return _has_no_prs(payload)
+
+
+async def _doc_only_links(payload: dict, serialized: dict, *, jira: JiraClient) -> list[str]:
+    """The doc links that make a PR-less ticket doc-only (n57,
+    ``doc_deliverable``), or []. Any PR at all (open, merged or one whose
+    state is unknown) keeps the ticket on the merged-PR rule. Remote links
+    are read only when the description and comments link no doc; a failed
+    read there counts as none, which keeps the ticket skipped."""
+    if not _has_no_prs(payload):
+        return []
+    labels = serialized.get("labels") or []
+    if not could_be_doc_only(payload.get("issue_type"), payload.get("summary"), labels):
+        return []
+    texts = [payload.get("description"), payload.get("comments") or []]
+    remote: list[str] = []
+    if not doc_links_in(*texts):
+        try:
+            remote = await jira.get_remote_link_urls(payload["ticket_key"])
+        except Exception:
+            logger.warning("watcher: could not read %s's remote links",
+                           payload.get("ticket_key"), exc_info=True)
+    return doc_only_links(issue_type=payload.get("issue_type"), summary=payload.get("summary"),
+                          labels=labels, texts=texts, remote_urls=remote)
 
 
 def _has_merged_pr(payload: dict) -> bool:
@@ -375,8 +406,12 @@ async def sweep_once(
     status_name: str | None = None,
     dry_run: bool = False,
     max_per_cycle: int | None = None,
+    keys: list[str] | None = None,
 ) -> SweepResult:
     """One pass over the QA queue.
+
+    ``keys`` replaces the board read with exactly these tickets, whatever
+    their status (a targeted check, usually with ``dry_run``).
 
     With ``dry_run`` every guard still runs — the sweep just stops short of
     the LLM call, so the reported skips and the would-be generations are the
@@ -393,8 +428,8 @@ async def sweep_once(
     result = SweepResult()
 
     jira = JiraClient()
-    queue: list[str] = []
-    for project_key in projects:
+    queue: list[str] = list(keys or [])
+    for project_key in ([] if keys else projects):
         try:
             queue.extend(await _find_queue(project_key, status_name, jira=jira))
         except (JiraAuthError, JiraConnectionError) as e:
@@ -507,7 +542,16 @@ async def _candidate_for(ticket_key: str, *, jira: JiraClient) -> _Candidate | T
 
     if (settings.watch_require_merged_pr and not _has_merged_pr(payload)
             and not _is_spike_without_prs(payload)):
-        return TicketOutcome(ticket_key, "skipped", SKIP_NO_MERGED_PR)
+        # n57: a doc-only ticket (no PR anywhere, a doc deliverable named and
+        # linked) is planned from its description, comments and the doc link.
+        try:
+            doc_links = await _doc_only_links(payload, serialized, jira=jira)
+        except Exception:
+            logger.exception("watcher: doc-only check failed for %s", ticket_key)
+            doc_links = []
+        if not doc_links:
+            return TicketOutcome(ticket_key, "skipped", SKIP_NO_MERGED_PR)
+        payload["doc_links"] = doc_links
 
     # Checked here, not left to the generator, so an epic sitting in the
     # queue is never pulled into a group and fails the whole group's run.
@@ -627,6 +671,9 @@ async def _generate_one(
             f"WATCH_GROUP_MAX_TICKETS={settings.watch_group_max_tickets}; planned alone"
         )
 
+    if payload.get("doc_links"):
+        doc_note = f"doc-only: {', '.join(payload['doc_links'][:2])}"
+        note = f"{note}; {doc_note}" if note else doc_note
     if dry_run:
         detail = payload["summary"] + (f" ({note})" if note else "")
         result.outcomes.append(TicketOutcome(ticket_key, "generated", "dry_run", detail))

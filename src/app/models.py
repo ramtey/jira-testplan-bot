@@ -567,6 +567,10 @@ class GenerateTestPlanRequest(BaseModel):
     figma_status: dict | None = None
     # See JiraIssue.comments_unavailable.
     comments_unavailable: bool = False
+    # n57: the doc links that made the watcher plan this PR-less ticket as
+    # doc-only (doc_deliverable). None from a browser payload; plan_service
+    # then derives them from the summary, description and comments.
+    doc_links: list[str] | None = None
 
 
 class TicketInput(BaseModel):

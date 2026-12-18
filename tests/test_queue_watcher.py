@@ -78,6 +78,7 @@ class _Harness:
         self.plan = plan or {"happy_path": [{"title": "t"}], "plan_id": 7}
         self.generate_error = generate_error
         self.generated: list[str] = []
+        self.requests: list = []
         self.triggers: list[str | None] = []
         self.bug_lens_calls: list[str] = []
 
@@ -92,6 +93,7 @@ class _Harness:
             if self.generate_error:
                 raise self.generate_error
             self.generated.append(request.ticket_key)
+            self.requests.append(request)
             self.triggers.append(kwargs.get("trigger"))
             return self.plan
 
@@ -1262,3 +1264,130 @@ def test_only_epic_is_non_testable():
     from src.app.config import NON_TESTABLE_ISSUE_TYPES
 
     assert NON_TESTABLE_ISSUE_TYPES == {"Epic"}
+
+
+# ---------------------------------------------------------------------------
+# n57: doc-only tickets (no PR anywhere, a doc deliverable named and linked)
+# ---------------------------------------------------------------------------
+
+GDOC = "https://docs.google.com/document/d/1Ko82ZH9KgDxmMSnblutg/edit"
+WIKI = "https://skyslope.atlassian.net/wiki/spaces/ENG/pages/123/Embedding"
+
+
+def _doc_payload(*, pull_requests=None, issue_type="Task",
+                 summary="Mobile embedding doc: add a Forms onboarding section",
+                 description="Add an onboarding section to the mobile embedding doc.",
+                 comments=None, **extra):
+    p = _payload(pull_requests=pull_requests or [], issue_type=issue_type)
+    p.update(summary=summary, description=description,
+             comments=comments if comments is not None
+             else [{"author": "Dev", "body": f"Doc updated for review: {GDOC}"}],
+             **extra)
+    return p
+
+
+@pytest.mark.asyncio
+async def test_a_doc_only_ticket_is_planned_with_its_doc_links(monkeypatch):
+    monkeypatch.setattr(settings, "watch_require_merged_pr", True, raising=False)
+    with _Harness(payload=_doc_payload()) as h:
+        result = await queue_watcher.sweep_once(projects=["SK"])
+    assert h.generated == ["SK-1"]
+    assert _reasons(result) == {"SK-1": None}
+    assert h.requests[0].doc_links == [GDOC]
+
+
+@pytest.mark.asyncio
+async def test_a_doc_only_dry_run_says_doc_only(monkeypatch):
+    monkeypatch.setattr(settings, "watch_require_merged_pr", True, raising=False)
+    with _Harness(payload=_doc_payload()) as h:
+        result = await queue_watcher.sweep_once(projects=["SK"], dry_run=True)
+    assert h.generated == []
+    (out,) = result.outcomes
+    assert out.reason == "dry_run" and "doc-only: " + GDOC in out.detail
+
+
+@pytest.mark.asyncio
+async def test_a_doc_link_with_an_open_pr_still_waits(monkeypatch):
+    monkeypatch.setattr(settings, "watch_require_merged_pr", True, raising=False)
+    payload = _doc_payload(pull_requests=[{"url": "pr/1", "status": "OPEN"}])
+    with _Harness(payload=payload) as h:
+        result = await queue_watcher.sweep_once(projects=["SK"])
+    assert h.generated == []
+    assert _reasons(result) == {"SK-1": queue_watcher.SKIP_NO_MERGED_PR}
+
+
+@pytest.mark.asyncio
+async def test_a_doc_link_with_a_merged_pr_takes_the_code_path(monkeypatch):
+    monkeypatch.setattr(settings, "watch_require_merged_pr", True, raising=False)
+    with _Harness(payload=_doc_payload(pull_requests=[_merged_pr()])) as h:
+        await queue_watcher.sweep_once(projects=["SK"])
+    assert h.generated == ["SK-1"]
+    assert h.requests[0].doc_links is None
+
+
+@pytest.mark.asyncio
+async def test_no_doc_link_and_no_pr_keeps_no_merged_pr(monkeypatch):
+    monkeypatch.setattr(settings, "watch_require_merged_pr", True, raising=False)
+    remote = AsyncMock(return_value=[])
+    with _Harness(payload=_doc_payload(comments=[])) as h, \
+            patch.object(queue_watcher.JiraClient, "get_remote_link_urls", remote):
+        result = await queue_watcher.sweep_once(projects=["SK"])
+    assert h.generated == []
+    assert _reasons(result) == {"SK-1": queue_watcher.SKIP_NO_MERGED_PR}
+    remote.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("override", [
+    {"summary": "Add document upload to the transaction page"},  # product noun, not a doc
+    {"issue_type": "Bug"},
+    {"comments_unavailable": True},
+    {"dev_status_unavailable": True},
+])
+async def test_doc_only_needs_every_signal(monkeypatch, override):
+    monkeypatch.setattr(settings, "watch_require_merged_pr", True, raising=False)
+    with _Harness(payload=_doc_payload(**override)) as h:
+        result = await queue_watcher.sweep_once(projects=["SK"])
+    assert h.generated == []
+    assert _reasons(result) == {"SK-1": queue_watcher.SKIP_NO_MERGED_PR}
+
+
+@pytest.mark.asyncio
+async def test_a_confluence_remote_link_counts(monkeypatch):
+    monkeypatch.setattr(settings, "watch_require_merged_pr", True, raising=False)
+    remote = AsyncMock(return_value=[WIKI])
+    with _Harness(payload=_doc_payload(comments=[], summary="Runbook for the Forms sync")) as h, \
+            patch.object(queue_watcher.JiraClient, "get_remote_link_urls", remote):
+        await queue_watcher.sweep_once(projects=["SK"])
+    assert h.generated == ["SK-1"]
+    assert h.requests[0].doc_links == [WIKI]
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_remote_link_list_keeps_the_skip(monkeypatch):
+    monkeypatch.setattr(settings, "watch_require_merged_pr", True, raising=False)
+    remote = AsyncMock(side_effect=RuntimeError("jira down"))
+    with _Harness(payload=_doc_payload(comments=[])) as h, \
+            patch.object(queue_watcher.JiraClient, "get_remote_link_urls", remote):
+        result = await queue_watcher.sweep_once(projects=["SK"])
+    assert h.generated == []
+    assert _reasons(result) == {"SK-1": queue_watcher.SKIP_NO_MERGED_PR}
+
+
+@pytest.mark.asyncio
+async def test_a_doc_only_epic_is_still_not_planned(monkeypatch):
+    monkeypatch.setattr(settings, "watch_require_merged_pr", True, raising=False)
+    with _Harness(payload=_doc_payload(issue_type="Epic")) as h:
+        result = await queue_watcher.sweep_once(projects=["SK"])
+    assert h.generated == []
+    assert _reasons(result)["SK-1"] in (queue_watcher.SKIP_NO_MERGED_PR,
+                                        queue_watcher.SKIP_NON_TESTABLE)
+
+
+@pytest.mark.asyncio
+async def test_keys_replace_the_board_read(monkeypatch):
+    monkeypatch.setattr(settings, "watch_require_merged_pr", True, raising=False)
+    with _Harness(queue=("SK-2",)) as h:
+        result = await queue_watcher.sweep_once(projects=["SK"], keys=["sk-7"], dry_run=True)
+    assert [o.ticket_key for o in result.outcomes] == ["SK-7"]
+    assert h.generated == []
