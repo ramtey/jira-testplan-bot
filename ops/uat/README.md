@@ -118,8 +118,17 @@ profile's `mobile_build` (`src/app/mobile_build.py`):
 ```json
 "mobile_build": {"kind": "simulator_app", "app_dir": "apps/expo",
                  "bundle_id": "com.example.app",
-                 "rebuild_hint": "build PilotDev from main (ios-sim-build.sh recipe) and install it"}
+                 "rebuild_hint": "~/scripts/refresh-sim-app.sh <udid>"}
 ```
+
+`rebuild_hint` is printed as-is in the `wrong_build` fix line (plus the fix
+commits it needs), so make it one command a person or agent can run. Ours is a
+refresh script that clones main into a temp dir, prebuilds with only the
+`EXPO_PUBLIC_*` keys from a pinned env file and `EXUpdatesEnabled=false`, builds
+Release (embedded Hermes bundle, no Metro), saves `PilotDev-<sha7>-release.app`,
+refuses to install while a UAT run is active, then re-reads the simulator with
+`read_simulator_app` to confirm the commit. A hand-run recipe in the hint took
+~20 minutes a refresh and once shipped `EXUpdatesEnabled=true` (3327c45).
 
 `simulator_app` reads the app installed on the leg's simulator
 (`context.simulator_udid`): its commit from the `.app` name

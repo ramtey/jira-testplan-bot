@@ -90,7 +90,7 @@
       "kind": "simulator_app",
       "app_dir": "apps/expo",
       "bundle_id": "com.example.app",
-      "rebuild_hint": "build the app from main and install it on the leg's simulator"
+      "rebuild_hint": "~/scripts/refresh-sim-app.sh <udid>  (builds main, installs it on the leg's simulator, re-reads the commit)"
     }
   }
 }

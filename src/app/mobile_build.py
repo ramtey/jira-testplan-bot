@@ -20,7 +20,7 @@ delivery itself, one leg at a time, from the runner profile's
         "simulator_udid": "...",           # default: context.simulator_udid
         "commit_key": "GitCommit",         # optional Info.plist key with the commit
         "commit_pattern": "...",           # optional; default reads PilotDev-<sha>-release.app
-        "rebuild_hint": "..."              # optional; what a person does about a stale app
+        "rebuild_hint": "..."              # optional; one command that rebuilds + installs a stale app
     }
 
 or ``"kind": "local_checkout", "path": "/abs/checkout"`` for a dev client fed
