@@ -4996,9 +4996,16 @@ class JiraClient:
         category = status.get("statusCategory") or {}
         return status.get("name"), (category.get("key") if isinstance(category, dict) else None)
 
+    async def get_issue_summary(self, issue_key: str) -> str | None:
+        """The issue's title (``summary``), or None when it has none."""
+        return (await self._get_fields(issue_key, "summary")).get("summary") or None
+
     async def _get_status_field(self, issue_key: str) -> dict:
+        return (await self._get_fields(issue_key, "status")).get("status") or {}
+
+    async def _get_fields(self, issue_key: str, fields: str) -> dict:
         url = f"{self.base_url}/rest/api/3/issue/{issue_key}"
-        params = {"fields": "status"}
+        params = {"fields": fields}
         try:
             async with retrying_client(timeout=20) as client:
                 r = await client.get(url, headers=self._headers(), params=params)
@@ -5012,7 +5019,7 @@ class JiraClient:
             raise JiraAuthError(error_message, status_code=401, error_type=error_type)
         r.raise_for_status()
 
-        return ((r.json().get("fields") or {}).get("status") or {})
+        return r.json().get("fields") or {}
 
     async def list_transitions(self, issue_key: str) -> list[dict]:
         """List available transitions from the issue's current status."""

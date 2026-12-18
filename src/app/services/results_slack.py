@@ -208,14 +208,39 @@ _NOT_REASON = re.compile(
     r"^(?:qa failed\b|failed\b.*\bback\b|build(?:/env)?\s*:|env(?:ironment)?\s*:|steps?\s*:|"
     r"expected\s*:|repro(?: rate)?\s*:|passed\s*:|evidence\s*:|related\s*:|not covered\s*:|"
     r"attachments?\s*:|\d+\.\s)", re.I)
-_REASON_LABEL = re.compile(r"^(?:issue|reason|problem|bug|actual|summary|what failed)\s*:\s*(.+)$", re.I)
+_REASON_LABEL = re.compile(
+    r"^(?:(?:issue|reason|problem|bug|actual|summary|what failed|failure|failed)\s*:"
+    # "Failed — <what broke>", but not the "Failed — back to In Progress" header.
+    r"|failed\s*[—–-]+(?!\s*back\b))\s*(.+)$", re.I)
+# Internal run metadata, never the issue (SK-3480, Dec 18: the post read
+# "Result: 6 passed, 1 failed, 19 not run (run 267)."): a results / build /
+# commit / run / evidence field, a "(run N)" id, a "Passed (6):" / "Not run
+# (19):" tally, or a line of bare counts.
+_METADATA = re.compile(
+    r"^(?:results?|build|commit|run|evidence|counts?|(?:passed|not run|skipped)\s*(?:\(\d+\))?)\s*:", re.I)
+_RUN_ID = re.compile(r"\(\s*run\s+#?\d+\s*\)", re.I)
+_COUNT = re.compile(r"\d+\s*(?:passed|failed|not run|skipped|blocked|of\s+\d+|cases?|total)\b|\band\b", re.I)
+# A checklist case id in front of the issue ("regression_checklist:3
+# (reproduced 2 of 2): ..."): the channel gets the issue, not the id.
+_CASE_PREFIX = re.compile(r"^[\w-]+:\d+(?:\s*\([^)]*\))?\s*:\s*(.+)$")
+# The reason line when a fail note has nothing plain to say (never counts).
+NEUTRAL_REASON = "See QA notes on the ticket"
+
+
+def _is_metadata(line: str) -> bool:
+    if _METADATA.match(line) or _RUN_ID.search(line):
+        return True
+    return len(re.findall(r"[A-Za-z]", _COUNT.sub("", line))) < 3
 
 
 def one_line_reason(text: Any, limit: int = FAIL_REASON_MAX) -> str | None:
     """The fail back's one line, from the fail text a sign-off stored: an
-    ``Issue:`` / ``Reason:`` line when there is one, else the first line that
-    is not the verdict header or a labelled field; its first sentence, emails
-    removed, cut at a word to ``limit``. None when nothing usable is left."""
+    ``Issue:`` / ``Reason:`` / ``Failure:`` / ``Failed:`` line when there is
+    one, else the first line that is not the verdict header, a labelled field
+    or run metadata (counts, run ids, build, commit, evidence); its first
+    sentence, a leading case id dropped, emails removed, cut at a word to
+    ``limit``. None when nothing usable is left (callers that must print a
+    line use ``NEUTRAL_REASON``, never the counts)."""
     lines = []
     for raw in str(text or "").splitlines():
         line = re.sub(r"^[\s#>*_\-•]+", "", raw).replace("**", "").replace("__", "")
@@ -225,13 +250,18 @@ def one_line_reason(text: Any, limit: int = FAIL_REASON_MAX) -> str | None:
     pick = None
     for line in lines:
         m = _REASON_LABEL.match(line)
-        if m:
+        if m and not _is_metadata(m.group(1)):
             pick = m.group(1)
             break
     if pick is None:
-        pick = next((l for l in lines if not _NOT_REASON.match(l)), None)
+        # A labelled line left over carried only metadata ("Reason: Result: ...").
+        pick = next((l for l in lines if not (_NOT_REASON.match(l) or _REASON_LABEL.match(l)
+                                              or _is_metadata(l))), None)
     if not pick:
         return None
+    m = _CASE_PREFIX.match(pick.strip())
+    if m:
+        pick = m.group(1)
     pick = re.split(r"(?<=[.!?])\s+(?=[A-Z0-9\"“(])", pick.strip())[0]
     pick = re.sub(r"\s+", " ", _EMAIL.sub("", pick)).strip(" :;,-—")
     if len(re.findall(r"[A-Za-z]", pick)) < 3:
@@ -424,12 +454,28 @@ def video_from_published(published: dict | None) -> dict | None:
     return None
 
 
+async def _jira_summary(key: str) -> str | None:
+    from ..jira_client import JiraClient
+
+    return await JiraClient().get_issue_summary(key)
+
+
 async def ticket_title(db, key: str) -> str | None:
+    """The ticket's title: the bot's ticket row, else (a row stored without
+    one, or none: SK-3480's fail post, Dec 18) a read-only Jira read of its
+    summary. None only when neither has it; the key alone still reads."""
     try:
         row = await db["jira_tickets"].find_one({"ticket_key": key.upper()}, {"title": 1})
-    except Exception:  # noqa: BLE001 — the key alone still reads
+    except Exception:  # noqa: BLE001 — Jira may still have it
+        row = None
+    title = full_title((row or {}).get("title"))
+    if title:
+        return title
+    try:
+        return full_title(await _jira_summary(key.upper())) or None
+    except Exception as exc:  # noqa: BLE001 — a post without the title, not no post
+        logger.warning("results message: %s title not read from Jira (%s)", key.upper(), type(exc).__name__)
         return None
-    return (row or {}).get("title")
 
 
 def uat_outcome(next_step: str | None) -> str:

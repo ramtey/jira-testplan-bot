@@ -111,6 +111,7 @@ def run_script(monkeypatch, tmp_path):
         except JiraReached:
             return "jira"
 
+    run.note = note
     return run, events
 
 
@@ -179,3 +180,28 @@ def test_no_run_awaiting_review_is_said(run_script, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "uat run: left alone: run 246 is running" in out
     assert "uat run: no run awaiting review on SK-3466; nothing closed" in out
+
+
+# The fail back's results-message reason (SK-3480, Dec 18): --fail-reason wins;
+# else the note's failure line, never its counts or run id; else the neutral line.
+@pytest.mark.parametrize("argv,note,said", [
+    (("--fail-reason", "Start filling ignores the new document."),
+     "Result: 6 passed, 1 failed (run 267).\nIssue: something else", "Start filling ignores the new document."),
+    (("--reason", "Old flag still works."), "Issue: x y z", "Old flag still works."),
+    ((), "Result: 6 passed, 1 failed, 19 not run (run 267).\nFailure: Upload spins forever.",
+     "Upload spins forever."),
+    ((), "❌ QA Failed — back to In Progress\nResult: 6 passed, 1 failed, 19 not run (run 267).\n"
+         "Build: 527004b\nEvidence: ~/x", "See QA notes on the ticket")])
+def test_fail_reason_line(run_script, capsys, argv, note, said):
+    run, events = run_script
+    run.note.write_text(note)
+    assert run("--target", "progress", "--dry-run", *argv) == 0
+    out = capsys.readouterr().out
+    assert f"results message reason: {said}\n" in out
+    assert "passed" not in out.split("results message reason: ")[-1].splitlines()[0]
+
+
+def test_fail_reason_is_refused_on_a_pass(run_script):
+    run, _events = run_script
+    with pytest.raises(SystemExit):
+        run("--target", "uat", "--fail-reason", "nope")

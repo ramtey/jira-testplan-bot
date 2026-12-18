@@ -413,6 +413,13 @@ def no_results_message_unless_asked(monkeypatch: pytest.MonkeyPatch):
         return None
 
     monkeypatch.setattr(results_slack, "_jira_display_name", _no_jira_name)
+
+    # A ticket row without a title falls back to Jira's summary; no test
+    # reaches Jira for it either.
+    async def _no_jira_summary(key):
+        return None
+
+    monkeypatch.setattr(results_slack, "_jira_summary", _no_jira_summary)
     monkeypatch.setattr(results_slack, "_display_names", {})
 
 

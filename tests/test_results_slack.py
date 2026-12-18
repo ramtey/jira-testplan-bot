@@ -183,6 +183,39 @@ def test_one_line_reason_takes_the_issue_from_the_fail_note(note, reason):
     assert results_slack.one_line_reason(note) == reason
 
 
+# SK-3480's fail note (Dec 18), as pass-ticket read it: the post took the
+# Result line and printed counts and a run id to the channel.
+SK3480_NOTE = (
+    "❌ QA Failed — back to In Progress\n\n❌ QA Failed — back to In Progress\n\n"
+    "Build/env: Integ, integ-west.skyslope-mcp on main-527004b (ArgoCD Synced and Healthy). QA account agent2.\n\n"
+    "Result: 6 passed, 1 failed, 19 not run (run 267).\n\n"
+    "Failed — regression_checklist:3 (reproduced 2 of 2): forms_start_filling with a freshly added, valid "
+    "document does not start filling.\n\n"
+    "- Steps: forms_add_forms_to_file on Forms file 596285 returns \"added\".\n\n"
+    "Passed (6): happy_path:2 (forms_add_forms_to_file then forms_start_filling).\n\n"
+    "Not run (19): the grant-based PDF upload probes.\n\n"
+    "Evidence: ~/uat-walkthroughs/sk3480/run-267/")
+
+
+@pytest.mark.parametrize("note,reason", [
+    (SK3480_NOTE, "forms_start_filling with a freshly added, valid document does not start filling."),
+    ("Result: 6 passed, 1 failed, 19 not run (run 267).\nFailure: Upload spins forever on Save.",
+     "Upload spins forever on Save."),
+    ("Failed: the price field rejects decimals. More.", "the price field rejects decimals."),
+    ("Reason: Result: 3 passed, 1 failed\nThe toast never shows.", "The toast never shows."),
+    ("Result: 6 passed, 1 failed, 19 not run (run 267).\nCommit: 527004b\nRun: 267\n"
+     "6 passed, 1 failed\nEvidence: ~/x", None),
+    ("Pilot crashed on launch (run 12)\nThe Save button stays grey.", "The Save button stays grey."),
+    ("Passed (6): happy path\nNot run (19): uploads\nBuild: 1.2.3", None)])
+def test_one_line_reason_skips_run_metadata(note, reason):
+    assert results_slack.one_line_reason(note) == reason
+
+
+def test_the_neutral_reason_line_carries_no_counts(jira_url):
+    text = results_slack.render(_facts(outcome="failed_in_progress", reason=results_slack.NEUTRAL_REASON, bugs=[]))
+    assert text.splitlines()[2] == "_See QA notes on the ticket_"
+
+
 def test_one_line_reason_cuts_long_text_at_a_word():
     note = "Issue: " + " ".join(["the upload dialog closes"] * 12)
     reason = results_slack.one_line_reason(note)
@@ -548,6 +581,54 @@ async def test_pass_ticket_fail_back_carries_its_reason(db, monkeypatch, jira_ur
         f"❌ *<{U}/SK-1|SK-1>*\n"
         f"Failed → In Progress · <{U}/SK-1?focusedCommentId=90|QA notes>\n"
         "_Save spins forever for_")
+
+
+@pytest.mark.asyncio
+async def test_a_fail_post_takes_the_title_from_jira_when_the_ticket_row_has_none(db, monkeypatch, jira_url):
+    """SK-3480 (Dec 18): its jira_tickets row was stored with title None, so
+    the fail post read just the key. The title now comes from Jira then."""
+    from tests.test_uat_runs import _live_plan
+
+    _mode(monkeypatch, "draft")
+    await _live_plan(db)
+    await db["jira_tickets"].update_one({"ticket_key": "SK-1"}, {"$set": {"title": None}}, upsert=True)
+    asked = []
+
+    async def summary(key):
+        asked.append(key)
+        return "MCP:  forms_start_filling accepts\n a freshly added document"
+
+    monkeypatch.setattr(results_slack, "_jira_summary", summary)
+    entry = await results_slack.on_pass_ticket(db, "sk-1", "progress", comment_id="90", video_attached=False,
+                                               deploy_note=None, attestation=None,
+                                               reason="Start filling does nothing with a new document.")
+    assert asked == ["SK-1"]
+    assert results_slack.render(entry["facts"]) == (
+        f"❌ *<{U}/SK-1|SK-1>* · MCP: forms_start_filling accepts a freshly added document\n"
+        f"Failed → In Progress · <{U}/SK-1?focusedCommentId=90|QA notes>\n"
+        "_Start filling does nothing with a new document._")
+    assert results_slack.render(entry["facts"], rich=False).splitlines()[0] == (
+        "❌ SK-1 · MCP: forms_start_filling accepts a freshly added document")
+
+
+@pytest.mark.asyncio
+async def test_a_stored_title_is_used_without_reading_jira(db, monkeypatch):
+    await db["jira_tickets"].update_one({"ticket_key": "SK-1"}, {"$set": {"title": "Stored title"}}, upsert=True)
+
+    async def summary(key):
+        raise AssertionError("Jira read although the row has a title")
+
+    monkeypatch.setattr(results_slack, "_jira_summary", summary)
+    assert await results_slack.ticket_title(db, "sk-1") == "Stored title"
+
+
+@pytest.mark.asyncio
+async def test_a_title_jira_cannot_give_leaves_the_key_alone(db, monkeypatch, jira_url):
+    async def down(key):
+        raise RuntimeError("Jira down")
+
+    monkeypatch.setattr(results_slack, "_jira_summary", down)
+    assert await results_slack.ticket_title(db, "SK-404") is None
 
 
 # ---------------------------------------------------------------------------
