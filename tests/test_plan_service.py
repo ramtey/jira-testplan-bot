@@ -453,11 +453,11 @@ def test_post_tickets_plan_rejects_non_testable_type_with_400():
     with patch.object(
         plan_service.JiraClient,
         "get_issue",
-        AsyncMock(return_value=_issue(issue_type="Spike")),
+        AsyncMock(return_value=_issue(issue_type="Epic")),
     ):
         response = client.post("/tickets/SK-1/plan")
     assert response.status_code == 400
-    assert "Spike" in response.json()["detail"]
+    assert "Epic" in response.json()["detail"]
 
 
 def test_post_tickets_plan_maps_a_missing_ticket_to_404():

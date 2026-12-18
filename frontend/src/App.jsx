@@ -33,7 +33,7 @@ import { Alert, ErrNote } from './components/ui'
 import { pickStoredRun } from './utils/planState'
 
 // Issue types that don't require test plans
-const NON_TESTABLE_ISSUE_TYPES = new Set(['Epic', 'Spike'])
+const NON_TESTABLE_ISSUE_TYPES = new Set(['Epic'])
 
 // Keys used to persist state across reloads (e.g. after laptop sleep → Vite HMR reload).
 // sessionStorage is per-tab, so multiple windows already keep independent state.
@@ -743,7 +743,7 @@ function App() {
                 ) : (
                   <div style={{ marginTop: 'var(--s-6)' }}>
                     <Alert tone="info" title={`Test plans not generated for ${nonTestableTicket.issue_type}`}>
-                      Skipped for {nonTestableTicket.key}. Test plan generation runs for Story, Task, and Bug issues.
+                      Skipped for {nonTestableTicket.key}. Test plan generation runs for every issue type except Epic.
                     </Alert>
                   </div>
                 )

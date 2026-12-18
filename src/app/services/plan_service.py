@@ -147,7 +147,7 @@ class SourceLookupUnavailableError(Exception):
 
 
 class NonTestableIssueError(Exception):
-    """Raised for issue types the bot deliberately won't plan for (Epic, Spike).
+    """Raised for issue types the bot deliberately won't plan for (Epic).
 
     Carries the offending type and key so the route layer can build the
     same 400 message it always did.
@@ -534,6 +534,9 @@ async def _write_from_acs(
     )
     spec_only = {
         "ac_count": ac_count,
+        # A Spike with no PR is planned even without ACs (n50): its outcome,
+        # as the description and comments state it, is the spec.
+        "spike": (request.issue_type or "").strip().lower() == "spike",
         "parent_key": parent_key,
         "borrowed_from": borrowed["borrowed_from"],
         "sibling_lookup_failed": borrowed["lookup_failed"],
@@ -810,7 +813,7 @@ async def generate_single(
 ) -> dict:
     """Generate, critique, score and persist a single-ticket test plan.
 
-    Raises ``NonTestableIssueError`` for Epic/Spike and lets ``LLMError``
+    Raises ``NonTestableIssueError`` for an Epic and lets ``LLMError``
     propagate; both are recorded against the run before they escape.
     """
     if request.issue_type in NON_TESTABLE_ISSUE_TYPES:
@@ -854,7 +857,7 @@ async def generate_single(
         and not request.dev_status_unavailable
     ):
         own_acs = extract_acceptance_criteria(request.description)
-        if own_acs:
+        if own_acs or (request.issue_type or "").strip().lower() == "spike":
             request, provenance, spec_only = await _write_from_acs(
                 request,
                 original_dev_info,

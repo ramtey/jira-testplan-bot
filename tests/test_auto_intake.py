@@ -47,9 +47,12 @@ class FakeJira:
         self.after_snapshot = None
 
     def add(self, key, *, prs=None, assignee=DEV, changes=None, status=QUEUE,
-            unavailable=False, transitions=None):
+            unavailable=False, transitions=None, issue_type="Story", description=None,
+            comments=None, text_error=None):
         self.tickets[key] = {
             "status": status, "assignee": assignee, "changes": changes or [],
+            "issue_type": issue_type, "description": description,
+            "comments": comments or [], "text_error": text_error,
             "prs": prs if prs is not None else [_pr(1, branch=f"{key}-x")],
             "unavailable": unavailable,
             "transitions": transitions if transitions is not None else [
@@ -67,7 +70,8 @@ class FakeJira:
             raise self.fail_snapshot
         t = self.tickets[key]
         snap = {
-            "issue_id": f"id-{key}", "status": t["status"], "status_category": "indeterminate",
+            "issue_id": f"id-{key}", "issue_type": t["issue_type"],
+            "status": t["status"], "status_category": "indeterminate",
             "assignee_account_id": t["assignee"], "assignee_name": t["assignee"],
             "entered_at": "2026-12-16T10:00:00.000-0800",
             "assignee_changes": list(t["changes"]),
@@ -79,6 +83,15 @@ class FakeJira:
     async def get_issue_pull_requests(self, issue_id, key):
         t = self.tickets[key]
         return list(t["prs"]), t["unavailable"]
+
+    async def get_text_linked_pr_urls(self, key):
+        from src.app.pr_links import pr_urls_in
+
+        t = self.tickets[key]
+        self.text_reads = getattr(self, "text_reads", 0) + 1
+        if t["text_error"]:
+            raise t["text_error"]
+        return pr_urls_in(t["description"], [{"body": c} for c in t["comments"]])
 
     async def list_transitions(self, key):
         return self.tickets[key]["transitions"]
@@ -117,6 +130,7 @@ async def env(monkeypatch):
     monkeypatch.setattr(settings, "watch_auto_intake_retry_minutes", 30)
     monkeypatch.setattr(settings, "watch_status", QUEUE)
     monkeypatch.setattr(settings, "auto_post_status", TARGET)
+    monkeypatch.setattr(settings, "github_orgs", ["org"])
     monkeypatch.setattr(auto_intake, "mac_load", lambda: 2.0)
 
     # Every ticket has a counted plan unless a test says otherwise.
@@ -494,3 +508,136 @@ async def test_intake_snapshot_finds_assignee_changes_after_entry(monkeypatch):
     assert [c["to_account_id"] for c in snap["assignee_changes"]] == ["acct-megan"]
     assert auto_intake._taken_by(snap, RAM).startswith("Megan assigned it to Megan")
     assert auto_intake._taken_by({**snap, "assignee_changes": []}, RAM) is None
+
+
+# ---------------------------------------------------------------------------
+# n50: PRs pasted in the description or comments; Spikes
+# ---------------------------------------------------------------------------
+
+def _adf_comment(text, href=None):
+    """A Jira comment body: a sentence, then the PR as a smart link (or a
+    link mark on other text when ``href`` is given)."""
+    node = ({"type": "text", "text": "this PR", "marks": [{"type": "link", "attrs": {"href": href}}]}
+            if href else {"type": "inlineCard", "attrs": {"url": text}})
+    return {"type": "doc", "version": 1, "content": [{"type": "paragraph", "content": [
+        {"type": "text", "text": "Merged PR (live on integ & staging v0.1.0): "}, node]}]}
+
+
+def _meta(state, merged=False, title="SK-1 change", ref="SK-1-x"):
+    return {"state": state, "merged_at": "2026-12-01T00:00:00Z" if merged else None,
+            "title": title, "head": {"ref": ref}}
+
+
+def _metas(env, table):
+    env.github.fetch_pr_metadata.side_effect = lambda url: table[url]
+
+
+async def test_merged_pr_in_a_comment_passes(env):
+    url = "https://github.com/org/mcp/pull/202"
+    env.jira.add("SK-1", prs=[], comments=[_adf_comment(url)])
+    _metas(env, {url: _meta("closed", merged=True)})
+    out = _by_key(await _sweep(env))["SK-1"]
+    assert out.action == auto_intake.MOVED
+    assert out.pr_source == auto_intake.PR_SOURCE_COMMENT
+    assert "[PRs: comment]" in out.log_line()
+    row = await env.db[auto_intake.EVENTS].find_one({"ticket_key": "SK-1"})
+    assert row["pr_source"] == "comment"
+
+
+async def test_link_mark_and_description_links_are_read_and_deduped(env):
+    url = "https://github.com/org/mcp/pull/7"
+    env.jira.add("SK-1", prs=[], description=f"Shipped in {url}/files.",
+                 comments=[_adf_comment(None, href=url), _adf_comment(url.replace("/pull/", "/pulls/"))])
+    _metas(env, {url: _meta("closed", merged=True)})
+    out = _by_key(await _sweep(env))["SK-1"]
+    assert out.action == auto_intake.MOVED
+    assert env.github.fetch_pr_metadata.await_count == 1
+
+
+async def test_open_pr_in_a_comment_waits(env):
+    url = "https://github.com/org/mcp/pull/203"
+    env.jira.add("SK-1", prs=[], comments=[_adf_comment(url)])
+    _metas(env, {url: _meta("open")})
+    out = _by_key(await _sweep(env))["SK-1"]
+    assert out.reason == auto_intake.SKIP_PR_OPEN
+    assert out.pr_source == auto_intake.PR_SOURCE_COMMENT
+    assert env.jira.transitions_made == []
+
+
+async def test_closed_unmerged_pr_in_a_comment_is_no_pr(env):
+    url = "https://github.com/org/mcp/pull/204"
+    env.jira.add("SK-1", prs=[], comments=[_adf_comment(url)])
+    _metas(env, {url: _meta("closed")})
+    out = _by_key(await _sweep(env))["SK-1"]
+    assert out.reason == auto_intake.SKIP_NO_PR
+    assert env.jira.transitions_made == []
+
+
+async def test_other_org_and_non_pr_urls_are_ignored(env):
+    env.jira.add("SK-1", prs=[], description="see https://github.com/org/mcp/issues/5",
+                 comments=[_adf_comment("https://github.com/upstream/lib/pull/9")])
+    out = _by_key(await _sweep(env))["SK-1"]
+    assert out.reason == auto_intake.SKIP_NO_PR
+    assert "description or comments" in out.detail
+    env.github.fetch_pr_metadata.assert_not_awaited()
+
+
+async def test_unreadable_comment_pr_fails_closed(env):
+    url = "https://github.com/org/mcp/pull/205"
+    env.jira.add("SK-1", prs=[], comments=[_adf_comment(url)])
+    _metas(env, {url: None})
+    out = _by_key(await _sweep(env))["SK-1"]
+    assert out.reason == auto_intake.SKIP_PR_UNKNOWN
+    assert env.jira.transitions_made == []
+
+
+async def test_comments_unreadable_is_check_failed_not_no_pr(env):
+    env.jira.add("SK-1", prs=[], text_error=JiraConnectionError("down"))
+    out = _by_key(await _sweep(env))["SK-1"]
+    assert out.action == auto_intake.FAILED and out.reason == auto_intake.FAIL_CHECK
+    assert env.jira.transitions_made == []
+
+
+async def test_dev_panel_prs_win_over_comment_links(env):
+    env.jira.add("SK-1", prs=[_pr(1, branch="SK-1-a")],
+                 comments=[_adf_comment("https://github.com/org/mcp/pull/206")])
+    out = _by_key(await _sweep(env))["SK-1"]
+    assert out.action == auto_intake.MOVED
+    assert out.pr_source == auto_intake.PR_SOURCE_DEV_PANEL
+    assert getattr(env.jira, "text_reads", 0) == 0
+
+
+async def test_spike_with_no_pr_anywhere_passes(env):
+    env.jira.add("SK-1", prs=[], issue_type="Spike")
+    out = _by_key(await _sweep(env))["SK-1"]
+    assert out.action == auto_intake.MOVED
+    assert out.pr_source == auto_intake.PR_SOURCE_NONE
+
+
+async def test_spike_with_an_open_pr_waits(env):
+    url = "https://github.com/org/mcp/pull/207"
+    env.jira.add("SK-1", prs=[], issue_type="Spike", comments=[_adf_comment(url)])
+    env.jira.add("SK-2", prs=[_pr(2, status="OPEN", branch="SK-2-a")], issue_type="Spike")
+    _metas(env, {url: _meta("open"), "https://github.com/org/app/pull/2": {"state": "open"}})
+    outs = _by_key(await _sweep(env))
+    assert outs["SK-1"].reason == auto_intake.SKIP_PR_OPEN
+    assert outs["SK-2"].reason == auto_intake.SKIP_PR_OPEN
+    assert env.jira.transitions_made == []
+
+
+async def test_story_with_no_pr_anywhere_still_waits(env):
+    env.jira.add("SK-1", prs=[], issue_type="Story")
+    out = _by_key(await _sweep(env))["SK-1"]
+    assert out.reason == auto_intake.SKIP_NO_PR
+
+
+async def test_dry_run_with_comment_prs_writes_nothing(env):
+    url = "https://github.com/org/mcp/pull/208"
+    env.jira.add("SK-1", prs=[], comments=[_adf_comment(url)])
+    _metas(env, {url: _meta("closed", merged=True)})
+    out = _by_key(await _sweep(env, dry_run=True))["SK-1"]
+    assert out.action == auto_intake.WOULD_MOVE and out.pr_source == "comment"
+    assert env.jira.transitions_made == [] and env.jira.assigned == []
+    assert await env.db[auto_intake.EVENTS].count_documents({}) == 0
+    assert await env.db[auto_intake.OUTCOMES].count_documents({}) == 0
+    assert await env.db[auto_intake.CLAIMS].count_documents({}) == 0

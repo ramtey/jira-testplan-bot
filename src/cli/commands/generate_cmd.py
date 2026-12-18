@@ -239,7 +239,7 @@ def generate(
                         console.print(f"[green]✓[/green] Test plan {verb} Jira{spread}")
 
         except NonTestableIssueError as e:
-            # Epic / Spike. A per-ticket condition, so a batch skips it and
+            # Epic. A per-ticket condition, so a batch skips it and
             # keeps going rather than aborting the whole run.
             console.print(f"[yellow]⊘ Skipped:[/yellow] {e}")
             if len(ticket_keys) == 1:

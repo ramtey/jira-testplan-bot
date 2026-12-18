@@ -18,6 +18,7 @@ from .config import settings
 from .description_analyzer import analyze_description, extract_acceptance_criteria
 from .figma_client import FigmaClient
 from .github_client import GitHubClient
+from .pr_links import canonical_pr_url, pr_urls_in
 from .models import Attachment, BounceEvent, FigmaContext, ChildIssue, Commit, DevelopmentInfo, DescriptionAnalysis, EpicChildSummary, FileChange, JiraComment, JiraIssue, LinkedIssue, LinkedIssues, ParentIssue, PRComment, PullRequest, RepositoryContext
 
 logger = logging.getLogger(__name__)
@@ -2341,7 +2342,7 @@ class JiraClient:
         official Jira-GitHub integration.
 
         Args:
-            description: Parsed plain-text ticket description
+            description: The ticket description (raw ADF or plain text)
             comments_data: Raw comment objects from Jira API (ADF format bodies)
             existing_pr_urls: PR URLs already found via dev-status (to skip duplicates)
 
@@ -2349,28 +2350,11 @@ class JiraClient:
             List of PullRequest objects for newly-found URLs, enriched with GitHub data
             if a token is available.
         """
-        GITHUB_PR_PATTERN = re.compile(
-            r"https?://(?:www\.)?github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/\d+"
-        )
-
-        found_urls: set[str] = set()
-
-        # Scan description
-        if description:
-            for match in GITHUB_PR_PATTERN.finditer(description):
-                url = match.group(0).rstrip(".,;)>]\"'")
-                found_urls.add(url)
-
-        # Scan all comment bodies
-        for comment_data in comments_data:
-            body_adf = comment_data.get("body", {})
-            body_text = extract_text_from_adf(body_adf)
-            if body_text:
-                for match in GITHUB_PR_PATTERN.finditer(body_text):
-                    url = match.group(0).rstrip(".,;)>]\"'")
-                    found_urls.add(url)
-
-        new_urls = found_urls - existing_pr_urls
+        # One extractor for every reader of "the ticket's PRs" (pr_links): ADF
+        # smart links and link-mark hrefs included, scoped to the team's orgs.
+        existing = {canonical_pr_url(u) or u for u in existing_pr_urls}
+        found = pr_urls_in(description, comments_data)
+        new_urls = [u for u in found if u not in existing]
         if not new_urls:
             return []
 
@@ -2930,6 +2914,30 @@ class JiraClient:
                 "linked_keys": [k for k in linked if k],
             })
         return out
+
+    async def get_text_linked_pr_urls(self, issue_key: str) -> list[str]:
+        """PR URLs pasted in the issue's description and comments, in the
+        team's orgs (``pr_links``), deduplicated.
+
+        Raises the Jira error family when either read fails: "could not read
+        the comments" is never "no PR" (auto-intake fails closed on it).
+        """
+        url = f"{self.base_url}/rest/api/3/issue/{issue_key}"
+        try:
+            async with retrying_client(timeout=20) as client:
+                r = await client.get(url, headers=self._headers(),
+                                     params={"fields": "description"})
+        except (httpx.ConnectError, httpx.TimeoutException) as exc:
+            raise JiraConnectionError(f"Failed to reach Jira: {exc}") from exc
+        if r.status_code == 404:
+            raise JiraNotFoundError(f"Issue not found: {issue_key}")
+        if r.status_code == 401:
+            error_message, error_type = self._parse_auth_error(r)
+            raise JiraAuthError(error_message, status_code=401, error_type=error_type)
+        r.raise_for_status()
+        description = ((r.json() or {}).get("fields") or {}).get("description")
+        comments = await self.get_comments(issue_key)
+        return pr_urls_in(description, comments)
 
     async def get_issue_pull_requests(
         self, issue_id: str, issue_key: str
@@ -3997,7 +4005,8 @@ class JiraClient:
             if pr.url
         }
         text_linked_prs = await self._find_prs_from_text(
-            description_str, comments_data, existing_pr_urls
+            description if description is not None else description_str,
+            comments_data, existing_pr_urls
         )
         if text_linked_prs:
             if development_info:
@@ -4731,7 +4740,7 @@ class JiraClient:
         """Status, assignee and who changed the assignee since the issue last
         entered `status_name`, from one read (auto-intake, n31).
 
-        Returns ``{"issue_id", "status", "status_category", "assignee_account_id",
+        Returns ``{"issue_id", "issue_type", "status", "status_category", "assignee_account_id",
         "assignee_name", "entered_at", "assignee_changes"}``, where
         ``assignee_changes`` lists ``{"at", "to_account_id", "to_name", "by"}``
         for each assignee change made after the move into `status_name` (in a
@@ -4739,7 +4748,7 @@ class JiraClient:
         family when the issue cannot be read, never returns a guess.
         """
         url = f"{self.base_url}/rest/api/3/issue/{issue_key}"
-        params = {"fields": "status,assignee", "expand": "changelog"}
+        params = {"fields": "status,assignee,issuetype", "expand": "changelog"}
         try:
             async with retrying_client(timeout=20) as client:
                 r = await client.get(url, headers=self._headers(), params=params)
@@ -4780,6 +4789,7 @@ class JiraClient:
                         })
         return {
             "issue_id": data.get("id"),
+            "issue_type": (fields.get("issuetype") or {}).get("name"),
             "status": status.get("name"),
             "status_category": category.get("key") if isinstance(category, dict) else None,
             "assignee_account_id": assignee.get("accountId"),

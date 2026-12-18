@@ -156,6 +156,18 @@ def watched_projects() -> list[str]:
     return [p.upper() for p in (settings.watch_projects or settings.workflow_project_prefixes)]
 
 
+def _is_spike_without_prs(payload: dict) -> bool:
+    """A Spike with no PR at all (dev panel, description or comments): its
+    outcome is planned from its description and comments (n50). A Spike
+    with an open PR still waits for the merge like any ticket."""
+    if (payload.get("issue_type") or "").strip().lower() != "spike":
+        return False
+    if payload.get("dev_status_unavailable") or payload.get("comments_unavailable"):
+        return False  # could not tell whether it has PRs (panel or pasted links)
+    dev = payload.get("development_info") or {}
+    return not [p for p in (dev.get("pull_requests") or []) if isinstance(p, dict)]
+
+
 def _has_merged_pr(payload: dict) -> bool:
     """Whether the ticket has at least one PR that actually landed.
 
@@ -493,7 +505,8 @@ async def _candidate_for(ticket_key: str, *, jira: JiraClient) -> _Candidate | T
     serialized = plan_service.serialize_issue(issue)
     payload = plan_service.prompt_payload(serialized)
 
-    if settings.watch_require_merged_pr and not _has_merged_pr(payload):
+    if (settings.watch_require_merged_pr and not _has_merged_pr(payload)
+            and not _is_spike_without_prs(payload)):
         return TicketOutcome(ticket_key, "skipped", SKIP_NO_MERGED_PR)
 
     # Checked here, not left to the generator, so an epic sitting in the

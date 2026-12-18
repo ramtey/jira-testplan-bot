@@ -1205,3 +1205,60 @@ async def test_the_wait_switched_off_reads_nothing(grouping):
         await queue_watcher.sweep_once(projects=["SK"])
     assert h.generated == ["SK-1"]
     assert s.status_reads == []
+
+
+# ---------------------------------------------------------------------------
+# n50: Spikes are planned; Epics still are not
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_a_spike_with_no_pr_is_planned(monkeypatch):
+    monkeypatch.setattr(settings, "watch_require_merged_pr", True, raising=False)
+    with _Harness(payload=_payload(pull_requests=[], issue_type="Spike")) as h:
+        result = await queue_watcher.sweep_once(projects=["SK"])
+    assert h.generated == ["SK-1"]
+    assert _reasons(result) == {"SK-1": None}
+
+
+@pytest.mark.asyncio
+async def test_a_spike_with_a_merged_pr_is_planned(monkeypatch):
+    monkeypatch.setattr(settings, "watch_require_merged_pr", True, raising=False)
+    with _Harness(payload=_payload(pull_requests=[_merged_pr()], issue_type="Spike")) as h:
+        await queue_watcher.sweep_once(projects=["SK"])
+    assert h.generated == ["SK-1"]
+
+
+@pytest.mark.asyncio
+async def test_a_spike_with_an_open_pr_waits_for_the_merge(monkeypatch):
+    monkeypatch.setattr(settings, "watch_require_merged_pr", True, raising=False)
+    with _Harness(payload=_payload(pull_requests=[{"url": "pr/1", "status": "OPEN"}],
+                                   issue_type="Spike")) as h:
+        result = await queue_watcher.sweep_once(projects=["SK"])
+    assert h.generated == []
+    assert _reasons(result) == {"SK-1": queue_watcher.SKIP_NO_MERGED_PR}
+
+
+@pytest.mark.asyncio
+async def test_a_spike_whose_pr_sources_could_not_be_read_waits(monkeypatch):
+    """Comments unread = pasted PR links unknown: not "no PR"."""
+    monkeypatch.setattr(settings, "watch_require_merged_pr", True, raising=False)
+    payload = {**_payload(pull_requests=[], issue_type="Spike"), "comments_unavailable": True}
+    with _Harness(payload=payload) as h:
+        result = await queue_watcher.sweep_once(projects=["SK"])
+    assert h.generated == []
+    assert _reasons(result) == {"SK-1": queue_watcher.SKIP_NO_MERGED_PR}
+
+
+@pytest.mark.asyncio
+async def test_an_epic_is_still_not_planned(monkeypatch):
+    monkeypatch.setattr(settings, "watch_require_merged_pr", True, raising=False)
+    with _Harness(payload=_payload(pull_requests=[_merged_pr()], issue_type="Epic")) as h:
+        result = await queue_watcher.sweep_once(projects=["SK"])
+    assert h.generated == []
+    assert _reasons(result) == {"SK-1": queue_watcher.SKIP_NON_TESTABLE}
+
+
+def test_only_epic_is_non_testable():
+    from src.app.config import NON_TESTABLE_ISSUE_TYPES
+
+    assert NON_TESTABLE_ISSUE_TYPES == {"Epic"}

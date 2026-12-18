@@ -12,7 +12,7 @@ import Icon from './Icon'
 import { Btn, ItChip, StatPill, Alert } from './ui'
 import { pickStoredRun } from '../utils/planState'
 
-const NON_TESTABLE_ISSUE_TYPES = new Set(['Epic', 'Spike'])
+const NON_TESTABLE_ISSUE_TYPES = new Set(['Epic'])
 
 function statusCat(s) {
   const v = (s || '').toLowerCase()

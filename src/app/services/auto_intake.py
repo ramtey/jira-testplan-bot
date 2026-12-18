@@ -123,6 +123,9 @@ class IntakeOutcome:
     action: str
     reason: str | None = None
     detail: str | None = None
+    # Where the PRs the gate judged came from: dev_panel, comment (pasted in
+    # the description or a comment) or none. None when the gate did not run.
+    pr_source: str | None = None
 
     def log_line(self) -> str:
         """``auto-intake <KEY>: moved`` / ``skipped <reason>`` / ``failed <reason>``."""
@@ -131,6 +134,8 @@ class IntakeOutcome:
             head += f" {self.reason}"
         if self.detail:
             head += f" ({self.detail})"
+        if self.pr_source and self.pr_source != PR_SOURCE_DEV_PANEL:
+            head += f" [PRs: {self.pr_source}]"
         return head
 
 
@@ -208,13 +213,58 @@ def _pr_label(pr: dict) -> str:
     return f"{repo}#{n}" if n else (pr.get("url") or "a PR")
 
 
-async def _pr_gate(jira: JiraClient, key: str, issue_id: str | None) -> IntakeOutcome | None:
-    """None when every PR that is the ticket's change has merged, else the skip.
+PR_SOURCE_DEV_PANEL = "dev_panel"
+PR_SOURCE_COMMENT = "comment"  # the description or a comment (pr_links)
+PR_SOURCE_NONE = "none"
+
+
+def _is_spike(issue_type: str | None) -> bool:
+    return (issue_type or "").strip().lower() == "spike"
+
+
+async def _comment_pr(github, url: str) -> dict:
+    """A PR dict, in the dev panel's shape, for a PR pasted in the ticket.
+
+    One metadata read. A read that fails is ``UNREADABLE`` (the gate then
+    waits, fails closed), never a guess at merged or open.
+    """
+    from ..pr_links import PR_URL_RE
+
+    m = PR_URL_RE.search(url)
+    pr: dict = {"url": url, "repository": f"{m.group(1)}/{m.group(2)}" if m else None,
+                "number": int(m.group(3)) if m else None, "source": PR_SOURCE_COMMENT}
+    meta = await github.fetch_pr_metadata(url)
+    if not isinstance(meta, dict):
+        pr["status"] = "UNREADABLE"
+        return pr
+    pr["title"] = meta.get("title")
+    pr["source_branch"] = (meta.get("head") or {}).get("ref")
+    if meta.get("merged_at"):
+        pr["merged_at"] = meta["merged_at"]
+        pr["status"] = "MERGED"
+    elif (meta.get("state") or "").lower() == "open":
+        pr["status"] = "OPEN"
+    elif (meta.get("state") or "").lower() == "closed":
+        pr["status"] = "DECLINED"
+    else:
+        pr["status"] = "UNREADABLE"
+    return pr
+
+
+async def _pr_gate(jira: JiraClient, key: str, issue_id: str | None,
+                   issue_type: str | None = None) -> tuple[IntakeOutcome | None, str]:
+    """``(skip, pr_source)``: skip is None when every PR that is the ticket's
+    change has merged; pr_source says where the PRs were read from
+    (``dev_panel``, ``comment`` or ``none``).
 
     Reads Jira's development panel without GitHub enrichment, then asks
     GitHub (one metadata read) only about PRs Jira still calls open, since
     its mirror lags. A panel that did not answer is "could not tell", never
-    "no PR".
+    "no PR". An empty panel falls back to PR links pasted in the description
+    and comments (``pr_links``: the team's orgs only), each read from GitHub;
+    a failed Jira read there raises (the sweep records check_failed). A Spike
+    with no PR anywhere passes: its outcome is tested from its spec. A Spike
+    with PRs is gated like any ticket.
     """
     from dataclasses import asdict
 
@@ -225,17 +275,29 @@ async def _pr_gate(jira: JiraClient, key: str, issue_id: str | None) -> IntakeOu
         issue_id = await jira._get_issue_internal_id(key)
     pr_objs, unavailable = await jira.get_issue_pull_requests(issue_id, key)
     if unavailable:
-        return IntakeOutcome(key, SKIPPED, SKIP_PRS_UNREADABLE)
+        return IntakeOutcome(key, SKIPPED, SKIP_PRS_UNREADABLE), PR_SOURCE_DEV_PANEL
     prs = [asdict(p) for p in pr_objs]
+    source = PR_SOURCE_DEV_PANEL
+    github = None
     if not prs:
-        return IntakeOutcome(key, SKIPPED, SKIP_NO_PR, "no PR linked")
+        urls = await jira.get_text_linked_pr_urls(key)
+        if urls:
+            github = GitHubClient()
+            prs = [await _comment_pr(github, u) for u in urls]
+            source = PR_SOURCE_COMMENT
+    if not prs:
+        if _is_spike(issue_type):
+            return None, PR_SOURCE_NONE
+        return (IntakeOutcome(key, SKIPPED, SKIP_NO_PR,
+                              "no PR in the development panel, description or comments"),
+                PR_SOURCE_NONE)
     await plan_service._annotate_ticket_match({"pull_requests": prs}, [key.upper()])
     counted = _counted_prs(prs, key)
 
-    github = None
     for pr in counted:
-        if classify_pr_state(pr) != PR_STATE_OPEN or not pr.get("url"):
-            continue
+        if (source != PR_SOURCE_DEV_PANEL or classify_pr_state(pr) != PR_STATE_OPEN
+                or not pr.get("url")):
+            continue  # comment PRs were read from GitHub already
         github = github or GitHubClient()
         meta = await github.fetch_pr_metadata(pr["url"])
         if meta is None:
@@ -245,17 +307,20 @@ async def _pr_gate(jira: JiraClient, key: str, issue_id: str | None) -> IntakeOu
         elif (meta.get("state") or "").lower() == "closed":
             pr["status"] = "DECLINED"
 
+    def skip(reason: str, detail: str | None) -> tuple[IntakeOutcome, str]:
+        return IntakeOutcome(key, SKIPPED, reason, detail), source
+
     states = {id(p): classify_pr_state(p) for p in counted}
     live = [p for p in counted if states[id(p)] != PR_STATE_CLOSED_UNMERGED]
     open_ = [p for p in live if states[id(p)] == PR_STATE_OPEN]
     unknown = [p for p in live if states[id(p)] not in (PR_STATE_OPEN, PR_STATE_MERGED)]
     if open_:
-        return IntakeOutcome(key, SKIPPED, SKIP_PR_OPEN, ", ".join(map(_pr_label, open_)))
+        return skip(SKIP_PR_OPEN, ", ".join(map(_pr_label, open_)))
     if unknown:
-        return IntakeOutcome(key, SKIPPED, SKIP_PR_UNKNOWN, ", ".join(map(_pr_label, unknown)))
+        return skip(SKIP_PR_UNKNOWN, ", ".join(map(_pr_label, unknown)))
     if not live:
-        return IntakeOutcome(key, SKIPPED, SKIP_NO_PR, "every linked PR was declined")
-    return None
+        return skip(SKIP_NO_PR, "every linked PR was declined")
+    return None, source
 
 
 def _taken_by(snap: dict, assignee: str) -> str | None:
@@ -304,7 +369,8 @@ async def _record(db, outcome: IntakeOutcome, *, dry_run: bool) -> None:
     try:
         from pymongo import ReturnDocument
 
-        row = {"action": outcome.action, "reason": outcome.reason, "detail": outcome.detail}
+        row = {"action": outcome.action, "reason": outcome.reason, "detail": outcome.detail,
+               "pr_source": outcome.pr_source}
         before = await db[OUTCOMES].find_one_and_update(
             {"_id": outcome.ticket_key.upper()},
             {"$set": {**row, "at": utcnow()}},
@@ -339,10 +405,11 @@ async def _check(jira: JiraClient, db, key: str, *, queue: str,
     taken = _taken_by(snap, assignee)
     if taken:
         return IntakeOutcome(key, SKIPPED, SKIP_TAKEN, taken), None
-    skip = await _pr_gate(jira, key, snap.get("issue_id"))
+    skip, source = await _pr_gate(jira, key, snap.get("issue_id"), snap.get("issue_type"))
     if skip:
+        skip.pr_source = source
         return skip, None
-    return None, snap
+    return None, {**snap, "pr_source": source}
 
 
 async def _move(jira: JiraClient, key: str, *, queue: str, target: str,
@@ -399,7 +466,7 @@ async def _intake_one(jira: JiraClient, db, key: str, *, queue: str, target: str
     cooldown = 0.0
     try:
         try:
-            skip, _snap = await _check(jira, db, key, queue=queue, assignee=assignee)
+            skip, snap = await _check(jira, db, key, queue=queue, assignee=assignee)
         except Exception as e:
             # Could not ask (Jira, GitHub or the database): says nothing
             # about the ticket. Tried again next sweep.
@@ -407,10 +474,13 @@ async def _intake_one(jira: JiraClient, db, key: str, *, queue: str, target: str
             return IntakeOutcome(key, FAILED, FAIL_CHECK, f"could not check: {_error(e)}")
         if skip:
             return skip
+        pr_source = (snap or {}).get("pr_source")
         if dry_run:
-            return IntakeOutcome(key, WOULD_MOVE, None, f"to {target}, assigned")
+            return IntakeOutcome(key, WOULD_MOVE, None, f"to {target}, assigned",
+                                 pr_source=pr_source)
         try:
             out = await _move(jira, key, queue=queue, target=target, assignee=assignee)
+            out.pr_source = pr_source
         except Exception as e:
             logger.warning("auto-intake: moving %s raised", key, exc_info=True)
             cooldown = settings.watch_auto_intake_retry_minutes / 60

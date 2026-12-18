@@ -436,6 +436,7 @@ def _request(
     ticket_key: str = "SK-2563",
     description: str = WITH_ACS,
     parent_key: str | None = None,
+    issue_type: str = "Story",
 ):
     from src.app.models import GenerateTestPlanRequest
 
@@ -443,7 +444,7 @@ def _request(
         ticket_key=ticket_key,
         summary="Reset personal calculator defaults",
         description=description,
-        issue_type="Story",
+        issue_type=issue_type,
         development_info=dev_info,
         parent_info={"key": parent_key, "summary": "Parent"} if parent_key else None,
     )
@@ -455,6 +456,7 @@ async def _generate(
     plan=None,
     description=WITH_ACS,
     parent_key=None,
+    issue_type="Story",
 ):
     captured: dict = {}
     with (
@@ -466,7 +468,7 @@ async def _generate(
         patch.object(plan_service, "classify_deliverable", AsyncMock(return_value=None)),
     ):
         response = await plan_service.generate_single(
-            _request(dev_info, ticket_key, description, parent_key),
+            _request(dev_info, ticket_key, description, parent_key, issue_type),
             llm=_StubLLM(captured, plan),
         )
     return response, captured
@@ -912,3 +914,32 @@ def test_prompt_tells_the_model_it_is_writing_from_the_acs():
     assert "NO PULL REQUEST OF THIS TICKET'S OWN" in prompt
     assert "cannot be verified from source" in prompt
     assert "Belongs to sibling ticket SK-2630" in prompt
+
+
+# ─── n50: a Spike with no PR and no ACs is planned from its spec ────────────
+
+
+@pytest.mark.asyncio
+async def test_a_spike_with_no_pr_and_no_acs_is_planned_from_its_description():
+    lookup, _ = _sibling_lookup()
+    with lookup:
+        response, captured = await _generate(
+            None, ticket_key="SK-3305", description=NO_ACS, issue_type="Spike")
+    assert "no_source" not in response
+    assert captured, "the generator must have been called"
+    spec = captured["development_info"]["spec_only"]
+    assert spec["spike"] is True and spec["ac_count"] == 0
+    assert "Spike" in response["source_notice"]["message"]
+    assert "acceptance criteria" not in response["source_notice"]["message"]
+
+
+@pytest.mark.asyncio
+async def test_a_story_with_no_pr_and_no_acs_is_still_refused():
+    response, captured = await _generate(None, ticket_key="SK-2609", description=NO_ACS)
+    assert response["no_source"] is True and captured == {}
+
+
+@pytest.mark.asyncio
+async def test_an_epic_is_still_refused():
+    with pytest.raises(plan_service.NonTestableIssueError):
+        await _generate(None, ticket_key="SK-1", issue_type="Epic")

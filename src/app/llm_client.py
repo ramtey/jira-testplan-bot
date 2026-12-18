@@ -4253,11 +4253,23 @@ TICKET INFORMATION
             prompt += "\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
             prompt += "NO PULL REQUEST OF THIS TICKET'S OWN — WRITE FROM THE ACCEPTANCE CRITERIA\n"
             prompt += "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            prompt += (
-                "This ticket has no merged or open PR. Its acceptance criteria are the "
-                "specification: write a case for every AC, and take each case's "
-                "`expected` from the AC text (`expected_verified: false`).\n"
-            )
+            if spec_only.get("spike") and not spec_only.get("ac_count"):
+                prompt += (
+                    "This ticket is a Spike with no merged or open PR and no written "
+                    "acceptance criteria. Its deliverable is the outcome its description "
+                    "and comments state (a finding, a proof of concept, a dashboard, a "
+                    "document, a decision). Write cases that check that outcome exists and "
+                    "says or does what the description and comments ask, one per stated "
+                    "outcome or question, and take each case's `expected` from that text "
+                    "(`expected_verified: false`). If no outcome is stated, write one "
+                    "case asking the owner for it and add a `grounding_warnings` entry.\n"
+                )
+            else:
+                prompt += (
+                    "This ticket has no merged or open PR. Its acceptance criteria are the "
+                    "specification: write a case for every AC, and take each case's "
+                    "`expected` from the AC text (`expected_verified: false`).\n"
+                )
             if borrowed:
                 prompt += (
                     f"The PRs listed belong to sibling tickets ({', '.join(borrowed)}). "

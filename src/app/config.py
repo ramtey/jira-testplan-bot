@@ -244,6 +244,12 @@ class Settings(BaseSettings):
     # IP allow list refuses (2026-10-07). Unset: the first repo in
     # DEPLOY_STATE_SOURCES, then LD_FLAG_SOURCES; none of those -> not checked.
     github_healthcheck_repo: str | None = None
+    # GitHub orgs whose PR links, pasted in a ticket's description or comments,
+    # count as the ticket's PRs when Jira's development panel has none
+    # (src/app/pr_links.py). JSON list, e.g. GITHUB_ORGS='["acme"]'. Unset: the
+    # owners of DEPLOYMENTS_REPOS, DEPLOY_STATE_SOURCES and
+    # GITHUB_HEALTHCHECK_REPO; none of those -> any org.
+    github_orgs: list[str] = []
 
     # Slack (for resolving Slack message links in Jira descriptions/comments)
     slack_user_token: str | None = None  # Slack user token (xoxp-) - required scopes: channels:history, groups:history, im:history, mpim:history, users:read
@@ -620,7 +626,8 @@ class Settings(BaseSettings):
 settings = Settings()
 
 # Issue types that don't require test plans
+# Epic only: an Epic is a container, its children are planned. A Spike is
+# planned (n50) from its PRs, or, with none, from its description and comments.
 NON_TESTABLE_ISSUE_TYPES = {
     "Epic",
-    "Spike",
 }
