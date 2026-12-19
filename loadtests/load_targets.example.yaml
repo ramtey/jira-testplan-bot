@@ -27,6 +27,9 @@ targets:
       staging:
         base_url: https://app-staging.example.com
         token_keychain: tpb-load:calculator-staging   # security add-generic-password -U -s tpb-load:calculator-staging -a qa -w
+        # The token's `iss` claim, exactly: decode a real staging token to read it.
+        # Staging may use its own custom domain (e.g. https://id-staging.example.com),
+        # not the preview Okta org; a wrong issuer refuses the run before any request.
         token_issuer: https://example.oktapreview.com
         grafana: {cluster: staging-west, namespace: staging-app, container: app}
       integ:
