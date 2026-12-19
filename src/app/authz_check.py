@@ -97,6 +97,8 @@ LOCAL_ISSUER = "http://127.0.0.1/mock-issuer"
 USER_AGENT = "testplan-authz-check/1 (n38)"
 
 _ROUTE_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+# What a dry run or preflight puts in a URL whose object id is not filled in yet.
+UNSET_OBJECT = "B-OBJECT-ID-UNSET"
 _PLACEHOLDER = re.compile(r"(?i)todo|replace|<[^>]*>|xxx|example")
 # Headers a route may never set itself: credentials come from the Keychain only,
 # and a method override would turn a GET into a write.
@@ -256,6 +258,9 @@ class Plan:
     routes: list[Route]
     local: bool
     interval_s: float
+    # Route ids whose object id is unset (preview plans only). Such a plan can be
+    # shown, never approved or run.
+    missing_objects: list[str] = field(default_factory=list)
 
     @property
     def total_requests(self) -> int:
@@ -270,6 +275,8 @@ class Plan:
         return hashlib.sha256(json.dumps(shape, separators=(",", ":")).encode()).hexdigest()[:10]
 
     def go_token(self, today: str) -> str:
+        if self.missing_objects:
+            raise Refused(f"no go token while route(s) {', '.join(self.missing_objects)} have no object id")
         return f"go-authz-{self.digest()}-{len(self.routes)}r-{today}"
 
 
@@ -283,7 +290,12 @@ def _codes(value: Any, default: tuple[int, ...], what: str, rid: str) -> tuple[i
     return tuple(value)
 
 
-def _validate_route(raw: Any, products: dict, seen: set[str]) -> dict:
+def object_missing(obj: Any) -> bool:
+    obj = str(obj or "")
+    return not obj or bool(_PLACEHOLDER.search(obj))
+
+
+def _validate_route(raw: Any, products: dict, seen: set[str], *, preview: bool = False) -> dict:
     if not isinstance(raw, dict):
         raise Refused("every route must be a mapping")
     rid = str(raw.get("id") or "")
@@ -304,8 +316,11 @@ def _validate_route(raw: Any, products: dict, seen: set[str]) -> dict:
     if "{b_object_id}" not in url:
         raise Refused(f"route {rid}: url must contain {{b_object_id}}, so the request names B's object")
     obj = str(raw.get("b_object_id") or "")
-    if not obj or _PLACEHOLDER.search(obj):
-        raise Refused(f"route {rid}: b_object_id is unset or a placeholder; fill in an object account B owns")
+    if object_missing(obj):
+        if not preview:
+            raise Refused(f"route {rid}: b_object_id is unset or a placeholder; fill in an object account B owns "
+                          f"(testplan authz-setup object {rid} <id>)")
+        obj = ""
     headers = raw.get("headers") or {}
     if not isinstance(headers, dict):
         raise Refused(f"route {rid}: headers must be a mapping")
@@ -326,10 +341,13 @@ def _with_base(url: str, base: str) -> str:
 
 
 def build_plan(config: dict, *, only: Optional[list[str]] = None, product: Optional[str] = None,
-               local_base_url: Optional[str] = None) -> Plan:
+               local_base_url: Optional[str] = None, preview: bool = False) -> Plan:
+    """The checked request plan. ``preview`` (dry run, preflight) lets a route
+    with no object id through with a marker in its URL; such a plan has no go
+    token, so it can never run."""
     products = config["products"]
     seen: set[str] = set()
-    raws = [_validate_route(r, products, seen) for r in config["routes"]]
+    raws = [_validate_route(r, products, seen, preview=preview) for r in config["routes"]]
     if only:
         unknown = sorted(set(only) - seen)
         if unknown:
@@ -346,8 +364,9 @@ def build_plan(config: dict, *, only: Optional[list[str]] = None, product: Optio
     local = bool(local_base_url)
     allow = set() if local else allowed_hosts(config)
     routes = []
+    missing = [r["id"] for r in raws if not r["object"]]
     for r in raws:
-        url = r["url_template"].replace("{b_object_id}", urllib.parse.quote(r["object"], safe=""))
+        url = r["url_template"].replace("{b_object_id}", urllib.parse.quote(r["object"] or UNSET_OBJECT, safe=""))
         if local:
             check_host(local_base_url, allow_list=allow, local=True)
             url = _with_base(url, local_base_url)
@@ -357,7 +376,7 @@ def build_plan(config: dict, *, only: Optional[list[str]] = None, product: Optio
                             expect_denied=r["expect_denied"], expect_anon=r["expect_anon"]))
     interval = float(config.get("min_interval_s") or MIN_INTERVAL_S)
     interval = 0.0 if local else max(interval, MIN_INTERVAL_S)
-    plan = Plan(routes=routes, local=local, interval_s=interval)
+    plan = Plan(routes=routes, local=local, interval_s=interval, missing_objects=missing)
     if plan.total_requests > MAX_TOTAL_REQUESTS:
         raise Refused(f"{plan.total_requests} requests planned; the cap is {MAX_TOTAL_REQUESTS}")
     return plan
@@ -398,8 +417,9 @@ def keychain_services(config: dict, product: str) -> dict[str, str]:
             for k in ("a", "b")}
 
 
-def read_keychain(service: str, run: Runner = subprocess.run) -> str:
+def read_keychain(service: str, run: Optional[Runner] = None) -> str:
     """The token stored under ``service``. Raises Refused; never echoes it."""
+    run = run or subprocess.run
     try:
         r = run(["security", "find-generic-password", "-s", service, "-w"], capture_output=True, text=True,
                 timeout=15)
@@ -497,7 +517,7 @@ def local_token(which: str, now: Optional[float] = None) -> str:
     return f"{b64({'alg': 'none', 'typ': 'JWT'})}.{b64(claims)}.mock-signature-{which}"
 
 
-def resolve_tokens(config: dict, plan: Plan, protected: list[dict], *, run: Runner = subprocess.run,
+def resolve_tokens(config: dict, plan: Plan, protected: list[dict], *, run: Optional[Runner] = None,
                    now: Optional[float] = None) -> tuple[dict[str, dict[str, str]], list[str]]:
     """{product: {"a": token, "b": token}} and safe pre-flight lines."""
     tokens: dict[str, dict[str, str]] = {}
@@ -819,22 +839,56 @@ async def record_on_run(db: Any, run_id: int, record: dict) -> bool:
 # --- dry run ------------------------------------------------------------------------------
 
 
+def _template_path(r: Route) -> str:
+    u = urllib.parse.urlparse(r.url_template)
+    return u.path + (f"?{urllib.parse.unquote(u.query)}" if u.query else "")
+
+
 def dry_run_lines(config: dict, plan: Plan, today: str, stop: Path) -> list[str]:
+    """The whole request plan, one line per request: method, host, path (the
+    object id shown as {b_object_id}), who sends it and what must come back."""
     lines = [f"authz-check plan ({'local mock' if plan.local else 'integ'}), nothing sent",
              f"  routes: {len(plan.routes)} of at most {MAX_ROUTES}; requests: {plan.total_requests} "
              f"(one per route per role; cap {MAX_TOTAL_REQUESTS}); no retries; no redirects followed",
              f"  pacing: at least {plan.interval_s:g}s between requests",
              f"  hosts: {', '.join(plan.hosts)}",
              f"  kill switch: {stop} ({'ON - a run would refuse' if stop.exists() else 'off'})"]
+    n = 0
     for r in plan.routes:
-        path = urllib.parse.urlparse(r.url_template).path
-        lines.append(f"  - {r.id} [{product_name(config, r.product)}] {r.method} {r.host}{path}")
-        lines.append(f"      b_own: account B, expect 2xx | a_cross: account A, expect {list(r.expect_denied)} | "
-                     f"anon: no credentials, expect {list(r.expect_anon)}")
+        unset = " (object id NOT SET)" if r.id in plan.missing_objects else ""
+        lines.append(f"  - {r.id} [{product_name(config, r.product)}] {r.title}{unset}")
+        for role, who, expect in (("b_own", "account B", "2xx (control)"),
+                                  ("a_cross", "account A", f"denied {list(r.expect_denied)}"),
+                                  ("anon", "no credentials", f"denied {list(r.expect_anon)}")):
+            n += 1
+            lines.append(f"      {n:>2}. {r.method} https://{r.host}{_template_path(r)}  as {who}; expect {expect}")
+    lines.append(f"  records: report.md + summary.json under {evidence_dir(config)}/<UTC time>/ (status, field "
+                 "names, body hash; never a body or token); with --run-id, per-route results on that UAT run")
     if not plan.local:
         for product in sorted({r.product for r in plan.routes}):
             svc = keychain_services(config, product)
             issuers = ", ".join(host_of(i) or i for i in (config["products"][product] or {}).get("token_issuers") or [])
             lines.append(f"  tokens ({product}): Keychain {svc['a']} (A), {svc['b']} (B); issuers: {issuers or 'NONE'}")
-        lines.append(f"  approval: --go {plan.go_token(today)} --heads-up-sent")
+        if plan.missing_objects:
+            lines.append(f"  approval: none yet; {len(plan.missing_objects)} route(s) need an object id first "
+                         "(testplan authz-check --preflight lists the fixes)")
+        else:
+            lines.append(f"  approval: --go {plan.go_token(today)} --heads-up-sent")
     return lines
+
+
+# --- sample report (no network) -------------------------------------------------------------
+
+
+def sample_summary(config: dict, plan: Plan, *, now: Optional[datetime] = None) -> dict:
+    """What a run of ``plan`` would record if every route passed, built from
+    made-up observations: the report and UAT-run record formats, nothing sent."""
+    now = now or datetime.now(timezone.utc)
+    fake = {"b_own": {"status": 200, "content_type": "application/json", "bytes": 512,
+                      "body_sha": "0123456789ab", "fields": ["id", "name", "updatedAt"], "ms": 120},
+            "a_cross": {"status": 403, "content_type": "application/json", "bytes": 40,
+                        "body_sha": "ba9876543210", "fields": ["message"], "ms": 80},
+            "anon": {"status": 401, "content_type": "", "bytes": 0, "body_sha": "", "fields": [], "ms": 60}}
+    verdicts = [judge(r, {role: dict(o) for role, o in fake.items()}) for r in plan.routes]
+    return summarize(plan, verdicts, started=now, ended=now, approval=None if plan.local else "<go token>",
+                     preflight=["(sample: made-up observations, nothing was sent)"])

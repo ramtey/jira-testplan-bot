@@ -1,12 +1,15 @@
 """authz-check: the n38 "authz pair" check on integ read routes.
 
 All the guardrails live in ``src/app/authz_check.py``; this file wires them up.
-``--dry-run`` prints the plan and the approval token and sends nothing.
+``--preflight`` lists what setup is missing (``src/app/authz_setup.py``),
+``--dry-run`` prints every planned request and the approval token, and
+``--sample-report`` renders what a run records. None of the three sends anything.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -49,7 +52,10 @@ def authz_check(
     local_base_url: Annotated[Optional[str], typer.Option("--local-base-url", help="Loopback mock server only (http://127.0.0.1:<port>); uses mock tokens.")] = None,
     targets_file: Annotated[Optional[str], typer.Option("--targets-file", help="Default: AUTHZ_TARGETS_FILE or ~/.config/jira-testplan-bot/authz_targets.yaml.")] = None,
     protected_accounts_file: Annotated[Optional[str], typer.Option("--protected-accounts-file", help="Default: the n35 protected-accounts file from settings.")] = None,
-    dry_run: Annotated[bool, typer.Option("--dry-run", help="Print the plan and the go token; send nothing.")] = False,
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="Print every planned request and the go token; send nothing.")] = False,
+    preflight: Annotated[bool, typer.Option("--preflight", help="List what setup is missing, with the command that fixes each; send nothing.")] = False,
+    check_tokens: Annotated[bool, typer.Option("--check-tokens", help="With --preflight: also decode the stored tokens locally (issuer, expiry, not protected, A != B). Never printed; no network.")] = False,
+    sample_report: Annotated[bool, typer.Option("--sample-report", help="With --dry-run: also print the report and UAT-run record a run would write, from made-up observations.")] = False,
 ):
     """
     For each integ read route: account B reads its own object (control), account
@@ -61,7 +67,8 @@ def authz_check(
     3 stopped by the kill switch; 4 inconclusive or needs review.
 
     Examples:
-        testplan authz-check --dry-run
+        testplan authz-check --preflight
+        testplan authz-check --dry-run --sample-report
         testplan authz-check --go go-authz-1a2b3c4d5e-5r-20261218 --heads-up-sent --run-id 812
         testplan authz-check --local-base-url http://127.0.0.1:8766 --targets-file securitytests/authz_targets.example.yaml
     """
@@ -71,9 +78,18 @@ def authz_check(
     def say(line: str = "") -> None:
         typer.echo(ac.scrub(line, secrets))
 
+    if preflight:
+        from ...app import authz_setup
+
+        items = authz_setup.preflight(ac.targets_path(targets_file), protected_accounts_file,
+                                      check_tokens=check_tokens)
+        for line in authz_setup.render(items):
+            say(line)
+        raise typer.Exit(EXIT_REFUSED if any(i.status == "gap" for i in items) else EXIT_PASS)
+
     try:
         config = ac.load_targets(ac.targets_path(targets_file))
-        plan = ac.build_plan(config, only=route, product=product, local_base_url=local_base_url)
+        plan = ac.build_plan(config, only=route, product=product, local_base_url=local_base_url, preview=dry_run)
     except ac.Refused as e:
         say(f"REFUSED: {e}")
         raise typer.Exit(EXIT_REFUSED)
@@ -83,6 +99,17 @@ def authz_check(
     if dry_run:
         for line in ac.dry_run_lines(config, plan, today, stop):
             say(line)
+        if sample_report:
+            sample = ac.sample_summary(config, plan, now=started)
+            say("")
+            say("--- sample report.md (made-up observations; nothing was sent) ---")
+            say(ac.report_md(sample).rstrip())
+            say("")
+            say("--- sample record on the UAT run (security_exploratory, with --run-id) ---")
+            record = ac.run_record(sample, {"report": "<evidence dir>/<UTC time>/report.md", "drafts": []})
+            say(json.dumps({k: v for k, v in record.items() if k != "routes"}))
+            for r in record["routes"]:
+                say("  " + json.dumps(r))
         return
 
     preflight: list[str] = []

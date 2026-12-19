@@ -35,6 +35,34 @@ folder. Nothing posts it. A control that fails makes the route
   line and draft. No response body is kept: status, field names and a short
   hash only.
 
+## Setup (local only; nothing here touches the network)
+
+```sh
+testplan authz-check --preflight                 # every gap, with the command that closes it
+testplan authz-setup identity <alias> <login>    # identities for each protected shared login (first)
+testplan authz-setup object <route>[,<route>] <id>   # an object account B owns, per route
+testplan authz-setup token --account a --from-clipboard   # then b; add --product P where the file
+                                                          # gives P its own Keychain names
+testplan authz-check --preflight --check-tokens  # decodes stored tokens locally: issuer, expiry, A != B
+testplan authz-check --dry-run --sample-report   # every request, the go token, and what a run records
+```
+
+- `--preflight` checks Keychain items by name only (no value is read) unless
+  `--check-tokens` is given; it exits 0 only with no gaps.
+- `authz-setup token` reads the token from the clipboard (then empties it),
+  stdin or a hidden prompt, never argv. It runs the same checks a live run
+  does (listed non-prod issuer, unexpired, not a protected login, not the other
+  account) and writes through `security -i` on stdin. `security -i` splits
+  lines at 4 KiB and echoes the rest, so tokens over 3500 chars are refused
+  before anything is sent to it; the stored value is confirmed by hash.
+- `authz-setup object` changes only that route's `b_object_id` line (comments
+  and layout kept), checks the result parses to exactly that change, and keeps
+  a timestamped 0600 backup. A route may set `object_id_pattern` (a regex the
+  id must match).
+- `--dry-run` works before object ids are filled in (they show as NOT SET),
+  but prints no go token until every route has one, and a live run still
+  refuses a placeholder.
+
 ## Files
 
 - `authz_targets.example.yaml`: the shape of the real file,

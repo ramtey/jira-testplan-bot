@@ -72,6 +72,7 @@ app.command(name="escaped-bugs")(commands.escaped_bugs)
 app.command(name="swarm-fix-brief")(commands.swarm_fix_brief_cmd)
 app.command(name="load-check")(commands.load_check)
 app.command(name="authz-check")(commands.authz_check)
+app.add_typer(commands.authz_setup_app, name="authz-setup")
 app.add_typer(commands.smoke_flakes_app, name="smoke-flakes", help="Recurring smoke-test failures and known flakes")
 
 

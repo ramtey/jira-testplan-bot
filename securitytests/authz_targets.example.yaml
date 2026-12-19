@@ -41,7 +41,8 @@ routes:
     title: Record read
     method: GET                     # GET or HEAD only; anything else is refused
     url: https://integ-app.example.com/v1/records/{b_object_id}
-    b_object_id: REPLACE-with-an-object-account-B-owns
+    b_object_id: REPLACE-with-an-object-account-B-owns   # testplan authz-setup object product-one-record <id>
+    # object_id_pattern: "[0-9]+"     # optional: authz-setup refuses an id that does not match
     # expect_denied: [401, 403, 404]  # what account A may get (default)
     # expect_anon: [401, 403]         # what an anonymous call may get (default)
     # headers: {Accept: application/json}   # no auth, cookie, token or method-override headers
