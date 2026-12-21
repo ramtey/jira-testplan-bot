@@ -39,7 +39,14 @@ cd "$scratch/checkout"
 
 echo "Pre-push checks for ${revision:0:12}"
 # The qa-runner scripts run unattended under launchd; lint every one.
+# CI pins the same version (.shellcheck-version): versions disagree on rules.
 if command -v shellcheck >/dev/null; then
+    want=$(cat .shellcheck-version)
+    have=$(shellcheck --version | sed -n 's/^version: //p')
+    if [[ "$have" != "$want" ]]; then
+        echo "shellcheck $have is installed but CI runs $want (.shellcheck-version); install $want so the lint matches CI." >&2
+        exit 1
+    fi
     find agents -name '*.sh' -print0 | xargs -0 shellcheck -x -P SCRIPTDIR
 else
     echo 'shellcheck is not installed (brew install shellcheck); the qa-runner scripts were not linted.' >&2

@@ -87,6 +87,7 @@ fi
 
 # PIPESTATUS does not survive $(...), so the statuses travel out on the last line.
 # The bash -c script is a literal: its variables expand inside the child only.
+# shellcheck disable=SC2016  # the single quotes are deliberate (see above)
 out="$("$VAULT_SAFE" "$VENV" exec "$VMOUNT" "$VPATH" TPB_SIGNIN_USER="$UKEY" TPB_SIGNIN_PASS="$PKEY" -- \
          bash -c 'printf "%s\n%s\n" "$TPB_SIGNIN_USER" "$TPB_SIGNIN_PASS"' 2>/dev/null \
        | driver signin "$@"; echo "__codes ${PIPESTATUS[*]}")"

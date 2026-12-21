@@ -18,7 +18,14 @@ jobs:
       - run: uv sync --frozen
       # The qa-runner scripts (agents/qa-runner) run unattended; shellcheck,
       # bash, jq and node come with the runner image.
-      - run: find agents -name '*.sh' -print0 | xargs -0 shellcheck -x -P SCRIPTDIR
+      # Same shellcheck as the pre-push hook: the image's version flags
+      # different rules, so pin it (.shellcheck-version).
+      - name: Install pinned shellcheck
+        run: |
+          v=$(cat .shellcheck-version)
+          curl -fsSL "https://github.com/koalaman/shellcheck/releases/download/v$v/shellcheck-v$v.linux.x86_64.tar.xz" | tar -xJ -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/shellcheck-v$v" >> "$GITHUB_PATH"
+      - run: shellcheck --version && find agents -name '*.sh' -print0 | xargs -0 shellcheck -x -P SCRIPTDIR
       - run: uv run pytest -q
 
   frontend:

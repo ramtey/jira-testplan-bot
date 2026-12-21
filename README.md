@@ -170,8 +170,14 @@ runs for pushes to `main` from linked worktrees.
 
 ```bash
 uv sync --frozen
-install -m 755 scripts/prepush.sh "$(git rev-parse --path-format=absolute --git-common-dir)/hooks/pre-push"
+hook="$(git rev-parse --path-format=absolute --git-common-dir)/hooks/pre-push"
+printf '#!/usr/bin/env bash\n# Runs the checkout'"'"'s own scripts/prepush.sh, so the hook never goes stale.\nexec "$(git rev-parse --show-toplevel)/scripts/prepush.sh" "$@"\n' > "$hook"
+chmod 755 "$hook"
 ```
+
+The hook runs the same steps as GitHub CI's backend job (shellcheck at the
+version in `.shellcheck-version`, then pytest), so a push that would fail CI
+fails here first.
 
 With Node.js 22 or newer on your PATH, the hook runs backend pytest and frontend
 unit tests against the commit being pushed. It uses only committed files and
