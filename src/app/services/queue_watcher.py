@@ -1144,6 +1144,11 @@ async def sweep_auto_post(
                 lookback_hours=watch_schedule.lookback_hours(settings.auto_post_lookback_hours))
         if settings.uat_auto_queue and not dry_run and status_name == testing:
             await _queue_uat_run(key, status_name, result)
+    db = integ_waits.current_db()
+    if not dry_run and db is not None:
+        # n59: a wait ends when its ticket leaves testing, not only when a
+        # read sees the fix; open waits whose ticket moved on are closed here.
+        await integ_waits.safely(integ_waits.close_left_testing, db, jira=jira)
     return result
 
 

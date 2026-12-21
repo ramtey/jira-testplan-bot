@@ -22,6 +22,16 @@ integ at all. This keeps both, per ticket and testing cycle, in
   also opens (or keeps open) the repo's wait, with ``cause: "wrong_build"``:
   the ticket cannot be tested on the right build either way. The wait closes
   on the first read with the fix on an expected line.
+* **left testing** (n59): a wait also ends when the ticket leaves In Testing
+  before any read saw the fix (SK-3382 moved to Ready for Release 58 min in
+  and read "open, 122 h" for five days). Each watcher pass reads the Jira
+  status of every ticket with an open wait (``close_left_testing``) and
+  closes the wait with ``closed_reason: "left_testing"`` at the move out of
+  In Testing (``ended_source: "jira"``), else at the pass that noticed
+  (``"noticed"``). The cycle is marked ended, so a later read does not reopen
+  it. Such waits are reported apart: they never count as hours until the fix
+  was seen. A wait still in testing records when that was last confirmed
+  (``status_checked_at``); an unread status leaves it open and unconfirmed.
 
 Recording never fails the read it rides on: a failed write is logged and the
 check goes on. Old tickets are not backfilled.
@@ -95,7 +105,9 @@ async def record_entered(db, key: str, *, jira, now: datetime | None = None,
     key, now = key.upper(), _aware(now or utcnow())
     lookback = lookback_hours if lookback_hours is not None else settings.auto_post_lookback_hours
     last = await latest_cycle(db, key)
-    if last is not None and _aware(last.get("first_seen_at")) >= now - timedelta(hours=lookback or 24):
+    # An ended cycle (the ticket left testing) never absorbs a re-entry.
+    if (last is not None and not last.get("ended_at")
+            and _aware(last.get("first_seen_at")) >= now - timedelta(hours=lookback or 24)):
         return last
     entered, source = await _read_entered(jira, key)
     if last is not None and entered is not None and _aware(last.get("entered_at")) == entered:
@@ -138,9 +150,12 @@ async def observe(db, key: str, builds: list[dict], *, source: str, jira=None,
     blind: list[dict] = list(cycle.get("blind") or [])
     wrong_builds: list[dict] = list(cycle.get("wrong_builds") or [])
     start = _aware(cycle.get("entered_at"))
+    # n59: once the ticket left testing, this cycle's waits are over; a read
+    # made after (a sign-off deploy check, say) opens none.
+    ended = bool(cycle.get("ended_at"))
     for b in relevant:
         repo = b["repo"]
-        open_wait = next((w for w in waits if w["repo"] == repo and not w.get("seen_at")), None)
+        open_wait = next((w for w in waits if w["repo"] == repo and _is_open(w)), None)
         wrong = list(b.get("wrong_build") or [])
         missing = b.get("status") == "not_included" and _is_integ(b.get("env"))
         for line in b.get("build_line") or []:
@@ -154,7 +169,7 @@ async def observe(db, key: str, builds: list[dict], *, source: str, jira=None,
                                      "run_id": run_id})
             else:
                 entry.update(last_at=now, count=int(entry.get("count") or 0) + 1)
-        if missing or (wrong and b.get("status") == "included"):
+        if not ended and (missing or (wrong and b.get("status") == "included")):
             cause = "wrong_build" if wrong else "missing"
             if open_wait is None:
                 waits.append({
@@ -184,6 +199,82 @@ async def observe(db, key: str, builds: list[dict], *, source: str, jira=None,
                                     {"$set": {"waits": waits, "blind": blind, "wrong_builds": wrong_builds,
                                               "updated_at": now}})
     return {**cycle, "waits": waits, "blind": blind, "wrong_builds": wrong_builds}
+
+
+def _is_open(w: dict) -> bool:
+    return not w.get("seen_at") and not w.get("closed_reason")
+
+
+def _exit_after(moves: list[dict], anchor: datetime | None, testing: str) -> tuple[datetime, str] | None:
+    """The first move out of ``testing`` after the move into it that started
+    this cycle (the latest move into it at or before ``anchor``), with the
+    status it moved to."""
+    parsed = sorted((x for x in ((_parse(m.get("at")), m) for m in moves) if x[0] is not None),
+                    key=lambda x: x[0])
+    entry = None
+    for at, m in parsed:
+        if m.get("to") == testing and (anchor is None or at <= anchor):
+            entry = at
+    after = entry or anchor
+    for at, m in parsed:
+        if m.get("from") == testing and m.get("to") != testing and (after is None or at > after):
+            return at, m.get("to") or ""
+    return None
+
+
+async def close_left_testing(db, *, jira, now: datetime | None = None) -> list[dict]:
+    """Close every open wait whose ticket left In Testing (n59).
+
+    Reads each such ticket's status and changelog once. A wait ends at the
+    first move out of In Testing after its cycle began (``ended_source:
+    "jira"``); when the changelog shows none but the ticket is elsewhere now,
+    at ``now`` (``"noticed"``). A ticket still in testing with no such move
+    keeps its wait open and records ``status_checked_at``. A failed read
+    changes nothing: an unread status is not a move. Returns one entry per
+    closed wait."""
+    now = _aware(now or utcnow())
+    testing = testing_status()
+    closed: list[dict] = []
+    cycles = await db[COLLECTION].find(
+        {"waits": {"$elemMatch": {"seen_at": None, "closed_reason": None}}}).to_list(500)
+    for c in cycles:
+        key = c["ticket_key"]
+        try:
+            got = await jira.status_moves(key)
+        except Exception as e:  # noqa: BLE001 — left open, said unconfirmed
+            logger.warning("integ waits: %s status unread (%s)", key, type(e).__name__)
+            continue
+        status, moves = (got or {}).get("status"), (got or {}).get("moves") or []
+        if not status:
+            continue
+        waits = list(c.get("waits") or [])
+        anchor = _aware(c.get("entered_at"))
+        if anchor is None:
+            starts = [_aware(w.get("started_at")) for w in waits if w.get("started_at")]
+            anchor = min(starts) if starts else _aware(c.get("first_seen_at"))
+        exit_ = _exit_after(moves, anchor, testing)
+        if exit_ is None and status == testing:
+            await db[COLLECTION].update_one({"_id": c["_id"]}, {"$set": {"status_checked_at": now}})
+            continue
+        ended_at, to, source = (*exit_, "jira") if exit_ else (now, status, "noticed")
+        n = 0
+        for w in waits:
+            if not _is_open(w):
+                continue
+            started = _aware(w.get("started_at"))
+            end = max(ended_at, started) if started else ended_at
+            w.update(closed_reason="left_testing", closed_at=end, ended_source=source,
+                     closed_status=to, noticed_at=now)
+            closed.append({"ticket_key": key, "repo": w["repo"], "closed_at": end,
+                           "ended_source": source, "status": to})
+            n += 1
+        await db[COLLECTION].update_one(
+            {"_id": c["_id"]},
+            {"$set": {"waits": waits, "ended_at": ended_at, "ended_reason": "left_testing",
+                      "ended_source": source, "status_checked_at": now, "updated_at": now}})
+        logger.warning("integ waits: %s left %s for %s at %s (%s); closed %d open wait(s)",
+                       key, testing, to, ended_at.isoformat(), source, n)
+    return closed
 
 
 async def safely(coro_fn, *args, **kwargs) -> None:
@@ -225,11 +316,14 @@ async def summary(db, *, since: datetime | None = None, until: datetime | None =
     rows, blind_by_repo, wrong_rows = [], {}, []
     for c in cycles:
         for w in c.get("waits") or []:
-            end = _aware(w.get("seen_at")) or now
+            end = _aware(w.get("seen_at")) or _aware(w.get("closed_at")) or now
             rows.append({"ticket_key": c["ticket_key"], "repo": w["repo"], "env": w.get("env"),
                          "started_at": _aware(w.get("started_at")), "start_source": w.get("start_source"),
                          "missing_at": _aware(w.get("missing_at")), "seen_at": _aware(w.get("seen_at")),
-                         "open": not w.get("seen_at"), "hours": _hours(w.get("started_at"), end),
+                         "open": _is_open(w), "hours": _hours(w.get("started_at"), end),
+                         "closed_reason": w.get("closed_reason"), "closed_at": _aware(w.get("closed_at")),
+                         "ended_source": w.get("ended_source"), "closed_status": w.get("closed_status"),
+                         "status_checked_at": _aware(c.get("status_checked_at")) if _is_open(w) else None,
                          "entered_source": c.get("entered_source"),
                          "cause": w.get("cause") or "missing", "wrong_build": w.get("wrong_build")})
         for x in c.get("wrong_builds") or []:
@@ -243,8 +337,11 @@ async def summary(db, *, since: datetime | None = None, until: datetime | None =
             r["tickets"].add(c["ticket_key"])
             r["reads"] += int(b.get("count") or 0)
             r["reasons"].add(b.get("reason"))
-    closed = [r["hours"] for r in rows if not r["open"] and r["hours"] is not None]
-    hours = [r["hours"] for r in rows if r["hours"] is not None]
+    # Hours "waited for the fix" are only waits that saw it or still wait;
+    # a wait cut short by the ticket leaving testing is counted apart (n59).
+    left = [r for r in rows if r["closed_reason"] == "left_testing"]
+    closed = [r["hours"] for r in rows if r["seen_at"] and r["hours"] is not None]
+    hours = [r["hours"] for r in rows if r["closed_reason"] != "left_testing" and r["hours"] is not None]
     return {
         "since": since, "until": until, "now": now,
         "cycles": len(cycles),
@@ -253,6 +350,9 @@ async def summary(db, *, since: datetime | None = None, until: datetime | None =
         "waits": len(rows),
         "tickets_waited": len({r["ticket_key"] for r in rows}),
         "open_waits": sum(1 for r in rows if r["open"]),
+        "open_waits_unconfirmed": sum(1 for r in rows if r["open"] and not r["status_checked_at"]),
+        "waits_left_testing": len(left),
+        "hours_left_testing": round(sum(r["hours"] for r in left if r["hours"] is not None), 2),
         "hours_total": round(sum(hours), 2),
         "hours_median_closed": round(statistics.median(closed), 2) if closed else None,
         "waits_wrong_build": sum(1 for r in rows if r["cause"] == "wrong_build"),
@@ -275,12 +375,22 @@ def render(s: dict) -> str:
         f"Tickets entering testing: {s['tickets_in_testing']} ({s['cycles']} cycle(s); "
         f"{s['starts_from_jira']} start time(s) read from Jira, the rest from first seen)",
         f"Waits for a fix to reach integ: {s['waits']} on {s['tickets_waited']} ticket(s), "
-        f"{s['open_waits']} still open",
+        f"{s['open_waits']} still open, {s.get('waits_left_testing', 0)} ended when the ticket left testing",
         f"Hours waited: {s['hours_total']} total; median of closed waits: "
-        f"{s['hours_median_closed'] if s['hours_median_closed'] is not None else '-'}",
+        f"{s['hours_median_closed'] if s['hours_median_closed'] is not None else '-'}"
+        + (f" ({s['hours_left_testing']} h more on waits that ended when the ticket left testing, not counted)"
+           if s.get("waits_left_testing") else ""),
     ]
     for r in s["rows"]:
-        state = "open" if r["open"] else f"seen {t(r['seen_at'])}"
+        if r["open"]:
+            state = (f"open, still In Testing at {t(r['status_checked_at'])}" if r.get("status_checked_at")
+                     else "open, In Testing not yet confirmed")
+        elif r.get("closed_reason") == "left_testing":
+            how = "" if r.get("ended_source") == "jira" else " (noticed by the watcher)"
+            state = (f"left testing {t(r['closed_at'])}{how} to {r.get('closed_status') or '?'}, "
+                     f"fix never seen on integ")
+        else:
+            state = f"seen {t(r['seen_at'])}"
         frm = "from In Testing" if r["start_source"] == "entered" else "from the first 'missing' read"
         why = f"; wrong build: {r['wrong_build']}" if r.get("cause") == "wrong_build" and r.get("wrong_build") else ""
         lines.append(f"  {r['ticket_key']} {r['repo']}: {r['hours']} h {frm} "

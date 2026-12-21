@@ -4803,6 +4803,35 @@ class JiraClient:
                                   "by_account_id": author.get("accountId")}
         return latest
 
+    async def status_moves(self, issue_key: str) -> dict:
+        """The issue's current status and every status move in its changelog.
+
+        Returns ``{"status": name, "moves": [{"at": iso, "from": name, "to": name}]}``,
+        oldest first. Raises the Jira errors, so a caller cannot read "could
+        not ask" as "never moved".
+        """
+        url = f"{self.base_url}/rest/api/3/issue/{issue_key}"
+        params = {"fields": "status", "expand": "changelog"}
+        try:
+            async with retrying_client(timeout=20) as client:
+                r = await client.get(url, headers=self._headers(), params=params)
+        except (httpx.ConnectError, httpx.TimeoutException) as exc:
+            raise JiraConnectionError(f"Failed to reach Jira: {exc}") from exc
+        if r.status_code == 404:
+            raise JiraNotFoundError(f"Issue not found: {issue_key}")
+        r.raise_for_status()
+        data = r.json()
+        moves = []
+        for history in data.get("changelog", {}).get("histories", []):
+            for item in history.get("items", []):
+                if item.get("field") == "status":
+                    moves.append({"at": history.get("created") or "",
+                                  "from": item.get("fromString") or "",
+                                  "to": item.get("toString") or ""})
+        moves.sort(key=lambda m: m["at"])
+        status = ((data.get("fields") or {}).get("status") or {}).get("name")
+        return {"status": status, "moves": moves}
+
     async def intake_snapshot(self, issue_key: str, status_name: str) -> dict:
         """Status, assignee and who changed the assignee since the issue last
         entered `status_name`, from one read (auto-intake, n31).
