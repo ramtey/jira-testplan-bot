@@ -553,6 +553,10 @@ async def phase_replay(rows, limit):
                 # changes a setting (GENERATE_EFFORT) is compared on time too.
                 "generate_effort": settings.generate_effort,
                 "stages": llm_usage.stage_summary(),
+                # What served the calls ("model|speed": n), from the API's own
+                # response, not the setting: fast mode can fall back, and a
+                # refusal reruns on another model.
+                "served": llm_usage.served_summary(),
             }
             plan_path(key).write_text(json.dumps(plan, indent=2, default=str))
             n = len(plan.get("happy_path") or []) + len(plan.get("edge_cases") or [])

@@ -42,6 +42,9 @@ _FIRST_THINKING_BY_DEFAULT = {"opus": (5, 0), "sonnet": (5, 0), "fable": (5, 0),
 # Exact versions that accept `speed: "fast"` (beta `fast-mode-2026-02-01`, Claude
 # API only). Not a floor: Opus 4.7 had it and lost it, and it errors there.
 # Fable 5.2 takes it without the beta flag, and still accepts a request that sends it.
+# Opus 5.6 is left out on purpose: on the Claude API `speed` is a 400 ("does not
+# support the `speed` parameter", checked 2026-12-21, with and without the beta);
+# its fast mode is only on Google Cloud (Anthropic managed).
 _FAST_MODE_VERSIONS = {("opus", (4, 8)), ("opus", (5, 0)), ("opus", (5, 5)), ("fable", (5, 2))}
 FAST_MODE_BETA = "fast-mode-2026-02-01"
 

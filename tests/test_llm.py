@@ -701,3 +701,11 @@ def test_forced_tool_support_by_model():
     assert f("claude-opus-5") and f("claude-opus-4-8")
     assert not f("claude-opus-5-5") and not f("claude-sonnet-5-5") and not f("claude-fable-5-1")
     assert not f("something-unknown")
+
+
+def test_opus_5_6_sends_no_speed_and_no_forced_tool_choice():
+    # Claude API, 2026-12-21: both are a 400 on claude-opus-5-6.
+    from src.app.model_capabilities import supports_fast_mode, supports_forced_tool_choice
+    assert not supports_fast_mode("claude-opus-5-6")
+    assert not supports_forced_tool_choice("claude-opus-5-6")
+    assert supports_fast_mode("claude-opus-5-5")

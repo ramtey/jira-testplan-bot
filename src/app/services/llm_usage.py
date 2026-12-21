@@ -48,9 +48,11 @@ PRICES_PER_MTOK: dict[str, tuple[Decimal, Decimal]] = {
     "claude-mythos-5-2": (Decimal("8"), Decimal("40")),
     "claude-fable-5": (Decimal("10"), Decimal("50")),
     "claude-mythos-5": (Decimal("10"), Decimal("50")),
+    "claude-opus-5-6": (Decimal("4"), Decimal("20")),
     "claude-opus-5-5": (Decimal("4"), Decimal("20")),
     "claude-opus-5": (Decimal("5"), Decimal("25")),
     "claude-opus-4": (Decimal("5"), Decimal("25")),
+    "claude-sonnet-5-6": (Decimal("2"), Decimal("10")),
     "claude-sonnet-5-5": (Decimal("2"), Decimal("10")),
     "claude-sonnet-5": (Decimal("2"), Decimal("10")),
     "claude-sonnet-4": (Decimal("3"), Decimal("15")),
@@ -80,6 +82,10 @@ def _new_meter() -> dict:
         "cost_usd": Decimal("0"),
         "unpriced_models": [],
         "stages": {},
+        # Calls per "model|speed" as the API reported them, so a run says what
+        # actually served it (a fast-mode fallback, a refusal fallback model)
+        # rather than what it was configured to ask for.
+        "served": {},
     }
 
 
@@ -174,6 +180,8 @@ def record(model: str | None, usage: dict | None) -> None:
     step = _stage_entry(meter, _stage.get() or UNATTRIBUTED)
     meter["calls"] += 1
     step["calls"] += 1
+    served = f"{model}|{usage.get('speed') or 'standard'}"
+    meter.setdefault("served", {})[served] = meter["served"].get(served, 0) + 1
     for key in (
         "input_tokens",
         "output_tokens",
@@ -211,6 +219,14 @@ def prompt_tokens(meter: dict) -> int:
         + meter["cache_creation_input_tokens"]
         + meter["cache_read_input_tokens"]
     )
+
+
+def served_summary(meter: dict | None = None) -> dict | None:
+    """``{"model|speed": calls}`` for this generation, or None with no meter."""
+    meter = meter if meter is not None else _meter.get()
+    if not meter:
+        return None
+    return dict(meter.get("served") or {})
 
 
 def stage_summary(meter: dict | None = None) -> dict | None:

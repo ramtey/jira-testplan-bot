@@ -164,3 +164,20 @@ async def test_blame_on_an_unrelated_pr_is_left_as_the_introducing_change():
             [{"path": "src/a.ts", "line": 3}], {"src/a.ts": "acme/web"}, own
         )
     assert "blamed_own_fix" not in result[0]
+
+
+def test_opus_5_6_is_priced_as_itself_not_as_opus_5():
+    # Longest prefix: without its own row it fell through to claude-opus-5 ($5/$25).
+    assert llm_usage.price_for("claude-opus-5-6") == (Decimal("4"), Decimal("20"))
+    assert llm_usage.price_for("claude-sonnet-5-6") == (Decimal("2"), Decimal("10"))
+
+
+def test_served_counts_calls_by_the_model_and_speed_the_api_reported():
+    async def run():
+        llm_usage.begin()
+        llm_usage.record("claude-opus-5-5", {"input_tokens": 1, "output_tokens": 1, "speed": "fast"})
+        llm_usage.record("claude-opus-5-5", {"input_tokens": 1, "output_tokens": 1, "speed": "fast"})
+        llm_usage.record("claude-opus-5-6", {"input_tokens": 1, "output_tokens": 1})
+        return llm_usage.served_summary()
+
+    assert asyncio.run(run()) == {"claude-opus-5-5|fast": 2, "claude-opus-5-6|standard": 1}
