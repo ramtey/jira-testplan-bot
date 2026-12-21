@@ -66,6 +66,14 @@ WORKER_CANNOT_FIX: dict[str, str] = {
 # commit of the case's builds before it records anything. Fail-closed.
 BUILD_PROOF_CODES = frozenset({"wrong_build"})
 
+# Not Run codes in WORKER_CANNOT_FIX that a worker may still clear when it
+# brings a build of its own (n61, SK-3488): the run waits for the environment
+# to get the fix, but a worker that built and tested a commit holding it has
+# what the wait was for. Only with ``tested_build`` in the result, and through
+# the same fail-closed proof as wrong_build; without it the case stays
+# not_worker_fixable.
+BUILD_OVERRIDE_CODES = frozenset({"waiting_for_build"})
+
 _SHA = re.compile(r"^[0-9a-fA-F]{7,40}$")
 
 
@@ -98,7 +106,11 @@ def _gap_entry(case: dict) -> dict | None:
     not_run = (result or {}).get("not_run") or case.get("routed_not_run") or None
     code = (not_run or {}).get("code")
     cannot = WORKER_CANNOT_FIX.get(code or "")
-    needs_build = None
+    needs_build = build_override = None
+    if code in BUILD_OVERRIDE_CODES:
+        fixes = fix_commits_for(case)
+        if fixes:
+            build_override = {"fix_commits": fixes}
     if code in BUILD_PROOF_CODES:
         fixes = fix_commits_for(case)
         if fixes:
@@ -122,6 +134,9 @@ def _gap_entry(case: dict) -> dict | None:
         "why_not": cannot,
         # Set for a wrong_build case: fillable only from a build holding these commits.
         "needs_build": needs_build,
+        # Set for a waiting_for_build case with fix commits: a result carrying
+        # tested_build is checked against these instead of refused (n61).
+        "build_override": build_override,
         "case": case.get("case"),
     }
 
@@ -157,6 +172,9 @@ async def gap(db: AsyncIOMotorDatabase, run: UatRun) -> dict:
         "blocked_case_ids": [g["id"] for g in gaps if not g["worker_can_try"]],
         # The subset of worker_case_ids a worker fills only with a build proof.
         "build_proof_case_ids": [g["id"] for g in gaps if g["worker_can_try"] and g["needs_build"]],
+        # Blocked cases a worker may still fill with tested_build naming a
+        # build proven to hold the fix (waiting_for_build, n61).
+        "build_override_case_ids": [g["id"] for g in gaps if g["build_override"]],
     }
 
 
@@ -250,7 +268,9 @@ async def record_gap_result(db: AsyncIOMotorDatabase, run: UatRun, *, payload: d
 
     Idempotent on ``client_id``. Refused: a run not awaiting review, a case
     outside the run, a case the run already covered (``case_covered``) or one
-    no worker can clear (``not_worker_fixable``), and the same evidence and
+    no worker can clear (``not_worker_fixable``; a ``waiting_for_build`` case
+    sent with ``tested_build`` is instead checked like ``wrong_build``), and the
+    same evidence and
     reason rules as a dispatcher leg. A ``wrong_build`` case is recorded only
     with ``tested_build`` naming a commit shown (GitHub compare) to contain
     every fix commit of the case: no proof or an unknown answer is
@@ -276,16 +296,23 @@ async def record_gap_result(db: AsyncIOMotorDatabase, run: UatRun, *, payload: d
                          f"run {run.id} already has a pass or failure for {case_id}; "
                          "a gap worker tests only uncovered cases",
                          worker_case_ids=current["worker_case_ids"])
-    if not entry["worker_can_try"]:
+    needs_build = entry.get("needs_build")
+    if not entry["worker_can_try"] and entry.get("build_override") and payload.get("tested_build"):
+        needs_build = entry["build_override"]
+    elif not entry["worker_can_try"]:
+        hint = ("; if you built and tested a commit holding the fix, re-send with tested_build "
+                "(mark-gap.sh --build <sha> --build-source \"<how built>\")"
+                if entry.get("build_override") else "")
         raise RunRefused("not_worker_fixable",
-                         f"{case_id} is Not Run {entry['code']}: {entry['why_not']}",
+                         f"{case_id} is Not Run {entry['code']}: {entry['why_not']}{hint}",
                          worker_case_ids=current["worker_case_ids"])
     status, evidence, not_run = validate_result(payload)
     await check_backend_evidence(db, run, case_id, status, evidence)
     build_proof = None
     observed_build = payload.get("observed_build")
-    if entry.get("needs_build"):
-        build_proof = await _require_build_proof(run, case_id, entry, payload, compare=compare)
+    if needs_build:
+        build_proof = await _require_build_proof(run, case_id, {**entry, "needs_build": needs_build},
+                                                 payload, compare=compare)
         observed_build = ", ".join(
             (f"{t['repo']}@" if t["repo"] else "") + t["commit"] for t in build_proof["tested"])
     name = (worker or "").strip() or DEFAULT_WORKER

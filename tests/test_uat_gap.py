@@ -364,3 +364,84 @@ async def test_route_takes_tested_build(db, monkeypatch, api):
         assert "--build" in r.json()["detail"]["message"]
         g = (await c.get(f"/uat-runs/{run.id}/gap")).json()
         assert g["build_proof_case_ids"] == ["edge_cases:0"]
+
+
+# --- waiting_for_build: fillable from a worker's own proven build (n61, SK-3488) ---
+#
+# The bot marks a case waiting_for_build while the environment lacks the fix,
+# and that refused every gap result as not_worker_fixable, even from a worker
+# that had built and tested a commit holding the fix. Now a result carrying
+# tested_build goes through the same fail-closed proof as wrong_build; one
+# without it is still refused.
+
+async def _run_waiting_for_build(db, monkeypatch):
+    """happy_path:0 passed; happy_path:1 deferred to CI; edge_cases:0 Not Run
+    waiting_for_build, as a run left after the build wait ran out."""
+    run = await _run_with_wrong_build(db, monkeypatch)
+    leg = run.routing["edge_cases:0"]["leg"]
+    await uat_runs.record_result(db, run, leg=leg, payload={
+        "case_id": "edge_cases:0", "status": "not_run",
+        "not_run": {"code": "waiting_for_build", "detail": "integ lacks the fix"}})
+    run = await uat_run_repository.get(db, run.id)
+    assert run.status == "awaiting_review"
+    return run
+
+
+@pytest.mark.asyncio
+async def test_waiting_for_build_is_blocked_but_offers_the_build_override(db, monkeypatch):
+    run = await _run_waiting_for_build(db, monkeypatch)
+    out = await uat_gap.gap(db, run)
+    g = _wb_entry(out)
+    assert g["code"] == "waiting_for_build" and g["worker_can_try"] is False
+    assert {f["commit"] for f in g["build_override"]["fix_commits"]} == {FIX}
+    assert "edge_cases:0" in out["blocked_case_ids"] and "edge_cases:0" not in out["worker_case_ids"]
+    assert out["build_override_case_ids"] == ["edge_cases:0"]
+
+
+@pytest.mark.asyncio
+async def test_waiting_for_build_with_a_build_holding_the_fix_is_recorded(db, monkeypatch):
+    run = await _run_waiting_for_build(db, monkeypatch)
+    compare = _compare({(FIX, "03e2983c"): "ahead"})
+    payload = _pass("edge_cases:0", client_id="wfb-1",
+                    tested_build={"commit": "03e2983c", "source": "PilotDev built from origin/main"})
+    got = await uat_gap.record_gap_result(db, run, payload=payload, worker="W → QA · SK-3488",
+                                          compare=compare)
+    assert got["recorded"]
+    assert compare.calls and all(c[1:] == (FIX, "03e2983c") for c in compare.calls)
+    row = [r for r in await uat_run_repository.results_for_run(db, run.id) if r.case_id == "edge_cases:0"][-1]
+    assert row.status == "passed" and row.leg == "gap" and row.observed_build == "03e2983c"
+    assert row.actor["cleared"] == "waiting_for_build"
+    assert row.build_proof["cleared_code"] == "waiting_for_build"
+    assert all(c["contains"] is True for c in row.build_proof["checks"])
+
+
+@pytest.mark.asyncio
+async def test_waiting_for_build_with_a_build_lacking_the_fix_is_refused(db, monkeypatch):
+    run = await _run_waiting_for_build(db, monkeypatch)
+    with pytest.raises(RunRefused) as e:
+        await uat_gap.record_gap_result(
+            db, run, payload={**_pass("edge_cases:0"), "tested_build": {"commit": "3327c45"}},
+            compare=_compare({(FIX, "3327c45"): "behind"}))
+    assert e.value.code == "build_lacks_fix"
+    rows = await uat_run_repository.results_for_run(db, run.id)
+    assert not any(r.source == "gap_runner" for r in rows)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra", [{}, {"observed_build": "03e2983c"}])
+async def test_waiting_for_build_without_tested_build_stays_not_worker_fixable(db, monkeypatch, extra):
+    run = await _run_waiting_for_build(db, monkeypatch)
+    compare = _compare({(FIX, "03e2983c"): "ahead"})
+    with pytest.raises(RunRefused) as e:
+        await uat_gap.record_gap_result(db, run, payload={**_pass("edge_cases:0"), **extra},
+                                        compare=compare)
+    assert e.value.code == "not_worker_fixable" and "waiting for a deploy" in e.value.message
+    assert "--build" in e.value.message  # says how to fill it
+    assert compare.calls == []
+
+
+def test_waiting_for_build_with_no_fix_commit_has_no_override():
+    g = uat_gap._gap_entry({"id": "x:0", "builds": [{"repo": "a/b", "merge_commit": None}],
+                            "result": {"status": "not_run",
+                                       "not_run": {"code": "waiting_for_build", "detail": "d"}}})
+    assert g["worker_can_try"] is False and g["build_override"] is None
