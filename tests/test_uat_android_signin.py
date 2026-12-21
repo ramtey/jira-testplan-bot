@@ -332,11 +332,15 @@ def _stub(path: Path, body: str) -> Path:
 def wrapper_env(tmp_path):
     bindir = tmp_path / "bin"
     bindir.mkdir()
-    _stub(bindir / "vault", 'exit "${FAKE_VAULT_TOKEN_EXIT:-0}"\n')
-    # vault-safe.sh exec: VAR=FIELD pairs -> exported values -> exec the command.
-    _stub(tmp_path / "vault-safe.sh", '''shift 4
+    # A real `vault` must never be reached: the token check is vault-safe.sh's.
+    _stub(bindir / "vault", f'touch "{tmp_path}/vault-called"; exit 0\n')
+    # vault-safe.sh check: the exit code under test. exec: VAR=FIELD pairs ->
+    # exported values -> exec the command.
+    _stub(tmp_path / "vault-safe.sh", f'''echo "$*" >> "{tmp_path}/vault-safe-calls"
+if [[ "$2" == check ]]; then [[ -t 0 ]] && exit 99; echo "vault $1: check line"; exit "${{FAKE_CHECK_EXIT:-0}}"; fi
+shift 4
 while [[ "$1" != "--" ]]; do
-  var="${1%%=*}"; field="${1#*=}"
+  var="${{1%%=*}}"; field="${{1#*=}}"
   case "$field" in USER_KEY) export "$var=$FAKE_USER" ;; PW_KEY) export "$var=$FAKE_PW" ;; *) exit 1 ;; esac
   shift
 done
@@ -374,12 +378,31 @@ def test_wrapper_pipes_the_credentials_and_prints_none(wrapper_env):
     assert oct((tmp / "sessions").stat().st_mode)[-3:] == "700"
 
 
-def test_wrapper_never_opens_a_vault_login(wrapper_env):
+@pytest.mark.parametrize("check,says,logged", [
+    ("3", "not logged in to npe", "vault-token"),
+    ("4", "npe unreachable", "vault-unreachable"),
+    ("5", "expires within minutes", "vault-ttl-low"),
+    ("1", "token check failed (exit 1: vault npe: check line)", "vault-check-1"),
+])
+@pytest.mark.parametrize("dry", [False, True])
+def test_wrapper_maps_the_vault_safe_check_and_never_opens_a_login(wrapper_env, check, says, logged, dry):
     tmp, env = wrapper_env
-    r = subprocess.run(["bash", str(WRAPPER), *ARGS], capture_output=True, text=True, timeout=30,
-                       env={**env, "FAKE_VAULT_TOKEN_EXIT": "2"})
-    assert r.returncode == 6 and "not logged in" in r.stdout
-    assert not (tmp / "driver-argv").exists()
+    args = ARGS[:7] + (["--dry-run"] if dry else []) + ARGS[7:]
+    r = subprocess.run(["bash", str(WRAPPER), *args], capture_output=True, text=True, timeout=30,
+                       env={**env, "FAKE_CHECK_EXIT": check})
+    assert r.returncode == 6 and says in r.stdout and "no sign-in attempted" in r.stdout, r.stdout + r.stderr
+    assert (tmp / "vault-safe-calls").read_text().splitlines() == ["npe check"]  # check only: no exec, no login
+    assert not (tmp / "driver-argv").exists() and not (tmp / "vault-called").exists()
+    assert f"forms-integ {logged}" in (tmp / "sessions" / "signin.log").read_text()
+
+
+def test_wrapper_dry_run_checks_the_token_and_reads_nothing(wrapper_env):
+    tmp, env = wrapper_env
+    args = ARGS[:7] + ["--dry-run"] + ARGS[7:]
+    r = subprocess.run(["bash", str(WRAPPER), *args], capture_output=True, text=True, timeout=30, env=env)
+    assert r.returncode == 0 and r.stdout.startswith("dry-run: would sign forms-integ in"), r.stdout + r.stderr
+    assert (tmp / "vault-safe-calls").read_text().splitlines() == ["npe check"]
+    assert not (tmp / "driver-argv").exists() and not (tmp / "vault-called").exists()
 
 
 def test_wrapper_refuses_a_bad_vault_spec(wrapper_env):

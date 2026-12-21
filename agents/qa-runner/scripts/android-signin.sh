@@ -10,8 +10,9 @@
 # Credentials: Vault (vault-safe.sh exec) -> a builtin printf -> pipe -> the
 # driver's stdin -> the stdin of `adb shell`. Never argv, a file, a log or
 # this script's output. umask 077 and the EXIT trap cover any file a step might
-# leave; none is written. An expired Vault token is reported (exit 6), never
-# refreshed: an unattended run must not open a browser login.
+# leave; none is written. The token is checked with `vault-safe.sh <env> check`
+# first: an expired, short-lived or unreachable token is exit 6, never refreshed
+# (an unattended run must not open a browser login).
 #
 # The driver (src/uat_mcp/android_signin.py) never reads the UI tree, takes a
 # screenshot or records while a browser or sign-in page is in front, and
@@ -68,13 +69,17 @@ if [[ $PROBE -eq 1 ]]; then
   echo "$line"; exit $code
 fi
 
-# The token check runs vault directly: vault-safe.sh would open a browser login.
-addr_var="QA_RUNNER_VAULT_ADDR_$(tr '[:lower:]' '[:upper:]' <<< "$VENV")"
-VADDR="${!addr_var:-${QA_RUNNER_VAULT_ADDR:-}}"
-[[ -n "$VADDR" ]] || { echo "vault: set QA_RUNNER_VAULT_ADDR (or $addr_var) in qa-runner.env; no sign-in attempted"; log "vault-unconfigured"; exit 6; }
-if ! env -u VAULT_TOKEN VAULT_ADDR="$VADDR" vault token lookup >/dev/null 2>&1; then
-  echo "vault: not logged in to $VENV (run vault-safe.sh $VENV login); no sign-in attempted"; log "vault-token"; exit 6
-fi
+# One token check, shared with every other Vault caller: `vault-safe.sh <env> check`
+# never opens a login and prints one line (the TTL, never the token).
+# 0 ok · 3 no valid token · 4 unreachable/timed out · 5 TTL too low; all are exit 6 here.
+vline="$("$VAULT_SAFE" "$VENV" check </dev/null 2>&1)"; vrc=$?
+case $vrc in
+  0) ;;
+  3) echo "vault: not logged in to $VENV (run vault-safe.sh $VENV login); no sign-in attempted"; log "vault-token"; exit 6 ;;
+  4) echo "vault: $VENV unreachable (VPN down?); no sign-in attempted"; log "vault-unreachable"; exit 6 ;;
+  5) echo "vault: token for $VENV expires within minutes (run vault-safe.sh $VENV login); no sign-in attempted"; log "vault-ttl-low"; exit 6 ;;
+  *) echo "vault: token check failed (exit $vrc: ${vline##*$'\n'}); no sign-in attempted"; log "vault-check-$vrc"; exit 6 ;;
+esac
 if [[ $DRY -eq 1 ]]; then
   echo "dry-run: would sign $LABEL in from Vault $VENV:$VMOUNT/$VPATH ($UKEY) with: $*"
   exit 0

@@ -186,6 +186,7 @@ The surfaces share no state, so **spawn every applicable surface runner in a sin
 
 **Web — Playwright:**
 - Load the persisted session from Step 3. Target `{{QA_RUNNER_SHARE_FLOW_HOST}}` for share-flow cases (`MEMORY.md` → "App URLs").
+- **Team web notes:** {{QA_RUNNER_WEB_NOTES}}
 - **Reuse `packages/web-e2e/lib/pages/` for selectors** — calculation, calculations, calculators, files, folders, settings, calculator-form, rename-dialog. Reading a page object beats re-deriving a selector from `.tsx` or exploring with `browser_snapshot`. `lib/flows/` has navigation, file-linking, and seeding; `lib/timeouts.ts` has the waits this app actually needs; `lib/flag-overrides.ts` sets LaunchDarkly overrides.
 
 **Backend — `curl`:**
