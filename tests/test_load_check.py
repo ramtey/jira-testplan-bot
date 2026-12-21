@@ -288,6 +288,9 @@ def cli_env(tmp_path, monkeypatch):
     monkeypatch.setenv("QA_RUNNER_ENV_FILE", str(tmp_path / "none.env"))
     monkeypatch.setattr(lc, "check_window", lambda *a, **k: None)
     monkeypatch.setattr(lc, "check_quiet", lambda *a, **k: ["quiet (stubbed)"])
+    # The guardrails under test come after the k6 lookup; CI has no k6 installed.
+    import src.cli.commands.load_check_cmd as cmd
+    monkeypatch.setattr(cmd, "_k6", lambda: "/usr/local/bin/k6-stub")
     popen = []
     monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: popen.append(a) or pytest.fail("k6 must not start"))
     return {"dir": tmp_path, "popen": popen}
