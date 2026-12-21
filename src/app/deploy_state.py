@@ -79,6 +79,7 @@ async def read_deploy_state(github_client, pull_requests: list[dict], sources: d
     """
     from .build_targets import ships_change
     from .cherry_pick import find_in_build
+    from .repo_moves import resolve as resolve_move
 
     services = services or {}
     cache: dict = {}
@@ -138,8 +139,17 @@ async def read_deploy_state(github_client, pull_requests: list[dict], sources: d
             elif not pr_commit:
                 item["detail"] = "PR has no commit to compare"
             else:
-                cmp = await github_client.compare_commits(repo, pr_commit, deployed)
-                if cmp is None:
+                # A repo that moved (REPO_MOVES): compare in the repo it moved
+                # to, with the fix commit translated through its commit map.
+                where = await resolve_move(github_client, repo, pr_commit, deployed)
+                cmp_repo, cmp_base, cmp_head = where.repo, where.base, where.head
+                if where.note():
+                    item["moved"] = where.note()
+                cmp = None if where.problem else await github_client.compare_commits(
+                    cmp_repo, cmp_base, cmp_head)
+                if where.problem:
+                    item["detail"] = where.problem
+                elif cmp is None:
                     item["detail"] = "GitHub compare failed"
                 elif cmp["status"] in ("identical", "ahead"):
                     item["included"] = True
@@ -147,7 +157,7 @@ async def read_deploy_state(github_client, pull_requests: list[dict], sources: d
                     # The build is on another line (a release branch): the
                     # fix may be in it under another commit (cherry-picked).
                     item["included"], item["detail"] = await find_in_build(
-                        github_client, repo, pr, pr_commit, deployed, cache)
+                        github_client, cmp_repo, pr, cmp_base, cmp_head, cache)
                 elif cmp["status"] == "behind" and (pr.get("status") or "").upper() != "MERGED":
                     # The build is an ancestor of the open PR's head: an older
                     # revision of this PR (or the base before it).

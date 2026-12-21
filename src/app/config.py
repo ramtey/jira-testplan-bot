@@ -141,6 +141,16 @@ class Settings(BaseSettings):
     # DEPLOY_STATE_SOURCES='{"acme/web": {"integ": "acme/deploys/web/integ/values.yaml"}}'
     # Empty means not checked. See src/app/deploy_state.py.
     deploy_state_sources: dict[str, dict[str, str]] = {}
+    # Repos ("owner/name") whose code moved to another repo, so a merged PR's
+    # commit in the old repo is compared against builds of the new one (n60).
+    # A renamed or transferred repo needs no entry: GitHub redirects it and
+    # commit ids are kept. An import that rewrote history (a monorepo move)
+    # names the old-to-new commit map, a TSV of "old<TAB>new" lines at a path
+    # in the new repo's default branch. JSON, e.g.
+    # REPO_MOVES='{"acme/web-api": {"repo": "acme/mono", "commit_map": "docs/commit-maps/web-api.tsv"}}'
+    # A bare "acme/mono" value means the commit ids were kept. Empty: none.
+    # See src/app/repo_moves.py.
+    repo_moves: dict[str, dict[str, str] | str] = {}
     # Repos ("owner/name") that record deployments and, on some teams, CI
     # pipelines: per-environment values files (<team>/<service>/<env>/values.yaml)
     # and Argo pipeline charts (<team>/pipelines/<service>/values.yaml). Read at

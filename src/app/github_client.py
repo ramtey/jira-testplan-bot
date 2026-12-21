@@ -6,6 +6,11 @@ This module integrates with GitHub to enrich test plan context with:
 - Code diffs (what changed)
 - File change statistics
 - Modified file paths
+
+Every request follows redirects: GitHub answers a renamed or transferred
+repo's old name with a 301 to the new one (same commit ids), and a read that
+stopped at the 301 reported a moved repo as unreadable. A move that rewrote
+history is not a redirect; see repo_moves.py (n60).
 """
 
 import asyncio
@@ -407,7 +412,7 @@ class GitHubClient:
         import base64
         api_url = f"{self.base_url}/repos/{owner}/{repo}/contents/{path}?ref={ref}"
         try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=30.0) as client:
                 response = await client.get(api_url, headers=self._headers())
                 if response.status_code != 200:
                     logger.warning(f"GitHub file fetch returned {response.status_code} for {url}")
@@ -447,7 +452,7 @@ class GitHubClient:
 
         api_url = f"{self.base_url}/repos/{owner}/{repo}/commits/{sha}"
         try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=30.0) as client:
                 response = await client.get(api_url, headers=self._headers())
                 if response.status_code != 200:
                     logger.warning(f"GitHub commit fetch returned {response.status_code} for {url}")
@@ -564,7 +569,7 @@ class GitHubClient:
         await _code_search_limiter.acquire()
 
         try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=30.0) as client:
                 response = await client.get(search_url, headers=self._headers())
                 _code_search_limiter.note_response(response)
 
@@ -713,7 +718,7 @@ class GitHubClient:
             "path": path,
         }
         try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=30.0) as client:
                 response = await client.post(
                     f"{self.base_url}/graphql",
                     headers={**self._headers(), "Content-Type": "application/json"},
@@ -787,7 +792,7 @@ class GitHubClient:
             return None
         url = f"{self.base_url}/users/{login}"
         try:
-            async with httpx.AsyncClient(timeout=15) as client:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=15) as client:
                 response = await client.get(url, headers=self._headers())
                 if response.status_code != 200:
                     return None
@@ -816,7 +821,7 @@ class GitHubClient:
         owner, repo, pr_number = parsed
         url = f"{self.base_url}/repos/{owner}/{repo}/pulls/{pr_number}/commits"
         try:
-            async with httpx.AsyncClient(timeout=15) as client:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=15) as client:
                 response = await client.get(url, headers=self._headers(), params={"per_page": 100})
                 if response.status_code != 200:
                     return None
@@ -838,7 +843,7 @@ class GitHubClient:
             return None
         owner, repo, number = parsed
         try:
-            async with httpx.AsyncClient(timeout=10) as client:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=10) as client:
                 response = await client.get(
                     f"{self.base_url}/repos/{owner}/{repo}/pulls/{number}",
                     headers=self._headers(),
@@ -866,7 +871,7 @@ class GitHubClient:
         url = f"{self.base_url}/repos/{owner}/{repo}/pulls/{pr_number}/commits"
         messages: list[str] = []
         try:
-            async with httpx.AsyncClient(timeout=15) as client:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=15) as client:
                 for page in (1, 2, 3):
                     response = await client.get(url, headers=self._headers(),
                                                 params={"per_page": 100, "page": page})
@@ -965,7 +970,7 @@ class GitHubClient:
         owner, repo, pr_number = parsed
 
         try:
-            async with httpx.AsyncClient(timeout=30) as client:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=30) as client:
                 # Fetch PR details
                 pr_url_api = f"{self.base_url}/repos/{owner}/{repo}/pulls/{pr_number}"
                 pr_response = await client.get(pr_url_api, headers=self._headers())
@@ -1108,7 +1113,7 @@ class GitHubClient:
         owner, repo, _ = parsed
 
         try:
-            async with httpx.AsyncClient(timeout=30) as client:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=30) as client:
                 # Fetch README.md
                 readme_content = await self._fetch_file_content(client, owner, repo, "README.md")
 
@@ -1224,7 +1229,7 @@ class GitHubClient:
                     return
                 out[path] = r.content.decode("utf-8", "replace")
 
-        async with httpx.AsyncClient(timeout=30) as client:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=30) as client:
             await asyncio.gather(*(one(client, p) for p in paths))
         return out
 
@@ -1238,7 +1243,7 @@ class GitHubClient:
         if not self.token or not ref:
             return None
         try:
-            async with httpx.AsyncClient(timeout=30) as client:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=30) as client:
                 r = await client.get(
                     f"{self.base_url}/repos/{repo}/git/trees/{ref}",
                     params={"recursive": "1"}, headers=self._headers(),
@@ -1273,7 +1278,7 @@ class GitHubClient:
         url = (f"{self.base_url}/search/code?q={urllib.parse.quote(query + ' ' + scope)}"
                f"&per_page={max_hits}")
         headers = {**self._headers(), "Accept": "application/vnd.github.text-match+json"}
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=30.0) as client:
             response = await client.get(url, headers=headers)
         _code_search_limiter.note_response(response)
         retry_after = self._throttle_retry_after(response)
@@ -1301,7 +1306,7 @@ class GitHubClient:
         if not self.token:
             return None
         try:
-            async with httpx.AsyncClient(timeout=30) as client:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=30) as client:
                 r = await client.get(f"{self.base_url}/repos/{repo}/commits",
                                      params={"until": iso_time, "per_page": 1}, headers=self._headers())
         except httpx.HTTPError as e:
@@ -1317,7 +1322,7 @@ class GitHubClient:
         if not self.token or not path:
             return None
         try:
-            async with httpx.AsyncClient(timeout=30) as client:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=30) as client:
                 r = await client.get(f"{self.base_url}/repos/{repo}/commits",
                                      params={"path": path, "per_page": 1}, headers=self._headers())
         except httpx.HTTPError as e:
@@ -1337,7 +1342,7 @@ class GitHubClient:
         if not self.token:
             return None
         try:
-            async with httpx.AsyncClient(timeout=30) as client:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=30) as client:
                 r = await client.get(
                     f"{self.base_url}/repos/{repo}/compare/{base}...{head}",
                     params={"per_page": 1}, headers=self._headers(),
@@ -1362,7 +1367,7 @@ class GitHubClient:
         if not self.token:
             return None
         try:
-            async with httpx.AsyncClient(timeout=60) as client:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=60) as client:
                 r = await client.get(f"{self.base_url}/repos/{repo}/compare/{base}...{head}",
                                      headers=self._headers())
         except httpx.HTTPError as e:
@@ -1389,7 +1394,7 @@ class GitHubClient:
             return None
         headers = {**self._headers(), "Accept": "application/vnd.github.diff"}
         try:
-            async with httpx.AsyncClient(timeout=60) as client:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=60) as client:
                 r = await client.get(f"{self.base_url}/repos/{repo}/commits/{sha}", headers=headers)
         except httpx.HTTPError as e:
             logger.warning("Commit diff %s %s failed: %s", repo, sha[:7], e)

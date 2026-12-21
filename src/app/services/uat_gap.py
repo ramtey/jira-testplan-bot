@@ -221,6 +221,12 @@ async def prove_build(fixes: list[dict], tested: list[dict], *, compare=None) ->
             compare = GitHubClient().compare_commits
         except Exception as e:
             logger.warning("no GitHub client for the gap build proof: %s", e)
+    if compare is not None:
+        # A fix merged in a repo that moved (REPO_MOVES) is compared in the
+        # repo it moved to, translated through the move's commit map (n60).
+        from ..repo_moves import following_moves
+
+        compare = following_moves(compare)
     checks, missing, unknown = [], [], []
     for f in fixes:
         repo, fix = f["repo"], f["commit"]

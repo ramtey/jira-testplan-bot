@@ -217,6 +217,9 @@ def _repo_entry(target: dict, build: dict | None, families: list[str], step: str
                                     for d in s["copies"]]}
                    for f, s in per.items()}
 
+    moved = next((d["moved"] for s in per.values() for d in s["copies"] if d.get("moved")), None)
+    if moved:
+        out["notes"].append(f"{name} fix {sha} {moved}")
     for f, s in per.items():
         for d in s["copies"]:
             if d.get("included") is True and d.get("detail"):

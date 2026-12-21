@@ -714,6 +714,53 @@ async def annotate_ticket_match(github, prs: list[dict] | None, keys: Iterable[s
             except Exception as e:  # never block a plan on this read
                 logger.warning("could not read commits of %s: %s", pr.get("url"), e)
         pr["ticket_match"], pr["ticket_match_reason"] = match_ticket_reason(pr, mine, messages)
+    _set_aside_foreign_titled(prs or [])
+
+
+#: Strong matches: the PR itself is tagged with the ticket.
+TAGGED = ("branch", "title")
+
+
+def foreign_title_keys(title: str | None, keys: Iterable[str]) -> list[str]:
+    """Keys a title is tagged with, of ANY project, written in upper case as
+    Jira writes them, when none of them is one of `keys`; else []."""
+    found, _ = title_keys(title, None)
+    found = [k for k in found if k in (title or "")]  # "AP-3913", never "utf-8"
+    wanted = {k.upper() for k in keys if k}
+    return found if found and not wanted & set(found) else []
+
+
+def _set_aside_foreign_titled(prs: list) -> None:
+    """Once a ticket has a PR tagged with its key, a PR whose title is tagged
+    with another project's key, and that names the ticket at most in its
+    commits, is that other ticket's change (n60, SK-3196).
+
+    ``title_keys`` knows only the team's projects, so ``AP-3913 fix: …`` (an
+    open draft in skyslope/digisign built on SK-3196's commits) read as
+    untagged, matched SK-3196 by its commits, and held intake on
+    pr_state_unknown and the sign-off check on "not merged"; its sibling
+    ``AP-4851 fix: …`` (no SK-3196 commit) still gated the monorepo's deploy
+    check as an untagged open question. A ticket with no tagged PR keeps such
+    PRs, as before (other-key-only tickets keep theirs).
+    """
+    groups: dict[tuple, list[dict]] = {}
+    for pr in prs:
+        if isinstance(pr, dict) and pr.get("ticket_keys"):
+            groups.setdefault(tuple(pr["ticket_keys"]), []).append(pr)
+    for keys, group in groups.items():
+        if not any(p.get("ticket_match") in TAGGED for p in group):
+            continue
+        for pr in group:
+            found = pr.get("ticket_match")
+            if found not in ("commit", "none", "unread"):
+                continue
+            other = foreign_title_keys(pr.get("title"), keys)
+            if other:
+                pr["ticket_match"] = "other"
+                pr["ticket_match_reason"] = (
+                    f"title starts with {_slash(other)}, not {_slash(keys)}"
+                    + (f"; its commits name {_slash(keys)}, which has its own tagged PR"
+                       if found == "commit" else ""))
 
 
 def gate_prs(prs: list[dict]) -> tuple[list[dict], list[dict], bool]:
@@ -815,6 +862,8 @@ def build_targets(pull_requests: list[dict] | None, repo_evidence: list[dict] | 
                            # a cherry-pick found, or why it could not tell.
                            "detail": "; ".join(f"#{p.get('number')}: {p['detail']}" for p in mine
                                                if p.get("detail")) or None,
+                           # The repo moved (REPO_MOVES): where it was compared.
+                           "moved": next((p["moved"] for p in mine if p.get("moved")), None),
                            "role": d.get("role"), "hosts": d.get("hosts") or [],
                            "signals": d.get("signals") or [],
                            "service": d.get("service"), "kind": d.get("kind"),

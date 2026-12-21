@@ -13,7 +13,10 @@ each watcher sweep, for a ticket that is actually ready:
   the key, only tagged PRs count (the ticket-scope own-PRs rule,
   ``source_grounding.scope_to_ticket``); a ticket whose PRs are all tagged
   with other keys keeps all of them. Declined PRs never ship and are ignored.
-  An open PR, or one whose state cannot be read, waits.
+  An open PR (a draft included), or one whose state cannot be read, waits.
+  A PR that names the key only in its commits while its title is tagged with
+  another ticket (``AP-3913 fix: …``) is that ticket's, once the ticket has a
+  tagged PR of its own (n60, ``build_targets._set_aside_foreign_titled``).
 
 Pass/fail sign-off stays with a person; this only starts testing.
 
@@ -206,6 +209,11 @@ def _counted_prs(prs: list[dict], key: str) -> list[dict]:
     return own or prs
 
 
+def _open_or_draft(pr: dict) -> bool:
+    return (classify_pr_state(pr) == PR_STATE_OPEN
+            or ((pr.get("status") or "").upper() == "DRAFT" and not pr.get("merged_at")))
+
+
 def _pr_label(pr: dict) -> str:
     from ..source_grounding import pr_number
 
@@ -302,7 +310,7 @@ async def _pr_gate(jira: JiraClient, key: str, issue_id: str | None,
     counted = _counted_prs(prs, key)
 
     for pr in counted:
-        if (source != PR_SOURCE_DEV_PANEL or classify_pr_state(pr) != PR_STATE_OPEN
+        if (source != PR_SOURCE_DEV_PANEL or not _open_or_draft(pr)
                 or not pr.get("url")):
             continue  # comment PRs were read from GitHub already
         github = github or GitHubClient()
@@ -313,11 +321,15 @@ async def _pr_gate(jira: JiraClient, key: str, issue_id: str | None,
             pr["merged_at"] = meta["merged_at"]
         elif (meta.get("state") or "").lower() == "closed":
             pr["status"] = "DECLINED"
+        elif (meta.get("state") or "").lower() == "open":
+            pr["status"] = "DRAFT" if meta.get("draft") else "OPEN"
 
     def skip(reason: str, detail: str | None) -> tuple[IntakeOutcome, str]:
         return IntakeOutcome(key, SKIPPED, reason, detail), source
 
-    states = {id(p): classify_pr_state(p) for p in counted}
+    # A draft is an open PR whose state was read (Jira's panel says DRAFT),
+    # never "could not be read".
+    states = {id(p): PR_STATE_OPEN if _open_or_draft(p) else classify_pr_state(p) for p in counted}
     live = [p for p in counted if states[id(p)] != PR_STATE_CLOSED_UNMERGED]
     open_ = [p for p in live if states[id(p)] == PR_STATE_OPEN]
     unknown = [p for p in live if states[id(p)] not in (PR_STATE_OPEN, PR_STATE_MERGED)]
