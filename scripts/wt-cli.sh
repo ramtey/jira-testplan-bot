@@ -16,6 +16,8 @@
 # resolve before running anything.
 #
 # ENV: WT_CLI_VENV  venv to use (default: $HOME/jira-testplan-bot/.venv)
+#      WT_CLI_ENV   .env to link into a worktree that has none
+#                   (default: $HOME/jira-testplan-bot/.env)
 # Exit: 2 usage/no venv · 3 the bot would import from outside this checkout ·
 #       otherwise the command's own exit code.
 set -euo pipefail
@@ -57,6 +59,14 @@ esac
 
 export PYTHONPATH="$WT:$WT/src"
 cd "$WT"
+
+# Settings read ".env" relative to cwd, and a worktree has none, so live reads
+# from a worktree silently ran with empty settings. Link the main checkout's
+# (gitignored) .env in; never overwrite a worktree's own.
+MAIN_ENV="${WT_CLI_ENV:-$HOME/jira-testplan-bot/.env}"
+if [[ ! -e "$WT/.env" && -f "$MAIN_ENV" && "$(cd "$(dirname "$MAIN_ENV")" && pwd -P)" != "$WT" ]]; then
+  ln -s "$MAIN_ENV" "$WT/.env"
+fi
 
 # The guard: find_spec imports only the (code-free) namespace package `src`,
 # never src.app or src.cli themselves, so nothing of the bot runs here.
