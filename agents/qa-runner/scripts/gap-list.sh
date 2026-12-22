@@ -74,7 +74,7 @@ else
     "run \(.run_id) · \(.ticket_key) · \(.status) · plan \(.plan_id) v\(.plan_version) · progress key \(.progress_key)",
     "covered \(.covered)/\(.total_cases); TEST \(.worker_case_ids | length); SKIP \(.blocked_case_ids | length)",
     "evidence_dir \(.evidence_dir // "none")",
-    (.gap[] | "  \(if .worker_can_try then "TEST" else "SKIP" end) [\(.id)] \(.title) — \(.code): \(if .needs_build then "needs a build containing \(.needs_build.fix_commits | map("\(.repo)@\(.commit[0:9])") | join(", ")) (mark-gap.sh --build <sha>)" elif .worker_can_try then .detail else .why_not end)")'
+    (.gap[] | "  \(if .worker_can_try then "TEST" else "SKIP" end) [\(.id)] \(.title) — \(.code): \(if .needs_build then "needs a build containing \(.needs_build.fix_commits | map("\(.repo)@\(.commit[0:9])") | join(", ")) (mark-gap.sh --build <sha>)" elif .worker_can_try then .detail else .why_not end)\(if .worker_can_try and .backend_check then " · needs a backend check (\(.backend_check.effect // "a server-side effect"); mark-gap.sh --backend-check)" else "" end)")'
 fi
 
 if [[ "$(printf '%s' "$BODY" | jq -r '.open')" != "true" ]]; then

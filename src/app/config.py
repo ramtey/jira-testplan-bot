@@ -469,7 +469,9 @@ class Settings(BaseSettings):
     # Grafana URL that server must point at (its X-Grafana-URL header). A server
     # pointing anywhere else is not handed to the runner, so a production
     # Grafana never is. Unset: no leg has log access, and a case whose Expected
-    # is a backend effect is recorded not_run backend_unchecked, never passed.
+    # is a backend effect is recorded not_run backend_unchecked, never passed
+    # by a leg (a gap worker may still pass it with a check it made itself:
+    # mark-gap.sh --backend-check, backend_check.worker_evidence).
     uat_backend_logs_mcp: str = ""
     uat_backend_logs_grafana_url: str = ""
     # Shared test logins runners must leave as found (n35, app/account_guard.py):

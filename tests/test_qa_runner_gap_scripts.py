@@ -52,6 +52,9 @@ _WB["gap"] = [{"id": "happy_path:0", "title": "Case hp0", "code": "wrong_build",
                "needs_build": {"fix_commits": [{"repo": "acme/app", "commit": "03e2983c0a58"}], "how": "x"}}]
 _WB["worker_case_ids"] = _WB["build_proof_case_ids"] = ["happy_path:0"]
 GETS["/tickets/SK-6/uat-gap"] = (200, _WB)
+_BK = _gap(key="SK-7")
+_BK["gap"][0]["backend_check"] = {"effect": "The order is saved.", "logql": "{cluster=\"integ-west\"} |= \"x\""}
+GETS["/tickets/SK-7/uat-gap"] = (200, _BK)
 POSTS: list[dict] = []
 
 
@@ -74,6 +77,9 @@ class _Stub(BaseHTTPRequestHandler):
         POSTS.append(body)
         if body["case_id"] == "happy_path:0":
             return self._send(409, {"detail": {"error": "case_covered", "message": "run 235 already has a pass"}})
+        if (body.get("backend_check") or {}).get("observed") == "ok":
+            return self._send(422, {"detail": {"error": "backend_check_evidence",
+                                               "message": "backend_check.observed 'ok' says nothing that was seen"}})
         if body.get("client_id") == "seen":
             return self._send(200, {"recorded": False, "duplicate": True, "result_id": 5})
         self._send(200, {"recorded": True, "duplicate": False, "result_id": 6})
@@ -201,3 +207,80 @@ def test_mark_gap_refuses_a_bad_build_before_sending(bot_url, args, said):
     r = _sh(bot_url, "mark-gap.sh", "--run", "235", "--case", "edge_cases:0", "--status", "passed",
             "--evidence", "assertion", "x", *args)
     assert r.returncode == 1 and said in r.stderr and POSTS == []
+
+
+# --- backend checks a worker made itself (n63, SK-3343) ---------------------------
+
+BK = ("--backend-check", "loki_log",
+      "--backend-query", '{cluster="integ-west", container="orders-api"} |= "order saved"',
+      "--backend-observed", "INFO order saved id=8812 status=201",
+      "--backend-observed-at", "2026-12-22T17:02:11Z")
+
+
+@needs_tools
+def test_gap_list_says_which_case_needs_a_backend_check(bot_url):
+    r = _sh(bot_url, "gap-list.sh", "SK-7")
+    assert r.returncode == 0, r.stderr
+    assert ("TEST [edge_cases:0] Case edge_cases:0 — permission_denied: simctl ui denied · needs a backend check "
+            "(The order is saved.; mark-gap.sh --backend-check)") in r.stdout
+    assert "backend check" not in _sh(bot_url, "gap-list.sh", "SK-1").stdout
+
+
+@needs_tools
+def test_mark_gap_sends_the_backend_check(bot_url):
+    POSTS.clear()
+    r = _sh(bot_url, "mark-gap.sh", "--run", "235", "--case", "edge_cases:0", "--status", "passed",
+            "--evidence", "screenshot", "/e/04.png", *BK)
+    assert r.returncode == 0, r.stderr
+    sent = POSTS[-1]
+    assert sent["backend_check"] == {"source": "loki_log",
+                                     "query": '{cluster="integ-west", container="orders-api"} |= "order saved"',
+                                     "observed": "INFO order saved id=8812 status=201",
+                                     "observed_at": "2026-12-22T17:02:11Z"}
+    assert sent["evidence"] == [{"kind": "screenshot", "ref": "/e/04.png"}]
+    # The check is part of the retry id: a different excerpt is a different result.
+    other = _sh(bot_url, "mark-gap.sh", "--run", "235", "--case", "edge_cases:0", "--status", "passed",
+                "--evidence", "screenshot", "/e/04.png", *BK[:-3], "INFO order saved id=8813 status=201",
+                *BK[-2:], "--dry-run")
+    assert json.loads(other.stdout)["client_id"] != sent["client_id"]
+
+
+@needs_tools
+def test_mark_gap_backend_check_alone_is_evidence_and_now_is_a_time(bot_url):
+    r = _sh(bot_url, "mark-gap.sh", "--run", "235", "--case", "edge_cases:0", "--status", "passed",
+            *BK[:-1], "now", "--dry-run")
+    assert r.returncode == 0, r.stderr
+    sent = json.loads(r.stdout)
+    assert sent["evidence"] == [] and sent["backend_check"]["observed_at"].endswith("Z")
+    assert sent["backend_check"]["observed_at"] != "now"
+
+
+@needs_tools
+def test_mark_gap_reports_a_refused_backend_check(bot_url):
+    r = _sh(bot_url, "mark-gap.sh", "--run", "235", "--case", "edge_cases:0", "--status", "passed",
+            *BK[:5], "ok", *BK[-2:])
+    assert r.returncode == 1
+    assert "REFUSED (422 backend_check_evidence): backend_check.observed 'ok' says nothing" in r.stderr
+
+
+@needs_tools
+@pytest.mark.parametrize("args,said", [
+    (("--status", "passed", "--backend-check", "grafana", *BK[2:]), "must be loki_log, http_response"),
+    (("--status", "passed", *BK[:2], *BK[4:]), "needs a non-empty --backend-query"),
+    (("--status", "passed", *BK[:4], "--backend-observed", "   ", *BK[-2:]), "needs a non-empty --backend-observed"),
+    (("--status", "passed", *BK[:6]), "needs a non-empty --backend-observed-at"),
+    (("--status", "passed", *BK[2:]), "must be loki_log"),
+    (("--status", "not_run", "--code", "backend_unchecked", "--detail", "x", *BK), "goes with a passed or failed"),
+])
+def test_mark_gap_refuses_an_incomplete_backend_check_before_sending(bot_url, args, said):
+    POSTS.clear()
+    r = _sh(bot_url, "mark-gap.sh", "--run", "235", "--case", "edge_cases:0", *args)
+    assert r.returncode == 1 and said in r.stderr and POSTS == []
+
+
+@needs_tools
+def test_mark_gap_help_documents_the_backend_check(bot_url):
+    r = _sh(bot_url, "mark-gap.sh", "--help")
+    for flag in ("--backend-check", "--backend-query", "--backend-observed", "--backend-observed-at",
+                 "loki_log, http_response, api_read or db_row", "--dry-run", "4 the bot could not be"):
+        assert flag in r.stderr

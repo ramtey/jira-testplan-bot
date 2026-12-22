@@ -418,3 +418,119 @@ def scrub_line(text: Any) -> str:
     s = _SECRET_KV.sub(lambda m: m.group(1) + "REDACTED", s)
     s = _LONG_SECRET.sub("REDACTED", s)
     return s if len(s) <= LINE_CHARS else s[:LINE_CHARS - 1] + "…"
+
+
+# --- a backend check a gap worker made by hand (n63) --------------------------------------------
+#
+# A hand qa-runner (mark-gap.sh, POST /uat-runs/{id}/gap/results) has no
+# record_backend_check: it reads the effect itself (a Loki line in Grafana, an
+# HTTP answer, a row) and sends what it saw. The server turns that into the
+# same evidence item record_backend_check gives (kind backend_check, outcome
+# confirmed, text), marked ``recorded_by: worker`` with the query and the
+# excerpt, so the gate, the reports and sign-off read it like a runner check.
+# Strict, because nothing re-runs it: every field is required and must say
+# something, and the time must fall inside the run.
+
+WORKER_SOURCES = ("loki_log", "http_response", "api_read", "db_row")
+WORKER_FIELDS = ("source", "query", "observed", "observed_at")
+WORKER_MIN_QUERY = 8
+WORKER_MIN_OBSERVED = 8
+WORKER_QUERY_CHARS = 500
+WORKER_FUTURE_SKEW = timedelta(minutes=5)
+# A check observed before the run existed is not a check of this run's build,
+# beyond a little slack for a worker who tested just as the run was made.
+WORKER_BEFORE_RUN = timedelta(hours=1)
+
+# Words that say "it worked" without saying what was seen. A field made only of
+# these ("ok", "Verified.", "looks good", "see above", "n/a") is refused.
+_FILLER = frozenset("""
+ok okay k verified verify checked check confirmed confirm passed pass passes passing done yes y true
+works worked working fine good great looks look looked lgtm correct correctly success successful
+succeeded as expected expectedly same see above below n a na none nothing null nil tbd todo it is was
+all everything the this that and x
+""".split()) | {"✓", "✅", "👍"}
+_WORD = re.compile(r"[a-z0-9✓✅👍]+", re.I)
+
+
+def _filler(text: str) -> bool:
+    words = _WORD.findall(text.lower())
+    return not words or all(w in _FILLER for w in words)
+
+
+def _worker_text(value: Any, field: str, min_chars: int) -> tuple[str | None, str | None]:
+    if value is None:
+        return None, f"backend_check.{field} is missing"
+    if not isinstance(value, str):
+        return None, f"backend_check.{field} must be text"
+    text = value.strip()
+    if not text:
+        return None, f"backend_check.{field} is empty"
+    if _filler(text):
+        return None, (f"backend_check.{field} {text[:40]!r} says nothing that was seen: give the "
+                      + ("query or endpoint you ran" if field == "query" else
+                         "excerpt you observed (status code, log line or row values)"))
+    if len(text) < min_chars:
+        return None, f"backend_check.{field} {text!r} is too short (at least {min_chars} characters)"
+    return text, None
+
+
+def _scrub(text: str) -> str:
+    try:
+        from ..uat_mcp.redact import redact_text
+    except ImportError:  # loaded as top-level `app` (PYTHONPATH=src)
+        from uat_mcp.redact import redact_text  # type: ignore[no-redef]
+    return scrub_line(redact_text(text))
+
+
+def worker_evidence(raw: Any, *, not_before: datetime | None = None,
+                    now: datetime | None = None) -> tuple[dict | None, str | None]:
+    """(evidence item, None) for a worker's backend check, or (None, why it is refused).
+
+    ``raw`` is ``{source, query, observed, observed_at}``. ``not_before`` is
+    when the run was made; an observation more than WORKER_BEFORE_RUN before
+    it, or in the future, is refused. Query and excerpt are scrubbed (emails,
+    credentials, JWTs, bearer tokens, signed URLs) before they are kept.
+    """
+    if not isinstance(raw, dict):
+        return None, "backend_check must be an object {source, query, observed, observed_at}"
+    missing = [f for f in WORKER_FIELDS if raw.get(f) is None]
+    if missing:
+        return None, f"backend_check.{missing[0]} is missing (needs {', '.join(WORKER_FIELDS)})"
+    source = str(raw.get("source") or "").strip().lower()
+    if source not in WORKER_SOURCES:
+        return None, (f"backend_check.source {str(raw.get('source'))[:40]!r} is not a known kind: "
+                      f"one of {', '.join(WORKER_SOURCES)}")
+    query, why = _worker_text(raw.get("query"), "query", WORKER_MIN_QUERY)
+    if why:
+        return None, why
+    observed, why = _worker_text(raw.get("observed"), "observed", WORKER_MIN_OBSERVED)
+    if why:
+        return None, why
+    if source == "loki_log" and not _SELECTOR.match(query):
+        return None, ("backend_check.query for loki_log must be the LogQL you ran, starting with its "
+                      "stream selector {…}")
+    if source in ("http_response", "api_read") and "/" not in query:
+        return None, (f"backend_check.query for {source} must name the endpoint you called "
+                      "(method and path, or the URL)")
+    if source == "db_row" and not re.search(r"\b(?:select|from|where|find|table|collection)\b", query, re.I):
+        return None, ("backend_check.query for db_row must be the read you ran (the SELECT / find, or the "
+                      "table or collection and the key you looked up)")
+    if PROD_WORD.search(query) and not NPE_WORD.search(query):
+        return None, "backend_check.query names production; worker backend checks are non-production only"
+    at = _parse_time(raw.get("observed_at")) if isinstance(raw.get("observed_at"), str) else None
+    if at is None:
+        return None, "backend_check.observed_at must be an RFC 3339 time (e.g. 2026-12-16T20:10:00Z)"
+    now = now or datetime.now(timezone.utc)
+    if at > now + WORKER_FUTURE_SKEW:
+        return None, f"backend_check.observed_at {raw['observed_at']} is in the future"
+    if not_before is not None:
+        nb = not_before if not_before.tzinfo else not_before.replace(tzinfo=timezone.utc)
+        if at < nb - WORKER_BEFORE_RUN:
+            return None, (f"backend_check.observed_at {raw['observed_at']} is before this run was made "
+                          f"({nb.isoformat(timespec='seconds')}): check the effect on the run's build")
+    query = _scrub(query)[:WORKER_QUERY_CHARS]
+    observed = _scrub(observed)
+    stamp = at.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    text = f"Backend confirmed by worker ({source}, {stamp}): {query} → {observed[:200]}"
+    return {"kind": EVIDENCE_KIND, "outcome": "confirmed", "recorded_by": "worker", "source": source,
+            "query": query, "observed": observed, "observed_at": stamp, "text": text}, None

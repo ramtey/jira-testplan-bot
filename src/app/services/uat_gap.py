@@ -34,8 +34,10 @@ from ..db.models.case_result import CaseResult
 from ..db.models.uat_run import UatRun
 from ..repositories import case_result_repository, uat_run_repository
 from .uat_runs import (
-    RunRefused, _record, _skips, check_backend_evidence, counts, latest_by_case, run_view, validate_result,
+    RunRefused, _record, _skips, case_backend_check, check_backend_evidence, counts, latest_by_case, run_view,
+    validate_result,
 )
+from .. import backend_check
 
 logger = logging.getLogger(__name__)
 
@@ -137,6 +139,9 @@ def _gap_entry(case: dict) -> dict | None:
         # Set for a waiting_for_build case with fix commits: a result carrying
         # tested_build is checked against these instead of refused (n61).
         "build_override": build_override,
+        # Set when the case's Expected is a backend effect: a pass needs a
+        # backend check (mark-gap.sh --backend-check, n63).
+        "backend_check": case.get("backend_check"),
         "case": case.get("case"),
     }
 
@@ -312,8 +317,17 @@ async def record_gap_result(db: AsyncIOMotorDatabase, run: UatRun, *, payload: d
         raise RunRefused("not_worker_fixable",
                          f"{case_id} is Not Run {entry['code']}: {entry['why_not']}{hint}",
                          worker_case_ids=current["worker_case_ids"])
+    payload = await _with_worker_backend_check(db, run, case_id, payload)
     status, evidence, not_run = validate_result(payload)
-    await check_backend_evidence(db, run, case_id, status, evidence)
+    try:
+        await check_backend_evidence(db, run, case_id, status, evidence)
+    except RunRefused as e:
+        if e.code == "backend_check":
+            e.message += (". A gap worker who saw the effect itself sends it as backend_check "
+                          "{source, query, observed, observed_at} (mark-gap.sh --backend-check "
+                          f"<{'|'.join(backend_check.WORKER_SOURCES)}> --backend-query … "
+                          "--backend-observed … --backend-observed-at <RFC 3339>)")
+        raise
     build_proof = None
     observed_build = payload.get("observed_build")
     if needs_build:
@@ -343,6 +357,41 @@ async def record_gap_result(db: AsyncIOMotorDatabase, run: UatRun, *, payload: d
         raise
     tally = await _refresh_counts(db, run)
     return {"recorded": True, "duplicate": False, "result_id": row.id, "counts": tally}
+
+
+async def _with_worker_backend_check(db, run: UatRun, case_id: str, payload: dict) -> dict:
+    """``payload`` with the worker's backend check as an evidence item (n63), or RunRefused.
+
+    A gap worker has no record_backend_check, so a bare ``backend_check``
+    evidence item from it has nothing behind it: refused. Its own check comes
+    in ``backend_check`` {source, query, observed, observed_at}, is held to
+    ``backend_check.worker_evidence`` and becomes the same item a runner check
+    gives, marked ``recorded_by: worker``. Sent for a case whose Expected is no
+    backend effect, it is refused (``backend_check_not_needed``): a wrong case
+    id is caught rather than recorded, and http / log evidence already carries
+    a backend read on any other case.
+    """
+    evidence = payload.get("evidence")
+    if isinstance(evidence, list) and backend_check.backend_items(evidence):
+        raise RunRefused("backend_check_evidence",
+                         "a gap result cannot carry a bare backend_check evidence item; send what you "
+                         "observed as backend_check {source, query, observed, observed_at} "
+                         "(mark-gap.sh --backend-check …)", status=422)
+    raw = payload.get("backend_check")
+    if raw is None:
+        return payload
+    if payload.get("status") not in ("passed", "failed"):
+        raise RunRefused("backend_check_evidence",
+                         "backend_check goes with a passed or failed result; a backend effect you could "
+                         f"not check is not_run {backend_check.NOT_RUN_CODE} with the reason", status=422)
+    if await case_backend_check(db, run, case_id) is None:
+        raise RunRefused("backend_check_not_needed",
+                         f"{case_id}'s Expected is not a backend effect, so it takes no backend_check: "
+                         "check the case id, or attach what you read as --evidence http|log", status=422)
+    item, why = backend_check.worker_evidence(raw, not_before=run.created_at)
+    if why:
+        raise RunRefused("backend_check_evidence", why, status=422)
+    return {**payload, "evidence": [*(evidence if isinstance(evidence, list) else []), item]}
 
 
 async def _require_build_proof(run: UatRun, case_id: str, entry: dict, payload: dict, *,

@@ -60,6 +60,9 @@ class GapResultRequest(RunnerResultRequest):
     # Proof for a wrong_build case: the build tested, {commit, source?, repo?}
     # or a list of them; the server checks it contains the fix (uat_gap).
     tested_build: dict[str, Any] | list[dict[str, Any]] | None = None
+    # A backend effect the worker checked itself (n63): {source, query,
+    # observed, observed_at}; uat_gap turns it into a backend_check item.
+    backend_check: dict[str, Any] | None = None
 
 
 class SignoffRequest(BaseModel):

@@ -398,3 +398,215 @@ async def test_the_run_view_carries_the_hint_and_the_service_enforces_it(db, mon
     ok = await uat_runs.record_result(db, run, leg="api", payload={
         "case_id": "happy_path:1", "status": "passed", "evidence": [SHOT]})
     assert ok["recorded"]
+
+
+# ------------------------------------------------------------ a gap worker's own backend check (n63)
+#
+# SK-3343: a hand qa-runner verified the backend effects itself (a Loki line,
+# an HTTP answer) but mark-gap.sh had no way to say so, and the gap route
+# refused every pass on those cases (backend_check, 422). Now the worker sends
+# {source, query, observed, observed_at}; the server holds it to strict rules
+# and records the same item a runner check gives, marked recorded_by: worker.
+
+RUN_MADE = NOW - timedelta(hours=2)
+WGOOD = {"source": "loki_log", "query": '{cluster="integ-west", container="orders-api"} |~ "POST [^ ]*/orders"',
+        "observed": "2026-12-16T20:10:03Z POST /orders 201 id=8812", "observed_at": _iso(NOW - timedelta(minutes=20))}
+
+
+def _worker(raw, **kw):
+    return bc.worker_evidence(raw, not_before=RUN_MADE, now=NOW, **kw)
+
+
+def test_a_worker_check_becomes_a_confirmed_item_marked_as_the_worker_s():
+    item, why = _worker(WGOOD)
+    assert why is None
+    assert item["kind"] == "backend_check" and item["outcome"] == "confirmed"
+    assert item["recorded_by"] == "worker" and item["source"] == "loki_log"
+    assert item["query"] == WGOOD["query"] and item["observed"] == WGOOD["observed"]
+    assert item["observed_at"] == "2026-12-16T20:10:00Z"
+    assert "Backend confirmed by worker (loki_log" in item["text"] and "201 id=8812" in item["text"]
+    assert bc.gate("passed", [item], HINT) is None, "the gate reads it like a runner check"
+
+
+@pytest.mark.parametrize("source,query", [
+    ("http_response", "POST https://orders-integ.example.com/orders"),
+    ("api_read", "GET /orders/8812"),
+    ("db_row", "SELECT status FROM orders WHERE id = 8812"),
+])
+def test_each_known_source_is_taken(source, query):
+    item, why = _worker(WGOOD | {"source": source, "query": query})
+    assert why is None and item["source"] == source
+
+
+@pytest.mark.parametrize("field", ["source", "query", "observed", "observed_at"])
+def test_a_missing_field_is_named(field):
+    raw = {k: v for k, v in WGOOD.items() if k != field}
+    item, why = _worker(raw)
+    assert item is None and f"backend_check.{field} is missing" in why
+
+
+@pytest.mark.parametrize("field,value,said", [
+    ("query", "", "backend_check.query is empty"),
+    ("query", "   \t ", "backend_check.query is empty"),
+    ("observed", "", "backend_check.observed is empty"),
+    ("observed", "  ", "backend_check.observed is empty"),
+    ("observed", 201, "backend_check.observed must be text"),
+    ("observed", "ok", "backend_check.observed 'ok' says nothing"),
+    ("observed", "Verified", "says nothing"),
+    ("observed", "CHECKED.", "says nothing"),
+    ("observed", "n/a", "says nothing"),
+    ("observed", "See above", "says nothing"),
+    ("observed", "passed", "says nothing"),
+    ("observed", "Looks good!", "says nothing"),
+    ("observed", "verified, looks good, all ok", "says nothing"),
+    ("observed", "✅", "says nothing"),
+    ("query", "LGTM", "backend_check.query 'LGTM' says nothing"),
+    ("observed", "201 id", "is too short"),
+    ("query", "{a=1}", "is too short"),
+    ("source", "grafana", "is not a known kind"),
+    ("source", "", "is not a known kind"),
+    ("query", "orders saved fine", "must be the LogQL you ran"),
+    ("observed_at", "yesterday", "must be an RFC 3339 time"),
+    ("observed_at", "", "must be an RFC 3339 time"),
+    ("observed_at", 1766000000, "must be an RFC 3339 time"),
+    ("observed_at", _iso(NOW + timedelta(hours=1)), "is in the future"),
+    ("observed_at", _iso(RUN_MADE - timedelta(days=2)), "is before this run was made"),
+])
+def test_empty_placeholder_or_malformed_fields_are_refused(field, value, said):
+    item, why = _worker(WGOOD | {field: value})
+    assert item is None and said in why and f"backend_check.{field}" in why
+
+
+@pytest.mark.parametrize("source,query,said", [
+    ("http_response", "the orders endpoint", "must name the endpoint"),
+    ("db_row", "the orders thing for 8812", "must be the read you ran"),
+    ("loki_log", '{cluster="prod-west", container="orders-api"} |= "saved" prod', "non-production only"),
+])
+def test_the_query_must_be_what_was_run_and_not_production(source, query, said):
+    item, why = _worker(WGOOD | {"source": source, "query": query})
+    assert item is None and said in why
+
+
+def test_not_an_object_is_refused():
+    assert "must be an object" in _worker("loki_log: saved")[1]
+
+
+def test_a_little_before_the_run_and_a_little_clock_skew_are_allowed():
+    assert _worker(WGOOD | {"observed_at": _iso(RUN_MADE - timedelta(minutes=30))})[1] is None
+    assert _worker(WGOOD | {"observed_at": _iso(NOW + timedelta(minutes=2))})[1] is None
+    # A run read back from Mongo has a naive created_at.
+    item, why = bc.worker_evidence(WGOOD, not_before=RUN_MADE.replace(tzinfo=None), now=NOW)
+    assert why is None
+
+
+def test_emails_and_tokens_never_reach_the_record():
+    jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4eHh4eHh4eCJ9.c2lnbmF0dXJlc2lnbmF0dXJl"
+    item, why = _worker(WGOOD | {
+        "source": "http_response",
+        "query": "GET https://orders-integ.example.com/orders/1?X-Amz-Signature=abcdef1234567890&a=1",
+        "observed": f"201 owner=jane.doe@skyslope.com Authorization: Bearer {jwt} password=hunter22"})
+    assert why is None
+    blob = json.dumps(item)
+    for secret in ("jane.doe", jwt, "hunter22", "abcdef1234567890"):
+        assert secret not in blob
+
+
+# ------------------------------------------------------------ the gap route takes it
+
+
+from tests.test_uat_runs import api  # noqa: E402,F401
+
+
+async def _saves_gap_run(db, monkeypatch):
+    """A run awaiting review whose backend case happy_path:0 was left uncovered."""
+    from src.app.repositories import uat_run_repository
+    run = await _saves_run(db, monkeypatch)
+    await uat_runs.record_result(db, run, leg="api", payload={
+        "case_id": "happy_path:0", "status": "not_run", "evidence": [_item("could_not_check")],
+        "not_run": {"code": "backend_unchecked", "detail": "no log server on this leg"}})
+    await uat_runs.record_result(db, run, leg="api", payload={
+        "case_id": "happy_path:1", "status": "not_run",
+        "not_run": {"code": "not_automatable", "detail": "needs a person"}})
+    await db["uat_runs"].update_one({"_id": run.id}, {"$set": {"status": "awaiting_review"}})
+    return await uat_run_repository.get(db, run.id)
+
+
+def _now_check(**kw):
+    return WGOOD | {"observed_at": _iso(datetime.now(timezone.utc) - timedelta(minutes=1))} | kw
+
+
+@pytest.mark.asyncio
+async def test_a_gap_worker_passes_a_backend_case_with_its_own_check(db, monkeypatch, api):
+    from src.app.repositories import uat_run_repository
+    from src.app.services import uat_gap
+    run = await _saves_gap_run(db, monkeypatch)
+    gap = {g["id"]: g for g in (await uat_gap.gap(db, run))["gap"]}
+    assert gap["happy_path:0"]["backend_check"]["effect"] and gap["happy_path:1"]["backend_check"] is None
+
+    async with api as c:
+        url = f"/uat-runs/{run.id}/gap/results"
+        # The screen alone: refused, and the message says how a worker sends a check.
+        r = await c.post(url, json={"case_id": "happy_path:0", "status": "passed", "evidence": [SHOT]})
+        assert r.status_code == 422 and r.json()["detail"]["error"] == "backend_check"
+        assert "mark-gap.sh --backend-check" in r.json()["detail"]["message"]
+        # A placeholder excerpt: refused, naming the field.
+        r = await c.post(url, json={"case_id": "happy_path:0", "status": "passed", "evidence": [SHOT],
+                                    "backend_check": _now_check(observed="looks good")})
+        assert r.status_code == 422 and r.json()["detail"]["error"] == "backend_check_evidence"
+        assert "backend_check.observed" in r.json()["detail"]["message"]
+        # A missing time: refused, naming the field.
+        r = await c.post(url, json={"case_id": "happy_path:0", "status": "passed", "evidence": [SHOT],
+                                    "backend_check": {k: v for k, v in WGOOD.items() if k != "observed_at"}})
+        assert r.status_code == 422 and "backend_check.observed_at is missing" in r.json()["detail"]["message"]
+        # A forged runner item: refused.
+        r = await c.post(url, json={"case_id": "happy_path:0", "status": "passed",
+                                    "evidence": [SHOT, _item("confirmed")]})
+        assert r.status_code == 422 and r.json()["detail"]["error"] == "backend_check_evidence"
+        # With a not_run: refused.
+        r = await c.post(url, json={"case_id": "happy_path:0", "status": "not_run", "backend_check": _now_check(),
+                                    "not_run": {"code": "backend_unchecked", "detail": "x"}})
+        assert r.status_code == 422 and r.json()["detail"]["error"] == "backend_check_evidence"
+        rows = await uat_run_repository.results_for_run(db, run.id)
+        assert not any(r.leg == "gap" for r in rows), "nothing refused was recorded"
+
+        # Valid: recorded, the check kept as evidence beside the screenshot.
+        r = await c.post(url, json={"case_id": "happy_path:0", "status": "passed", "evidence": [SHOT],
+                                    "backend_check": _now_check(), "worker": "W → QA · SK-1"})
+        assert r.status_code == 200 and r.json()["recorded"] is True, r.text
+    row = [r for r in await uat_run_repository.results_for_run(db, run.id) if r.leg == "gap"][-1]
+    assert row.status == "passed" and row.case_id == "happy_path:0"
+    items = bc.backend_items(row.evidence)
+    assert len(items) == 1 and items[0]["recorded_by"] == "worker" and items[0]["outcome"] == "confirmed"
+    assert items[0]["query"] == WGOOD["query"]
+
+
+@pytest.mark.asyncio
+async def test_the_check_alone_is_enough_evidence(db, monkeypatch):
+    from src.app.services import uat_gap
+    run = await _saves_gap_run(db, monkeypatch)
+    got = await uat_gap.record_gap_result(db, run, payload={
+        "case_id": "happy_path:0", "status": "passed", "evidence": [], "backend_check": _now_check()})
+    assert got["recorded"]
+
+
+@pytest.mark.asyncio
+async def test_a_case_with_no_backend_effect_is_unchanged_and_refuses_a_check(db, monkeypatch):
+    from src.app.services import uat_gap
+    run = await _saves_gap_run(db, monkeypatch)
+    with pytest.raises(RunRefused) as e:
+        await uat_gap.record_gap_result(db, run, payload={
+            "case_id": "happy_path:1", "status": "passed", "evidence": [SHOT], "backend_check": _now_check()})
+    assert e.value.code == "backend_check_not_needed" and e.value.status == 422
+    got = await uat_gap.record_gap_result(db, run, payload={
+        "case_id": "happy_path:1", "status": "passed", "evidence": [SHOT]})
+    assert got["recorded"]
+
+
+@pytest.mark.asyncio
+async def test_a_backend_case_still_takes_not_run_backend_unchecked(db, monkeypatch):
+    from src.app.services import uat_gap
+    run = await _saves_gap_run(db, monkeypatch)
+    got = await uat_gap.record_gap_result(db, run, payload={
+        "case_id": "happy_path:0", "status": "not_run", "evidence": [],
+        "not_run": {"code": "backend_unchecked", "detail": "no Grafana access from this machine"}})
+    assert got["recorded"]
