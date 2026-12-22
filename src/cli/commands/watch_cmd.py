@@ -353,6 +353,11 @@ def watch(
             # WATCH_GAP_READY_ENABLED; never writes Jira or Slack.
             for line in await queue_watcher.sweep_gap_ready(dry_run=dry_run):
                 print(line)
+            # p3: re-queue a sweep run that closed on a wrong build once the
+            # build landed (trigger auto_rebuild). On with UAT_AUTO_QUEUE
+            # unless UAT_AUTO_REBUILD_ENABLED=false; never writes Jira or Slack.
+            for line in await queue_watcher.sweep_auto_rebuild(dry_run=dry_run):
+                print(line)
             # A dry run shows what a sweep would do; it says nothing about
             # whether the launchd job is alive, so it leaves no heartbeat.
             if not dry_run:

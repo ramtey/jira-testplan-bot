@@ -714,6 +714,15 @@ async def queue_run(db: AsyncIOMotorDatabase, *, ticket_key: str, trigger: str =
     holder checks and publishes the run.
     """
     key = ticket_key.upper()
+    return await _with_queue_claim(db, key, lambda: _queue_run(
+        db, key, trigger=trigger, dry_run=dry_run, budget_usd=budget_usd,
+        ticket_status=ticket_status,
+    ))
+
+
+async def _with_queue_claim(db, key: str, work):
+    """Run ``work()`` holding the ticket's queue claim, or None when another
+    queue request holds it (it is checking and publishing a run)."""
     owner = uuid.uuid4().hex
     claims = db[QUEUE_CLAIMS]
     deadline = asyncio.get_running_loop().time() + QUEUE_WORK_TIMEOUT_SECONDS
@@ -724,10 +733,7 @@ async def queue_run(db: AsyncIOMotorDatabase, *, ticket_key: str, trigger: str =
     keep_lease = False
     try:
         async with asyncio.timeout_at(deadline):
-            return await _queue_run(
-                db, key, trigger=trigger, dry_run=dry_run, budget_usd=budget_usd,
-                ticket_status=ticket_status,
-            )
+            return await work()
     except (TimeoutError, asyncio.CancelledError):
         # Mongo may still be applying an in-flight insert.
         keep_lease = True
@@ -755,6 +761,41 @@ async def _queue_run(db, key, *, trigger, dry_run, budget_usd, ticket_status):
     )
 
 
+async def requeue_run(db: AsyncIOMotorDatabase, source: UatRun, *, trigger: str,
+                      ticket_status: str | None = None) -> UatRun | None:
+    """Queue a fresh run of `source`'s plan once its build landed (``auto_rebuild``).
+
+    ``queue_run`` keeps one run per plan version, so a run that closed on a
+    wrong build would never be repeated by the sweep; this is the one path
+    that repeats it, for the watcher's automatic re-run. Refuses
+    (``RunRefused``) when the plan that is live now is not the run's (the
+    sweep queues a new version itself), when a newer run of the ticket exists,
+    or when a run is active. None when another queue request holds the claim.
+    The new run records ``requeued_from`` and supersedes `source`.
+    """
+    key = source.ticket_key.upper()
+
+    async def work():
+        found = await _live_run_plan(db, key)
+        if found is None:
+            await _refuse_without_live_plan(db, key)
+        run_row, plan = found[:2]
+        if plan.id != source.plan_id:
+            raise RunRefused("plan_changed", f"{key}'s live plan is {plan.id} v{plan.version}, not run "
+                             f"{source.id}'s plan {source.plan_id}; the sweep queues the new version")
+        newer = await db[UatRun.__collection__].find_one(
+            {"_id": {"$gt": source.id}, "$or": [{"ticket_key": key}, {"covered_keys": key}]}, {"_id": 1})
+        if newer is not None:
+            raise RunRefused("newer_run", f"run {newer['_id']} is newer than run {source.id} for {key}",
+                             run_id=newer["_id"])
+        return await _create(db, key, run_row, plan, trigger=trigger, dry_run=source.dry_run,
+                             budget_usd=source.budget_usd, status="queued",
+                             ticket_status=ticket_status, test_env=source.test_env,
+                             requeued_from=source.id)
+
+    return await _with_queue_claim(db, key, work)
+
+
 def evidence_folder_name(ticket_key: str) -> str:
     """The ticket's folder under the evidence root: ``SK-2867`` -> ``sk2867``.
 
@@ -768,9 +809,11 @@ def evidence_folder_name(ticket_key: str) -> str:
 
 
 async def _create(db, key, run_row, plan, *, trigger, dry_run, budget_usd, status,
-                  ticket_status=None, test_env: str | None = None) -> UatRun:
+                  ticket_status=None, test_env: str | None = None,
+                  requeued_from: int | None = None) -> UatRun:
     run = UatRun(
         ticket_key=key, plan_id=plan.id, plan_version=plan.version, test_env=test_env,
+        requeued_from=requeued_from,
         progress_key=progress_key_service.build_progress_key(list(run_row.ticket_keys or []), plan.body),
         trigger=trigger, dry_run=dry_run, budget_usd=budget_usd, status=status,
         covered_keys=(

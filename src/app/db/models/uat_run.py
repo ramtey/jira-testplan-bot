@@ -61,6 +61,9 @@ class UatRun(DocumentBase):
     covered_keys: list[str] = Field(default_factory=list)
     issue_type: str | None = None
     trigger: str = "command"
+    # The run this one repeats, when the watcher re-queued it after a wrong
+    # build landed (trigger "auto_rebuild", services/auto_rebuild.py).
+    requeued_from: int | None = None
     status: UatRunStatus = "running"
     status_reason: str | None = None
     status_detail: str | None = None

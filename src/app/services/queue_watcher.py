@@ -1583,6 +1583,20 @@ async def sweep_gap_ready(*, dry_run: bool = False) -> list[str]:
         return [f"gap-ready sweep raised {type(e).__name__}: {e}"[:300]]
 
 
+async def sweep_auto_rebuild(*, dry_run: bool = False) -> list[str]:
+    """p3: re-queue a sweep run that closed on a wrong build once the build
+    landed (``auto_rebuild.sweep``). A watcher ``--dry-run`` checks and writes
+    nothing. Returns log lines; never raises."""
+    from ..db.mongo import get_db
+    from . import auto_rebuild
+
+    try:
+        return (await auto_rebuild.sweep(get_db(), dry_run=dry_run)).log_lines()
+    except Exception as e:  # noqa: BLE001 — never costs the plan sweep anything
+        logger.exception("watcher: auto-rebuild sweep raised")
+        return [f"auto-rebuild sweep raised {type(e).__name__}: {e}"[:300]]
+
+
 async def watch(
     *,
     projects: list[str] | None = None,
@@ -1628,6 +1642,8 @@ async def watch(
         for line in await sweep_swarm(dry_run=dry_run):
             logger.warning("watcher: %s", line)
         for line in await sweep_gap_ready(dry_run=dry_run):
+            logger.warning("watcher: %s", line)
+        for line in await sweep_auto_rebuild(dry_run=dry_run):
             logger.warning("watcher: %s", line)
         # A sweep that raised is not a heartbeat: leaving it out lets the
         # header say the watcher stopped working, which it has.

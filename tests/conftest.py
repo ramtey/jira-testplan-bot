@@ -465,3 +465,16 @@ def no_backend_logs_mcp(monkeypatch: pytest.MonkeyPatch):
         if mod is not None and hasattr(mod, "settings"):
             monkeypatch.setattr(mod.settings, "uat_backend_logs_mcp", "", raising=False)
             monkeypatch.setattr(mod.settings, "uat_backend_logs_grafana_url", "", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def no_auto_rebuild_unless_asked(monkeypatch: pytest.MonkeyPatch):
+    """Keep the watcher's automatic re-run on build (p3) off.
+
+    It is on by default with UAT_AUTO_QUEUE, which a developer's .env may set;
+    a watcher test would then read real runs, Jira and GitHub. Its own tests
+    turn it on and stub every read.
+    """
+    from src.app.config import settings
+
+    monkeypatch.setattr(settings, "uat_auto_rebuild_enabled", False)

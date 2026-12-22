@@ -514,6 +514,20 @@ class Settings(BaseSettings):
     uat_build_recheck_min: int = 30
     uat_build_alert_hours: int = 4
     uat_build_wait_hours: int = 24
+    # Automatic re-run on build (p3, services/auto_rebuild.py): a sweep run
+    # that closed with cases Not Run on a wrong build (wrong_build, or still
+    # waiting_for_build after UAT_BUILD_WAIT_HOURS) is re-queued by the
+    # watcher, trigger "auto_rebuild", once the build check reads "included"
+    # for every such case, while the ticket is still in testing and no newer
+    # run exists. Needs UAT_AUTO_QUEUE too. Set false to turn it off.
+    uat_auto_rebuild_enabled: bool = True
+    # At most this many automatic re-runs per ticket.
+    uat_auto_rebuild_max_per_ticket: int = 2
+    # One run's build is re-checked at most this often (the watcher sweeps
+    # every 300 s, so 5 means every sweep).
+    uat_auto_rebuild_recheck_min: int = 5
+    # Runs that closed longer ago than this are left alone.
+    uat_auto_rebuild_max_age_hours: int = 72
     # Where an approved run's walkthrough video goes (src/app/services/uat_video.py).
     # "jira" attaches the shrunk video to the ticket and works anywhere.
     # "drive_folder" copies it into UAT_VIDEO_DRIVE_DIR, a folder Google Drive
