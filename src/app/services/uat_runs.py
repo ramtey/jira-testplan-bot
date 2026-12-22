@@ -279,6 +279,8 @@ def _build_status(target: dict, prs: list[dict], test_env: str | None = None) ->
         envs = ", ".join(sorted(str(e) for e in have))
         return {**out, "detail": f"{repo} has no deploy-state source for {setting} "
                                  f"(has: {envs}); the UI gate is the only check"}
+    if gate is not None and not gate:
+        return _no_own_change(out, target, chosen)
     if len(chosen) > 1 and not wanted:
         envs = ", ".join(sorted(str(d.get("env")) for d in chosen))
         return {**out, "status": "unverifiable", "source": "deploy_state",
@@ -289,7 +291,7 @@ def _build_status(target: dict, prs: list[dict], test_env: str | None = None) ->
     out.update(source="deploy_state", env=d.get("env"), deployed_commit=d.get("deployed_commit"))
     if d.get("error") or d.get("included") is None:
         return {**out, "status": "unverifiable",
-                "detail": d.get("error") or d.get("detail") or "comparison failed"}
+                "detail": d.get("error") or d.get("detail") or _NOTHING_COMPARED}
     if d.get("included"):
         # A cherry-picked fix says how it was found.
         return {**out, "status": "included", "detail": d.get("detail")}
@@ -297,6 +299,65 @@ def _build_status(target: dict, prs: list[dict], test_env: str | None = None) ->
     return {**out, "status": "not_included",
             "detail": f"{d.get('env')} runs {d.get('tag') or d.get('deployed_commit')}, "
                       f"which does not contain {(out['merge_commit'] or '')[:7]}{why}"}
+
+
+#: The fallback when a copy's answer is unknown and no reason was recorded.
+#: Every compare that runs and cannot decide records its own detail, so this
+#: only means no PR of this ticket was compared. It used to read "comparison
+#: failed" (p3), naming a GitHub call that never happened.
+_NOTHING_COMPARED = "no PR of this ticket was compared with this build"
+
+
+def _no_own_change(out: dict, target: dict, chosen: list[dict]) -> dict:
+    """Every PR linked in this repo is another ticket's (``build_targets.gate_prs``
+    sets them all aside), so no commit of this ticket's change exists and
+    nothing was compared. The cases run, and the runner's UI gate is the only
+    check, as with no deploy source. The sign-off check says the same
+    (``deploy_check``: "no linked PR is this ticket's change").
+
+    p3 (2026-12-22): seven skyslope-mcp verification tickets whose work merged
+    under SK-3021 / SK-2963 (SK-3479 run 284 among them) reached the
+    "comparison failed" fallback, a compare that never ran, and 61 cases were
+    held as blocked_environment. What the same deploy read says about the other
+    ticket's PRs is added as a note. It never decides this ticket's build.
+    """
+    from ..build_targets import foreign_title_keys
+
+    g = target.get("gate") or {}
+    aside = [p for p in g.get("set_aside") or [] if p]
+    keys = g.get("keys") or []
+    owners = sorted({k for p in aside for k in foreign_title_keys(p.get("title"), keys)})
+    whose = f"{'/'.join(owners)}'s" if owners else "another ticket's"
+    this = "/".join(keys) or "this ticket"
+    copies = [d for d in chosen if d.get("ships") is not False] or chosen
+    where = ", ".join(f"{d.get('env')} ({d.get('tag') or d.get('deployed_commit') or 'unread'})"
+                      for d in copies)
+    nums = ", ".join(f"#{p.get('number')}" for p in aside)
+    detail = (f"no PR linked in {out['repo']} is {this}'s change"
+              + (f" ({nums}: {whose})" if nums else "")
+              + f", so there is no commit of it to compare with {where}; "
+                "the cases run and the runner's UI gate is the only check")
+    notes = []
+    for d in copies:
+        if d.get("error"):
+            notes.append(f"{d.get('env')} could not be read: {d['error']}")
+            continue
+        seen = d.get("set_aside_prs") or []
+        has = [f"#{p['number']}" for p in seen if p.get("included") is True]
+        lacks = [f"#{p['number']}" for p in seen if p.get("included") is False]
+        unread = [f"#{p['number']}" + (f" ({p['detail']})" if p.get("detail") else "")
+                  for p in seen if p.get("included") is None]
+        parts = ([f"contains {', '.join(has)}"] if has else []) + \
+                ([f"does not contain {', '.join(lacks)}"] if lacks else []) + \
+                ([f"could not tell for {', '.join(unread)}"] if unread else [])
+        if parts:
+            notes.append(f"{d.get('env')} {'; '.join(parts)}")
+    if notes:
+        detail += f". For reference only, {whose} PRs: " + "; ".join(notes)
+    out.update(source="no_ticket_commit", env=", ".join(str(d.get("env")) for d in copies),
+               deployed_commit=", ".join(sorted({str(d.get("deployed_commit")) for d in copies
+                                                 if d.get("deployed_commit")})) or None)
+    return {**out, "status": "unverified", "detail": detail}
 
 
 def _env_base(label: str | None) -> str:
@@ -321,7 +382,7 @@ def _build_from_copies(out: dict, chosen: list[dict]) -> dict:
         return {**out, "status": "not_included",
                 "detail": f"{where}, which does not contain {(out['merge_commit'] or '')[:7]}"}
     if unknown:
-        why = "; ".join(f"{d.get('env')}: {d.get('error') or d.get('detail') or 'comparison failed'}"
+        why = "; ".join(f"{d.get('env')}: {d.get('error') or d.get('detail') or _NOTHING_COMPARED}"
                         for d in unknown)
         return {**out, "status": "unverifiable", "detail": why}
     notes = "; ".join(d["detail"] for d in copies if d.get("detail"))

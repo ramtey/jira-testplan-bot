@@ -852,6 +852,7 @@ def build_targets(pull_requests: list[dict] | None, repo_evidence: list[dict] | 
         e = evidence.get(repo) or {}
         gate, set_aside, verified = gate_prs(prs)
         gate_ids = {_pr_id(p) for p in gate}
+        aside_ids = {_pr_id(p) for p in set_aside}
         commit = merge_commit_for(gate) or e.get("ref")
         merged = sorted((p for p in gate if (p.get("status") or "").upper() == "MERGED"
                          and p.get("merge_commit_sha")), key=lambda p: p.get("merged_at") or "")
@@ -900,7 +901,13 @@ def build_targets(pull_requests: list[dict] | None, repo_evidence: list[dict] | 
                            "signals": d.get("signals") or [],
                            "service": d.get("service"), "kind": d.get("kind"),
                            "context": d.get("context"), "dockerfile": d.get("dockerfile"),
-                           "ships": d.get("ships")})
+                           "ships": d.get("ships"),
+                           # What the same read said about the set-aside PRs
+                           # (another ticket's). Only ever a note: it never
+                           # decides this ticket's build (SK-3479, p3).
+                           "set_aside_prs": [{"number": p.get("number"), "included": p.get("included"),
+                                              "detail": p.get("detail") or None}
+                                             for p in d.get("prs") or [] if _pr_id(p) in aside_ids]})
         targets.append({"repo": repo, "commit": commit, "platform": platform, "changed": changed,
                         "app": e.get("app_version"), "deploy": deploy,
                         "capabilities": e.get("capabilities"),

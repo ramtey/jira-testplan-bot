@@ -139,7 +139,8 @@ def _where(copies: list[dict], family: str) -> str:
 def _unknown_reason(copies: list[dict]) -> str:
     reasons = []
     for d in copies:
-        why = d.get("error") or d.get("detail") or "the GitHub comparison failed"
+        # Every compare that runs records its own detail; none means none ran.
+        why = d.get("error") or d.get("detail") or "no PR of this ticket was compared with this build"
         if why not in reasons:
             reasons.append(why)
     return "; ".join(reasons)
