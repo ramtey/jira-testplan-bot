@@ -569,6 +569,50 @@ def test_live_run_refuses_without_protected_accounts(live, tmp_path):
     assert sent == []
 
 
+def test_live_run_refuses_a_mismatched_slot_naming_it(live, monkeypatch):
+    """A and B stored as the same account (authz-setup token only warns):
+    --go refuses before any request, naming both slots."""
+    base, sent, go, _ = live
+    monkeypatch.setattr(ac, "read_keychain", lambda svc, run=None: TOKEN_A)
+    r = CliRunner().invoke(app, base + ["--go", go, "--heads-up-sent"])
+    assert r.exit_code == 2, r.output
+    assert "slot tpb-authz:account-a (one account A) and slot tpb-authz:account-b" in r.output
+    assert "same account" in r.output and TOKEN_A not in r.output
+    assert sent == []
+
+
+def test_live_run_refuses_an_unknown_identity_naming_the_slot(live, monkeypatch, tmp_path):
+    """A protected account with no identities (stored with a warning): --go
+    refuses before any request, naming the slot it checked."""
+    base, sent, go, _ = live
+    loose = tmp_path / "loose.json"
+    loose.write_text(json.dumps({"accounts": PROTECTED + [{"alias": "ALPHA", "fields": []}]}))
+    base = base[:-1] + [str(loose)]
+    r = CliRunner().invoke(app, base + ["--go", go, "--heads-up-sent"])
+    assert r.exit_code == 2, r.output
+    assert "REFUSED: slot tpb-authz:account-a (one account A): protected account(s) ALPHA list no identities" \
+        in r.output
+    assert sent == []
+    # a token with no identity claim at all
+    monkeypatch.setattr(ac, "read_keychain",
+                        lambda svc, run=None: jwt(name="display only") if svc.endswith("-b") else TOKEN_A)
+    r = CliRunner().invoke(app, base[:-1] + [str(tmp_path / "protected.json"), "--go", go, "--heads-up-sent"])
+    assert r.exit_code == 2 and "slot tpb-authz:account-b (one account B)" in r.output
+    assert "no identity claim" in r.output and sent == []
+
+
+def test_check_token_lenient_mode_warns_but_still_refuses_protected():
+    loose = PROTECTED + [{"alias": "ALPHA", "fields": []}]
+    facts = ac.check_token(TOKEN_A, which="A", issuers=[ISSUER], protected=loose, strict=False)
+    assert len(facts["warnings"]) == 1 and "ALPHA list no identities" in facts["warnings"][0]
+    assert ac.check_token(TOKEN_A, which="A", issuers=[ISSUER], protected=PROTECTED)["warnings"] == []
+    with pytest.raises(ac.Refused, match="protected shared account shared-agent"):
+        ac.check_token(jwt(email="shared-agent@corp.test"), which="A", issuers=[ISSUER], protected=loose,
+                       strict=False)
+    with pytest.raises(ac.Refused, match="no protected accounts"):
+        ac.check_token(TOKEN_A, which="A", issuers=[ISSUER], protected=[], strict=False)
+
+
 # --- recording on a run --------------------------------------------------------------------------
 
 

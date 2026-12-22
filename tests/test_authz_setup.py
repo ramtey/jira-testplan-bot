@@ -147,18 +147,21 @@ def test_preflight_lists_every_gap_with_its_fix(files):
     items = setup.preflight(t, str(p), run=mac, load_protected=lambda _: json.loads(p.read_text())["accounts"])
     gaps = [i for i in items if i.status == "gap"]
     fixes = [i.fix for i in gaps]
+    warns = [i for i in items if i.status == "warn"]
     # objects grouped by product + placeholder: one id, one command
     assert "testplan authz-setup object one-read,one-pdf <id>" in fixes
     assert "testplan authz-setup object two-read <id>" in fixes
     # every Keychain item, by name, with the right --product flag
     assert "testplan authz-setup token --account a --from-clipboard" in fixes
     assert "testplan authz-setup token --account b --product two --from-clipboard" in fixes
-    assert "testplan authz-setup identity shared-broker <login email>" in fixes
-    assert len(gaps) == 2 + 4 + 1
+    # a protected account with no identities warns (--go refuses), not a gap
+    assert [w.fix for w in warns] == ["testplan authz-setup identity shared-broker <login email>"]
+    assert "--go refuses until listed" in warns[0].what
+    assert len(gaps) == 2 + 4
     assert any("go token: none until" in i.what for i in items)
     # Keychain read by name only: never -w, never a write
     assert all("-w" not in c and c[1] == "find-generic-password" for c, _ in mac.calls)
-    assert "\n".join(setup.render(items)).endswith("7 gap(s); nothing can run until 0")
+    assert "\n".join(setup.render(items)).endswith("6 gap(s); nothing can run until 0")
 
 
 def test_preflight_ready_prints_todays_go_token(files):
@@ -184,7 +187,15 @@ def test_preflight_check_tokens_decodes_locally_and_never_prints(files):
     # same account under A and B
     same = dict(ALL_TOKENS, **{"tpb-authz:account-b": TOKEN_A})
     items = setup.preflight(t, str(p), run=FakeMac(same), check_tokens=True, load_protected=prot)
-    assert any("one: tokens A and B are the same account" in i.what for i in items)
+    assert any(i.status == "warn" and "one: tokens A and B are the same account" in i.what for i in items)
+    assert not [i for i in items if i.status == "gap"]
+    assert "1 identity warning(s): --dry-run works, but --go refuses" in setup.render(items)[-1]
+    # an unknown identity (a protected account lists none) warns per slot
+    loose = lambda _: PROTECTED + [{"alias": "ALPHA", "fields": []}]  # noqa: E731
+    items = setup.preflight(t, str(p), run=FakeMac(ALL_TOKENS), check_tokens=True, load_protected=loose)
+    slot_warns = [i.what for i in items if i.status == "warn" and i.what.startswith("slot ")]
+    assert any(w.startswith("slot tpb-authz:account-a (one account A): identity unconfirmed") for w in slot_warns)
+    assert not [i for i in items if i.status == "gap"] and "one tokens A #" not in "\n".join(setup.render(items))
     # expired, and a protected shared login
     bad = dict(ALL_TOKENS, **{"tpb-authz:account-a": jwt(sub="x", exp=int(time.time()) - 10),
                              "tpb-authz:account-b": jwt(sub="y", email="qa.shared@corp.test")})
@@ -309,12 +320,38 @@ def test_store_token_refuses(files, token, why):
         assert token not in str(e.value)
 
 
-def test_store_token_refuses_the_other_accounts_identity(files):
+def test_store_token_warns_on_the_other_accounts_identity(files):
+    """Mismatch (same account as the other letter): stored with a warning;
+    authz-check --go refuses the pair (test_authz_check)."""
     t, _ = files
     mac = FakeMac({"tpb-authz:account-b": TOKEN_A})
-    with pytest.raises(ac.Refused, match="same account as the one stored for B"):
-        setup.store_token(ac.load_targets(t), which="a", product=None, token=TOKEN_A, protected=PROTECTED, run=mac)
-    assert "tpb-authz:account-a" not in mac.items
+    facts = setup.store_token(ac.load_targets(t), which="a", product=None, token=TOKEN_A, protected=PROTECTED,
+                              run=mac)
+    assert mac.items["tpb-authz:account-a"] == TOKEN_A
+    assert len(facts["warnings"]) == 1 and "same account as the one stored for B" in facts["warnings"][0]
+
+
+def test_store_token_unknown_identity_is_stored_with_a_warning(files):
+    """A protected account with no identities (ALPHA on 2026-12-21) used to
+    block every token; now the token is stored and the gap is a warning."""
+    t, _ = files
+    loose = PROTECTED + [{"alias": "ALPHA", "fields": []}]
+    mac = FakeMac()
+    facts = setup.store_token(ac.load_targets(t), which="a", product=None, token=TOKEN_A, protected=loose, run=mac)
+    assert mac.items["tpb-authz:account-a"] == TOKEN_A
+    assert any("ALPHA list no identities" in w for w in facts["warnings"])
+    assert TOKEN_A not in json.dumps(facts)
+    # no identity claim at all: stored, warned
+    anon = jwt(name="display only")
+    facts = setup.store_token(ac.load_targets(t), which="b", product=None, token=anon, protected=PROTECTED,
+                              run=mac)
+    assert mac.items["tpb-authz:account-b"] == anon and "no identity claim" in facts["warnings"][0]
+    # a protected login is still refused, even with an unknown account listed
+    with pytest.raises(ac.Refused, match="protected shared account shared-agent"):
+        setup.store_token(ac.load_targets(t), which="a", product=None, token=jwt(email="qa.shared@corp.test"),
+                          protected=loose, run=FakeMac())
+    with pytest.raises(ac.Refused, match="no protected accounts"):
+        setup.store_token(ac.load_targets(t), which="a", product=None, token=TOKEN_A, protected=[], run=FakeMac())
 
 
 def test_store_token_refuses_bad_account_unknown_product_and_unread_service(files):
@@ -358,6 +395,119 @@ def test_token_cli_from_stdin_and_clipboard_never_prints(files, monkeypatch):
     assert TOKEN_B not in r.output
     r = CliRunner().invoke(app, base + ["--account", "a"], input="garbage\n")
     assert r.exit_code == 2 and "REFUSED: that is not a JWT" in r.output
+
+
+def test_token_cli_unknown_identity_stores_with_warning(files, monkeypatch, capsys):
+    t, _ = files
+    mac = FakeMac()
+    monkeypatch.setattr(subprocess, "run", mac)
+    monkeypatch.setattr(setup, "_load_protected", lambda path: PROTECTED + [{"alias": "ALPHA", "fields": []}])
+    r = CliRunner().invoke(app, ["authz-setup", "token", "--targets-file", str(t), "--account", "a"],
+                           input=TOKEN_A + "\n")
+    assert r.exit_code == 0, r.output
+    assert mac.items["tpb-authz:account-a"] == TOKEN_A
+    assert "Stored account A under tpb-authz:account-a" in r.output
+    assert "WARNING: protected account(s) ALPHA list no identities" in r.output
+    assert "WARNING: authz-check --go will refuse slot tpb-authz:account-a until this is fixed." in r.output
+    assert TOKEN_A not in r.output + "".join(capsys.readouterr())
+
+
+def _token_file(tmp_path, text, mode=0o600, name="tok.txt"):
+    f = tmp_path / name
+    f.write_text(text)
+    os.chmod(f, mode)
+    return f
+
+
+def test_read_token_file(tmp_path):
+    good = _token_file(tmp_path, f"  {TOKEN_A}\r\n\n")
+    assert setup.read_token_file(good) == TOKEN_A
+    assert setup.read_token_file(_token_file(tmp_path, TOKEN_A, 0o400, "ro.txt")) == TOKEN_A
+    cases = [(_token_file(tmp_path, TOKEN_A, 0o644, "loose.txt"), "mode 644"),
+             (_token_file(tmp_path, TOKEN_A, 0o640, "group.txt"), "mode 640"),
+             (tmp_path / "missing.txt", "no token file"),
+             (_token_file(tmp_path, "x" * (setup.MAX_TOKEN_FILE_BYTES + 1), 0o600, "big.txt"), "one token")]
+    link = tmp_path / "link.txt"
+    link.symlink_to(good)
+    cases.append((link, "not a regular file"))
+    for path, why in cases:
+        with pytest.raises(ac.Refused, match=why) as e:
+            setup.read_token_file(path)
+        assert TOKEN_A not in str(e.value)
+
+
+def test_read_token_file_refuses_another_owner(tmp_path, monkeypatch):
+    good = _token_file(tmp_path, TOKEN_A)
+    monkeypatch.setattr(setup.os, "getuid", lambda: os.stat(good).st_uid + 1)
+    with pytest.raises(ac.Refused, match="not owned by you"):
+        setup.read_token_file(good)
+
+
+def test_token_cli_from_file(files, monkeypatch, tmp_path, capsys):
+    t, _ = files
+    mac = FakeMac()
+    monkeypatch.setattr(subprocess, "run", mac)
+    monkeypatch.setattr(setup, "_load_protected", lambda path: PROTECTED)
+    base = ["authz-setup", "token", "--targets-file", str(t)]
+    out = []
+
+    # good file, kept without --delete
+    f = _token_file(tmp_path, TOKEN_A + "\n", name="a.txt")
+    r = CliRunner().invoke(app, base + ["--account", "a", "--from-file", str(f)])
+    out.append(r.output)
+    assert r.exit_code == 0, r.output
+    assert mac.items["tpb-authz:account-a"] == TOKEN_A and f.exists()
+    assert not any(TOKEN_A in " ".join(c) for c, _ in mac.calls)  # stdin to security -i, never argv
+
+    # --delete removes it after a successful store
+    f = _token_file(tmp_path, f"Bearer {TOKEN_B}", name="b.txt")
+    shredded = []
+    real = setup.shred_file
+    monkeypatch.setattr(setup, "shred_file", lambda path: (shredded.append(path.read_bytes()), real(path)))
+    r = CliRunner().invoke(app, base + ["--account", "b", "--from-file", str(f), "--delete"])
+    out.append(r.output)
+    assert r.exit_code == 0, r.output
+    assert mac.items["tpb-authz:account-b"] == TOKEN_B
+    assert not f.exists() and "Token file overwritten and removed" in r.output
+    assert shredded and TOKEN_B.encode() in shredded[0]
+
+    # wrong mode: refused, nothing stored, file kept even with --delete
+    mac.items.clear()
+    f = _token_file(tmp_path, TOKEN_A, 0o644, name="loose.txt")
+    r = CliRunner().invoke(app, base + ["--account", "a", "--from-file", str(f), "--delete"])
+    out.append(r.output)
+    assert r.exit_code == 2 and "REFUSED:" in r.output and "chmod 600" in r.output
+    assert f.exists() and "Token file kept" in r.output and not mac.items
+
+    # missing file
+    r = CliRunner().invoke(app, base + ["--account", "a", "--from-file", str(tmp_path / "nope.txt")])
+    out.append(r.output)
+    assert r.exit_code == 2 and "no token file at" in r.output
+
+    # a refused token (protected login) keeps the file
+    f = _token_file(tmp_path, jwt(email="qa.shared@corp.test"), name="shared.txt")
+    r = CliRunner().invoke(app, base + ["--account", "a", "--from-file", str(f), "--delete"])
+    out.append(r.output)
+    assert r.exit_code == 2 and "protected shared account" in r.output and f.exists()
+
+    # flag combinations
+    r = CliRunner().invoke(app, base + ["--account", "a", "--delete"], input=TOKEN_A)
+    assert r.exit_code == 2 and "--delete only works with --from-file" in r.output
+    r = CliRunner().invoke(app, base + ["--account", "a", "--from-file", str(f), "--from-clipboard"])
+    assert r.exit_code == 2 and "one of --from-file and --from-clipboard" in r.output
+
+    printed = "".join(out) + "".join(capsys.readouterr())
+    for tok in (TOKEN_A, TOKEN_B, TOKEN_A.split(".")[1], TOKEN_B.split(".")[1]):
+        assert tok not in printed
+
+
+def test_shred_file_overwrites_then_unlinks(tmp_path, monkeypatch):
+    f = _token_file(tmp_path, TOKEN_A)
+    seen = []
+    real_unlink = os.unlink
+    monkeypatch.setattr(setup.os, "unlink", lambda p: (seen.append(open(p, "rb").read()), real_unlink(p)))
+    setup.shred_file(f)
+    assert not f.exists() and seen == [b"\0" * len(TOKEN_A)]
 
 
 # --- object ids --------------------------------------------------------------------------------

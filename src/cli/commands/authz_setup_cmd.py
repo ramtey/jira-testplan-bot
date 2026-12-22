@@ -1,8 +1,8 @@
 """authz-setup: fill in what ``testplan authz-check --preflight`` says is missing.
 
 Local only: the login Keychain, the targets file and the protected-accounts
-file. Nothing here touches the network. Tokens are read from the clipboard,
-stdin or a hidden prompt, never argv, and are never printed.
+file. Nothing here touches the network. Tokens are read from a private file,
+the clipboard, stdin or a hidden prompt, never argv, and are never printed.
 """
 
 from __future__ import annotations
@@ -38,25 +38,42 @@ def _protected_path(explicit: Optional[str]) -> Path:
 @authz_setup_app.command("token")
 def token_cmd(
     account: Annotated[str, typer.Option("--account", help="a (the reader in another brokerage) or b (owns the objects).")],
-    product: Annotated[Optional[str], typer.Option("--product", help="Only for a product with its own Keychain names in the targets file.")] = None,
+    product: Annotated[Optional[str], typer.Option("--product", help="Only for a product with its own Keychain names in the targets file (e.g. pilot, digisign).")] = None,
     from_clipboard: Annotated[bool, typer.Option("--from-clipboard", help="Read the token from the clipboard, then empty the clipboard.")] = False,
+    from_file: Annotated[Optional[str], typer.Option("--from-file", help="Read the token from this file: a regular file you own, mode 600 (or 400). Whitespace is stripped.")] = None,
+    delete: Annotated[bool, typer.Option("--delete", help="With --from-file: overwrite and remove the file once the token is stored. A refused token leaves the file in place.")] = False,
     targets_file: TargetsOpt = None,
     protected_accounts_file: ProtectedOpt = None,
 ):
     """
     Store account A's or B's access token in the Keychain, after the same local
-    checks a run makes (a JWT from a listed non-prod issuer, unexpired, not a
-    protected shared login, not the other account). The token comes from the
-    clipboard, stdin or a hidden prompt; it is never an argument and never printed.
+    checks a run makes. The token comes from a private file, the clipboard,
+    stdin or a hidden prompt; it is never an argument and never printed.
+
+    Refused: a token that is not a JWT, from a prod or unlisted issuer, expiring
+    within 5 minutes, or belonging to a protected shared login.
+
+    Stored with a WARNING: a token whose identity cannot be confirmed (a
+    protected account lists no identities yet, or the token has no identity
+    claim) or that is the same account as the other letter's slot.
+    `testplan authz-check --go` refuses that slot, before any request, until
+    the warning is fixed; --preflight --check-tokens lists it.
 
     Examples:
         testplan authz-setup token --account a --from-clipboard
+        testplan authz-setup token --account a --product pilot --from-file ~/Downloads/pilot-a.txt --delete
         pbpaste | testplan authz-setup token --account b --product product-two
     """
+    if from_file and from_clipboard:
+        _fail(ac.Refused("use one of --from-file and --from-clipboard"))
+    if delete and not from_file:
+        _fail(ac.Refused("--delete only works with --from-file"))
     try:
         config = ac.load_targets(ac.targets_path(targets_file))
         protected = setup._load_protected(protected_accounts_file)
-        if from_clipboard:
+        if from_file:
+            token = setup.read_token_file(Path(from_file))
+        elif from_clipboard:
             token = setup.read_clipboard()
         elif not sys.stdin.isatty():
             token = sys.stdin.read()
@@ -64,12 +81,24 @@ def token_cmd(
             token = typer.prompt(f"Paste account {account.upper()}'s access token (hidden)", hide_input=True)
         facts = setup.store_token(config, which=account, product=product, token=token, protected=protected)
     except ac.Refused as e:
+        if from_file and delete:
+            typer.echo(f"Token file kept: {Path(from_file).expanduser()} (nothing stored).")
         _fail(e)
     token = ""
     typer.echo(f"Stored account {account.upper()} under {facts['service']} (used by {', '.join(facts['products'])}): "
                f"issuer {facts['issuer_host']}, expires in {facts['minutes_left']} min, identity #{facts['identity']}.")
+    for w in facts.get("warnings") or []:
+        typer.echo(f"WARNING: {ac.scrub(w)}")
+    if facts.get("warnings"):
+        typer.echo(f"WARNING: authz-check --go will refuse slot {facts['service']} until this is fixed.")
     if from_clipboard:
         typer.echo("Clipboard emptied.")
+    if from_file and delete:
+        try:
+            setup.shred_file(Path(from_file))
+        except ac.Refused as e:
+            _fail(e)
+        typer.echo(f"Token file overwritten and removed: {Path(from_file).expanduser()}")
 
 
 @authz_setup_app.command("object")

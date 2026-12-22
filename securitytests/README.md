@@ -43,18 +43,34 @@ testplan authz-setup identity <alias> <login>    # identities for each protected
 testplan authz-setup object <route>[,<route>] <id>   # an object account B owns, per route
 testplan authz-setup token --account a --from-clipboard   # then b; add --product P where the file
                                                           # gives P its own Keychain names
+testplan authz-setup token --account a --product pilot --from-file ~/tok.txt --delete   # or from a 600 file
 testplan authz-check --preflight --check-tokens  # decodes stored tokens locally: issuer, expiry, A != B
 testplan authz-check --dry-run --sample-report   # every request, the go token, and what a run records
 ```
 
 - `--preflight` checks Keychain items by name only (no value is read) unless
-  `--check-tokens` is given; it exits 0 only with no gaps.
-- `authz-setup token` reads the token from the clipboard (then empties it),
-  stdin or a hidden prompt, never argv. It runs the same checks a live run
-  does (listed non-prod issuer, unexpired, not a protected login, not the other
-  account) and writes through `security -i` on stdin. `security -i` splits
-  lines at 4 KiB and echoes the rest, so tokens over 3500 chars are refused
-  before anything is sent to it; the stored value is confirmed by hash.
+  `--check-tokens` is given; it exits 0 only with no gaps. Identity warnings
+  (`[WRN]`) do not fail it: they are listed, and the last line says `--go`
+  refuses until they are fixed.
+- `authz-setup token` reads the token from `--from-file <path>`, the clipboard
+  (then empties it), stdin or a hidden prompt, never argv, and never prints it.
+  `--from-file` takes only a regular file you own with mode 600 (or 400), no
+  link, at most 16 KiB, and strips whitespace; `--delete` then overwrites the
+  file with zeros and removes it, but only after the token is stored (a refused
+  token leaves the file). Writes go through `security -i` on stdin. `security -i`
+  splits lines at 4 KiB and echoes the rest, so tokens over 3500 chars are
+  refused before anything is sent to it; the stored value is confirmed by hash.
+- What `authz-setup token` knows is wrong is refused: not a JWT, a prod or
+  unlisted issuer, expiring within 5 minutes, a protected shared login, or no
+  protected-accounts file at all. What it cannot confirm is stored with a
+  `WARNING`: a protected account lists no identities yet (so the token cannot
+  be matched against it), the token has no identity claim, or it is the same
+  account as the other letter's slot.
+- `authz-check --go` checks every slot strictly before any request: an unknown
+  or mismatched identity refuses the run with a message naming the slot
+  (`slot tpb-authz:account-a (one account A): ...`). `--dry-run` reads no
+  Keychain item, so it does not decode identities; it points at
+  `--preflight --check-tokens`, which reports them as warnings.
 - `authz-setup object` changes only that route's `b_object_id` line (comments
   and layout kept), checks the result parses to exactly that change, and keeps
   a timestamped 0600 backup. A route may set `object_id_pattern` (a regex the

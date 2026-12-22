@@ -457,22 +457,33 @@ def protected_names(account: dict) -> set[str]:
     return names
 
 
-def check_not_protected(claims: dict, accounts: list[dict], which: str) -> None:
+def check_not_protected(claims: dict, accounts: list[dict], which: str, *, strict: bool = True) -> list[str]:
+    """Refuse a token that belongs to a protected shared account (always), or
+    when the protected-accounts file is missing (always).
+
+    What cannot be confirmed (a protected account lists no identities, or the
+    token carries no identity claim) is refused when ``strict`` (a run), and
+    returned as warnings otherwise (storing a token: ``authz-check --go``
+    re-checks strictly before any request)."""
     if not accounts:
         raise Refused("no protected accounts are configured (n35 protected-accounts file), so the shared-account "
                       "guard cannot run; refusing")
-    unmatched = [str(a.get("alias")) for a in accounts if not [i for i in a.get("identities") or [] if str(i).strip()]]
-    if unmatched:
-        raise Refused(f"protected account(s) {', '.join(unmatched)} list no identities (login email or Okta sub) "
-                      "in the protected-accounts file, so a token cannot be matched against them; add them")
     ids = identity_values(claims)
-    if not ids:
-        raise Refused(f"account {which}'s token carries no identity claim, so it cannot be checked against the "
-                      "protected accounts")
     for a in accounts:
         if ids & protected_names(a):
             raise Refused(f"account {which}'s token belongs to protected shared account {a.get('alias')}; "
                           "use the dedicated security-pair accounts")
+    unknown: list[str] = []
+    unmatched = [str(a.get("alias")) for a in accounts if not [i for i in a.get("identities") or [] if str(i).strip()]]
+    if unmatched:
+        unknown.append(f"protected account(s) {', '.join(unmatched)} list no identities (login email or Okta sub) "
+                       "in the protected-accounts file, so a token cannot be matched against them; add them")
+    if not ids:
+        unknown.append(f"account {which}'s token carries no identity claim, so it cannot be checked against the "
+                       "protected accounts")
+    if unknown and strict:
+        raise Refused(unknown[0])
+    return unknown
 
 
 def identity_fingerprint(claims: dict) -> str:
@@ -480,9 +491,10 @@ def identity_fingerprint(claims: dict) -> str:
 
 
 def check_token(token: str, *, which: str, issuers: list[str], protected: list[dict],
-                now: Optional[float] = None) -> dict:
+                now: Optional[float] = None, strict: bool = True) -> dict:
     """Refuse a token we cannot confirm is a live, non-prod, non-shared one.
-    Returns safe facts (issuer host, minutes left, identity fingerprint)."""
+    Returns safe facts (issuer host, minutes left, identity fingerprint, and
+    ``warnings``: what could not be confirmed, only when not ``strict``)."""
     claims = jwt_claims(token)
     if claims is None:
         raise Refused(f"account {which}'s token is not a JWT, so its issuer and owner cannot be checked")
@@ -504,8 +516,9 @@ def check_token(token: str, *, which: str, issuers: list[str], protected: list[d
     left = exp - (now if now is not None else time.time())
     if left < MIN_TOKEN_LEFT_S:
         raise Refused(f"account {which}'s token expires in {max(0, int(left // 60))} min; refresh it")
-    check_not_protected(claims, protected, which)
-    return {"issuer_host": host_of(iss), "minutes_left": int(left // 60), "identity": identity_fingerprint(claims)}
+    warnings = check_not_protected(claims, protected, which, strict=strict)
+    return {"issuer_host": host_of(iss), "minutes_left": int(left // 60), "identity": identity_fingerprint(claims),
+            "warnings": warnings}
 
 
 def local_token(which: str, now: Optional[float] = None) -> str:
@@ -535,10 +548,19 @@ def resolve_tokens(config: dict, plan: Plan, protected: list[dict], *, run: Opti
                     cache[svc] = read_keychain(svc, run)
                 pair[k] = cache[svc]
             issuers = list((config["products"][product] or {}).get("token_issuers") or [])
-        facts = {k: check_token(pair[k], which=k.upper(), issuers=issuers, protected=protected, now=now)
-                 for k in ("a", "b")}
+        # Every slot is checked strictly here, before any request: a token
+        # stored with an identity warning (authz-setup token) stops the run.
+        slots = ({k: f"{product} account {k.upper()} (local mock)" for k in ("a", "b")} if plan.local else
+                 {k: f"slot {svc} ({product} account {k.upper()})" for k, svc in services.items()})
+        facts = {}
+        for k in ("a", "b"):
+            try:
+                facts[k] = check_token(pair[k], which=k.upper(), issuers=issuers, protected=protected, now=now)
+            except Refused as e:
+                raise Refused(f"{slots[k]}: {e}") from None
         if pair["a"] == pair["b"] or facts["a"]["identity"] == facts["b"]["identity"]:
-            raise Refused(f"{product}: accounts A and B are the same account; the pair needs two accounts")
+            raise Refused(f"{slots['a']} and {slots['b']} hold the same account; the pair needs two accounts "
+                          "(re-store one with testplan authz-setup token)")
         tokens[product] = pair
         for k in ("a", "b"):
             f = facts[k]
@@ -877,6 +899,8 @@ def dry_run_lines(config: dict, plan: Plan, today: str, stop: Path) -> list[str]
             svc = keychain_services(config, product)
             issuers = ", ".join(host_of(i) or i for i in (config["products"][product] or {}).get("token_issuers") or [])
             lines.append(f"  tokens ({product}): Keychain {svc['a']} (A), {svc['b']} (B); issuers: {issuers or 'NONE'}")
+        lines.append("  token identities: not read here (no Keychain read); --preflight --check-tokens warns on an "
+                     "unknown identity or A = B, and --go refuses that slot before any request")
         if plan.missing_objects:
             lines.append(f"  approval: none yet; {len(plan.missing_objects)} route(s) need an object id first "
                          "(testplan authz-check --preflight lists the fixes)")

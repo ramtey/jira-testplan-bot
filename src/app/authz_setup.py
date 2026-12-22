@@ -12,7 +12,12 @@ login Keychain only.
   stdin, never argv, after the same local checks a run makes. ``security -i``
   splits input lines at 4 KiB and echoes the overflow as an "unknown command",
   so a longer token is refused before anything is sent to it, and its output
-  is captured, never shown.
+  is captured, never shown. What it knows is wrong (prod or unlisted issuer,
+  expiring, a protected shared login) is refused; what it cannot confirm (an
+  unknown identity, or the same account as the other letter's slot) is stored
+  with warnings, and ``authz-check --go`` refuses that slot until it is fixed.
+* :func:`read_token_file` / :func:`shred_file` take a token from a private
+  file (``--from-file``, ``--delete``).
 * :func:`set_object_id` writes one route's ``b_object_id`` into the targets
   file in place (comments and layout kept), with a backup and a re-check.
 * :func:`add_identity` adds a login identity to one protected account in the
@@ -51,7 +56,7 @@ _IDENTITY = re.compile(r"^[A-Za-z0-9._%+@-]{2,200}$")
 
 @dataclass
 class Item:
-    status: str  # ok | gap | info
+    status: str  # ok | gap | warn | info
     what: str
     fix: str = ""
 
@@ -169,8 +174,12 @@ def preflight(targets: Path, protected_path: Optional[str], *, run: Optional[Run
             items.append(Item("ok" if not empty else "info",
                               f"protected accounts: {len(protected) - len(empty)} of {len(protected)} list "
                               "login identities"))
+            # A warning, not a gap: tokens can still be stored and planned,
+            # but no token's identity is confirmed until these are listed,
+            # so --go refuses.
             for alias in empty:
-                items.append(Item("gap", f"  {alias}: no identities (login email or Okta sub)",
+                items.append(Item("warn", f"  {alias}: no identities (login email or Okta sub); --go refuses "
+                                          "until listed",
                                   f"testplan authz-setup identity {alias} <login email>"))
 
     # 6. tokens, decoded locally (opt-in)
@@ -219,19 +228,24 @@ def _check_tokens(config: dict, plan: ac.Plan, protected: list[dict], present: d
         issuers = list((config["products"][product] or {}).get("token_issuers") or [])
         facts = {}
         for k, svc in services.items():
+            fix = (f"testplan authz-setup token --account {k} --from-clipboard"
+                   + ("" if _shared_service(config, svc) else f" --product {product}"))
             try:
                 tok = ac.read_keychain(svc, run)
                 facts[k] = ac.check_token(tok, which=k.upper(), issuers=issuers, protected=protected,
-                                          now=now.timestamp())
+                                          now=now.timestamp(), strict=False)
             except ac.Refused as e:
-                items.append(Item("gap", f"{product} token {k.upper()}: {e}",
-                                  f"testplan authz-setup token --account {k} --from-clipboard"
-                                  + ("" if _shared_service(config, svc) else f" --product {product}")))
+                items.append(Item("gap", f"{product} token {k.upper()}: {e}", fix))
+                continue
+            for w in facts[k]["warnings"]:
+                items.append(Item("warn", f"slot {svc} ({product} account {k.upper()}): identity unconfirmed: {w}; "
+                                          "--go refuses this slot", ""))
         if len(facts) == 2:
             if facts["a"]["identity"] == facts["b"]["identity"]:
-                items.append(Item("gap", f"{product}: tokens A and B are the same account",
+                items.append(Item("warn", f"{product}: tokens A and B are the same account "
+                                          f"({services['a']}, {services['b']}); --go refuses",
                                   "store account A's token under A and account B's under B"))
-            else:
+            elif not (facts["a"]["warnings"] or facts["b"]["warnings"]):  # warned above otherwise
                 left = min(f["minutes_left"] for f in facts.values())
                 items.append(Item("ok", f"{product} tokens A #{facts['a']['identity']} and B "
                                         f"#{facts['b']['identity']}: issuer ok, not protected, {left} min left"))
@@ -239,14 +253,21 @@ def _check_tokens(config: dict, plan: ac.Plan, protected: list[dict], present: d
 
 
 def render(items: list[Item]) -> list[str]:
-    mark = {"ok": "ok ", "gap": "GAP", "info": " - "}
+    mark = {"ok": "ok ", "gap": "GAP", "warn": "WRN", "info": " - "}
     out = []
     for it in items:
         out.append(f"[{mark[it.status]}] {it.what}")
         if it.fix:
             out.append(f"        fix: {it.fix}")
     gaps = sum(1 for it in items if it.status == "gap")
-    out.append(f"{gaps} gap(s); " + ("ready for --dry-run and Ram's go" if not gaps else "nothing can run until 0"))
+    warns = sum(1 for it in items if it.status == "warn")
+    if gaps:
+        tail = "nothing can run until 0"
+    elif warns:
+        tail = (f"{warns} identity warning(s): --dry-run works, but --go refuses until they are fixed")
+    else:
+        tail = "ready for --dry-run and Ram's go"
+    out.append(f"{gaps} gap(s); {tail}")
     return out
 
 
@@ -288,7 +309,12 @@ def store_token(config: dict, *, which: str, product: Optional[str], token: str,
         per = sorted(p for p, v in (config.get("products") or {}).items() if (v or {}).get("keychain"))
         raise ac.Refused(f"no product reads {service}; pass --product ({', '.join(per) or 'see the targets file'})")
     issuers = sorted({str(i) for p in users for i in (config["products"][p] or {}).get("token_issuers") or []})
-    facts = ac.check_token(token, which=which.upper(), issuers=issuers, protected=protected, now=now)
+    # Refuses what is known to be wrong (prod or unlisted issuer, expiring,
+    # a protected shared login); what cannot be confirmed comes back as
+    # warnings and is stored: authz-check --go re-checks strictly.
+    facts = ac.check_token(token, which=which.upper(), issuers=issuers, protected=protected, now=now,
+                           strict=False)
+    warnings = list(facts.pop("warnings", []))
 
     other = "b" if which == "a" else "a"
     other_svc = (ac.keychain_services(config, users[0]) or {}).get(other)
@@ -298,8 +324,8 @@ def store_token(config: dict, *, which: str, product: Optional[str], token: str,
         except ac.Refused:
             other_claims = {}
         if other_claims and ac.identity_fingerprint(other_claims) == facts["identity"]:
-            raise ac.Refused(f"this token is the same account as the one stored for {other.upper()} "
-                             f"({other_svc}); A and B must be different accounts")
+            warnings.append(f"this token is the same account as the one stored for {other.upper()} "
+                            f"({other_svc}); A and B must be different accounts")
 
     try:
         r = run(["security", "-i"], input=_security_line(service, token), capture_output=True, text=True,
@@ -311,7 +337,61 @@ def store_token(config: dict, *, which: str, product: Optional[str], token: str,
     stored = ac.read_keychain(service, run)
     if hashlib.sha256(stored.encode()).digest() != hashlib.sha256(token.encode()).digest():
         raise ac.Refused(f"{service} was written but reads back different; run it again")
-    return {"service": service, "products": users, **facts}
+    return {"service": service, "products": users, **facts, "warnings": warnings}
+
+
+# A token file is a JWT on one line; anything far bigger is not one.
+MAX_TOKEN_FILE_BYTES = 16 * 1024
+
+
+def read_token_file(path: Path) -> str:
+    """The token in ``path``, whitespace stripped. Refuses a file that is not
+    a regular file you own and only you can read (mode 600 or 400), a link,
+    or one too big to hold a token. Never includes the contents in a message."""
+    path = Path(path).expanduser()
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        raise ac.Refused(f"no token file at {path}")
+    except OSError as e:
+        raise ac.Refused(f"cannot read the token file {path} ({e.__class__.__name__})")
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise ac.Refused(f"{path} is not a regular file (links are refused)")
+    if st.st_uid != os.getuid():
+        raise ac.Refused(f"{path} is not owned by you; refusing to read a token from it")
+    mode = stat.S_IMODE(st.st_mode)
+    if mode & 0o077:
+        raise ac.Refused(f"{path} is mode {mode:o}; a token file must be readable by you only "
+                         f"(chmod 600 {path})")
+    if st.st_size > MAX_TOKEN_FILE_BYTES:
+        raise ac.Refused(f"{path} is {st.st_size} bytes; a token file holds one token")
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as f:
+            data = f.read(MAX_TOKEN_FILE_BYTES + 1)
+    except OSError as e:
+        raise ac.Refused(f"cannot read the token file {path} ({e.__class__.__name__})")
+    try:
+        return data.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        raise ac.Refused(f"{path} is not text; a token file holds one token")
+
+
+def shred_file(path: Path) -> None:
+    """Overwrite ``path`` with zeros, flush it to disk, then unlink it (what
+    ``rm -P`` did). Raises Refused when it cannot."""
+    path = Path(path).expanduser()
+    try:
+        size = os.lstat(path).st_size
+        fd = os.open(path, os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            os.write(fd, b"\0" * size)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.unlink(path)
+    except OSError as e:
+        raise ac.Refused(f"stored, but could not delete {path} ({e.__class__.__name__}); remove it: rm -P {path}")
 
 
 def read_clipboard(run: Optional[Runner] = None, clear: bool = True) -> str:
