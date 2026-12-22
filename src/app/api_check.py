@@ -3,8 +3,9 @@
 Read-only and "must be refused" checks against a partner-facing HTTP API,
 sent **from inside a signed-in browser page** so no token ever leaves it:
 the executor (``agents/qa-runner/scripts/api-check.cjs``) signs each account
-in with the API's own browser sign-in (OAuth authorization code + PKCE, read
-from the API's published spec), keeps the token in that page's memory, runs
+in with the API's own browser sign-in (OAuth authorization code + PKCE; the
+public client comes from the published spec, else the Scalar config on the
+docs page, else ``signin.oauth`` in the targets file), keeps the token in that page's memory, runs
 ``fetch`` there, and hands back only the status, the API's error code and a
 short body hash. Nothing writes a token to disk, a log or this process.
 
@@ -584,12 +585,46 @@ def stop_file(config: dict) -> Path:
     return ac.stop_file(config)
 
 
+_OAUTH_KEYS = ("client_id", "authorization_url", "token_url", "redirect_uri")
+
+
+def local_oauth(config: dict) -> Optional[dict]:
+    """``signin.oauth``: the last-resort public sign-in client (no secret), used
+    only when neither the spec nor the docs page's Scalar config names one."""
+    raw = (config.get("signin") or {}).get("oauth")
+    if raw in (None, {}):
+        return None
+    if not isinstance(raw, dict):
+        raise Refused("signin.oauth must be a mapping")
+    missing = [k for k in _OAUTH_KEYS if not str(raw.get(k) or "").strip()]
+    if missing:
+        raise Refused(f"signin.oauth is missing {', '.join(missing)}")
+    if "client_secret" in raw:
+        raise Refused("signin.oauth must not hold a client secret (public PKCE clients only)")
+    for k in ("authorization_url", "token_url", "redirect_uri"):
+        u = urllib.parse.urlsplit(str(raw[k]))
+        if u.scheme != "https" or not u.hostname or "prod" in u.hostname.lower():
+            raise Refused(f"signin.oauth.{k} must be an https URL on a non-production host")
+    out = {k: str(raw[k]).strip() for k in _OAUTH_KEYS}
+    out["scopes"] = [str(x) for x in raw.get("scopes") or []]
+    return out
+
+
+def signin_sources_text(config: dict) -> str:
+    signin = config.get("signin") or {}
+    local = local_oauth(config)
+    return (f"client from the spec's oauth2 flow ({signin.get('spec_url') or '/docs/openapi.json'}), else the Scalar "
+            f"config on {signin.get('docs_url') or '/docs'}, else signin.oauth "
+            + (f"(set: client {local['client_id']} at {urllib.parse.urlsplit(local['authorization_url']).hostname})"
+               if local else "(not set)"))
+
+
 def dry_run_lines(config: dict, plan: Plan, today: str, stop: Path, routes: Optional[dict]) -> list[str]:
     signin = config.get("signin") or {}
     lines = [f"api-check plan for {plan.title}: {len(plan.requests)} requests, NOTHING SENT",
              f"  signed-in page: {plan.page_url} (accounts: {', '.join(plan.accounts) or 'none'}; "
              f"tokens stay in that page's memory)",
-             f"  sign-in: OAuth code + PKCE from {signin.get('spec_url') or '/docs/openapi.json'}; scopes "
+             f"  sign-in: OAuth code + PKCE; {signin_sources_text(config)}; looked up at run time; scopes "
              f"{' '.join(signin.get('scopes') or []) or '(spec defaults)'}"
              + (f"; narrow token: {' '.join(signin['narrow_scopes'])}" if signin.get("narrow_scopes") else ""),
              f"  hosts: {', '.join(plan.hosts)}; no redirects followed; no retries; no request bodies",
@@ -634,6 +669,8 @@ def executor_payload(config: dict, plan: Plan, stop: Path) -> dict:
         "product": plan.product, "page_url": plan.page_url, "origin": origin_of(plan.page_url),
         "allowed_hosts": sorted(ac.allowed_hosts(config)), "idp_hosts": [str(h) for h in signin.get("idp_hosts") or []],
         "spec_url": signin.get("spec_url") or "/docs/openapi.json",
+        "docs_url": signin.get("docs_url") or "/docs",
+        "oauth_fallback": local_oauth(config),
         "scopes": [str(s) for s in signin.get("scopes") or []],
         "narrow_scopes": [str(s) for s in signin.get("narrow_scopes") or []],
         "send_guard_extra": [str(p) for p in config.get("send_guard_extra") or []],
@@ -681,12 +718,22 @@ def playwright_found(env: dict, run: Optional[Runner] = None, node: str = "node"
     return r.returncode == 0
 
 
+class ExecutorStopped(Refused):
+    """The executor stopped part-way (or before the first check). ``results``
+    holds what it reported before it stopped, for the refused-run record."""
+
+    def __init__(self, message: str, results: Optional[list[dict]] = None):
+        super().__init__(message)
+        self.results = list(results or [])
+
+
 def run_executor(payload: dict, logins: dict[str, dict[str, str]], *, run: Optional[Runner] = None,
                  node: str = "node", executor: Path = EXECUTOR, timeout_s: int = 900,
-                 blocked: Optional[list[str]] = None) -> list[dict]:
+                 blocked: Optional[list[str]] = None, notes: Optional[list[str]] = None) -> list[dict]:
     """Run the in-page executor. Passwords go over stdin only; its stdout is
-    one JSON line per request plus a final summary line. Raises Refused when it
-    could not run at all. ``blocked`` collects what its network guard aborted."""
+    one JSON line per request plus a final summary line. Raises ExecutorStopped
+    (a Refused) when it could not run or stopped. ``blocked`` collects what its
+    network guard aborted; ``notes`` where the sign-in client came from."""
     run = run or subprocess.run
     stdin = json.dumps({**payload, "logins": logins})
     secrets = [v.get("password", "") for v in logins.values()]
@@ -694,7 +741,7 @@ def run_executor(payload: dict, logins: dict[str, dict[str, str]], *, run: Optio
         r = run([node, str(executor)], input=stdin, capture_output=True, text=True, timeout=timeout_s,
                 env=runner_env())
     except (OSError, subprocess.TimeoutExpired) as e:
-        raise Refused(f"the in-page executor could not run ({e.__class__.__name__})")
+        raise ExecutorStopped(f"the in-page executor could not run ({e.__class__.__name__})")
     results: list[dict] = []
     for line in (r.stdout or "").splitlines():
         try:
@@ -705,11 +752,14 @@ def run_executor(payload: dict, logins: dict[str, dict[str, str]], *, run: Optio
             results.append(scrub(item, secrets))
         elif isinstance(item, dict) and item.get("blocked") and blocked is not None:
             blocked.append(scrub(str(item["blocked"]), secrets))
+        elif isinstance(item, dict) and item.get("signin_source") and notes is not None:
+            notes.append(f"sign-in client from {scrub(str(item['signin_source']), secrets)}"
+                         f" (identity provider {scrub(str(item.get('idp_host') or '?'), secrets)})")
         elif isinstance(item, dict) and item.get("fatal"):
-            raise Refused(f"the in-page executor stopped: {scrub(item['fatal'], secrets)}")
+            raise ExecutorStopped(f"the in-page executor stopped: {scrub(item['fatal'], secrets)}", results)
     if r.returncode not in (0, 3) and not results:
         tail = scrub((r.stderr or "").strip().splitlines()[-1:] or [""], secrets)[0]
-        raise Refused(f"the in-page executor failed (exit {r.returncode}): {tail[:300]}")
+        raise ExecutorStopped(f"the in-page executor failed (exit {r.returncode}): {tail[:300]}")
     return results
 
 
@@ -772,11 +822,33 @@ def summarize(plan: Plan, verdicts: list[dict], *, started: datetime, ended: dat
             "preflight": preflight, "checks": verdicts}
 
 
+_SENT_KEYS = ("id", "status", "code", "body_sha", "ms", "error", "refused", "stopped")
+
+
+def refused_summary(plan: Optional[Plan], reason: str, *, config: Optional[dict], started: datetime, ended: datetime,
+                    approval: Optional[str], preflight: list[str], results: Optional[list[dict]] = None) -> dict:
+    """The record of a live run that a guardrail or the executor stopped before
+    or during the checks: why, what was sent so far (status, error code, body
+    hash only) and the go token it ran with."""
+    sent = [{k: r[k] for k in _SENT_KEYS if r.get(k) is not None} for r in results or []]
+    checks = judge(plan, results or []) if plan else []
+    return {"check": "api-check", "product": plan.product if plan else str((config or {}).get("product") or "?"),
+            "title": plan.title if plan else str((config or {}).get("title") or (config or {}).get("product") or "api-check"),
+            "page_url": plan.page_url if plan else None,
+            "started_at": started.isoformat(timespec="seconds"), "ended_at": ended.isoformat(timespec="seconds"),
+            "approval": approval, "digest": plan.digest() if plan else None, "outcome": "refused", "reason": reason,
+            "requests_sent": sum(1 for r in sent if r.get("status") is not None), "sent": sent,
+            "preflight": preflight, "checks": checks}
+
+
 def report_md(summary: dict) -> str:
     lines = [f"# {summary['title']}: api-check {summary['outcome'].upper()}", "",
-             f"{summary['started_at']} to {summary['ended_at']} · plan {summary['digest']} · "
-             f"approval {summary.get('approval') or '-'}", "",
-             "| # | Check | As | Request | Expect | Got | Outcome |", "|---|---|---|---|---|---|---|"]
+             f"{summary['started_at']} to {summary['ended_at']} · plan {summary.get('digest') or '-'} · "
+             f"approval {summary.get('approval') or '-'}", ""]
+    if summary["outcome"] == "refused":
+        lines += [f"**Refused:** {summary.get('reason') or '-'}", "",
+                  f"Requests sent before it stopped: {summary.get('requests_sent', 0)}.", ""]
+    lines += ["| # | Check | As | Request | Expect | Got | Outcome |", "|---|---|---|---|---|---|---|"]
     for n, v in enumerate(summary["checks"], 1):
         got = f"{v.get('status') or v.get('error') or '-'}{' ' + v['code'] if v.get('code') else ''}"
         exp = "/".join(map(str, v["expect"])) + (f" {'/'.join(v['expect_code'])}" if v["expect_code"] else "")
@@ -795,19 +867,29 @@ def finding_draft(summary: dict, v: dict) -> str:
             f"Run {summary['started_at']}, plan {summary['digest']}.\n")
 
 
+def _write_private(path: Path, text: str) -> None:
+    """Create (or truncate) ``path`` readable by its owner only: 0600 from the
+    first byte, not chmod-ed after the fact."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, text.encode())
+    finally:
+        os.close(fd)
+
+
 def write_outputs(summary: dict, run_dir: Path, secrets: Iterable[str] = ()) -> dict[str, Any]:
-    run_dir.mkdir(parents=True, exist_ok=True)
+    run_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(run_dir, 0o700)
     clean = scrub(summary, secrets)
     paths: dict[str, Any] = {"report": str(run_dir / "report.md"), "summary": str(run_dir / "summary.json"),
                              "drafts": []}
-    Path(paths["summary"]).write_text(json.dumps(clean, indent=1))
-    Path(paths["report"]).write_text(scrub(report_md(clean), secrets))
+    _write_private(Path(paths["summary"]), json.dumps(clean, indent=1))
+    _write_private(Path(paths["report"]), scrub(report_md(clean), secrets))
     for v in clean["checks"]:
         if v["outcome"] == "finding":
             p = run_dir / f"finding-{v['check']}.md"
-            p.write_text(scrub(finding_draft(clean, v), secrets))
-            os.chmod(p, 0o600)
+            _write_private(p, scrub(finding_draft(clean, v), secrets))
             paths["drafts"].append(str(p))
     return paths
 

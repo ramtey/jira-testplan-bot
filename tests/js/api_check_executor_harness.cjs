@@ -22,10 +22,22 @@ const issued = { a: jwt('00uAAAA', ['x']), b: jwt('00uBBBB', ['x']), b_narrow: j
 
 const fetched = [];   // every request the fake network saw: {method, url, auth}
 const routed = [];    // network-guard decisions
+const clientIds = []; // the client_id each authorize call named
 let currentAccount = null;
 let narrowNext = false;
 
+// Scenarios that move the sign-in client off the spec: docs_page (the Scalar
+// config on /docs, from tests/fixtures/scalar_docs_page.html), local_config
+// (signin.oauth), none (nowhere), prod_local (a production IdP in signin.oauth).
+const OFF_SPEC = ['docs_page', 'local_config', 'none', 'prod_local'].includes(scenario);
+const DOCS_HTML = fs.readFileSync(path.join(__dirname, '..', 'fixtures', 'scalar_docs_page.html'), 'utf8');
+
 function spec() {
+  if (OFF_SPEC) {
+    return { components: { securitySchemes: { bearerAuth: { type: 'http', scheme: 'bearer' } } },
+      paths: { '/api/v1/things': { get: { operationId: 'listThings', 'x-scopes': [['x.read']] } },
+        '/api/v1/things/{id}': { get: { operationId: 'getThing', 'x-scopes': [] } } } };
+  }
   return { components: { securitySchemes: { oauth: { type: 'oauth2', flows: { authorizationCode: {
     authorizationUrl: `${IDP}/oauth2/v1/authorize`, tokenUrl: `${IDP}/oauth2/v1/token`, scopes: { 'x.read': '', x: '' },
     'x-scalar-client-id': 'public-client', 'x-scalar-redirect-uri': `${ORIGIN}/docs` } } } } },
@@ -50,6 +62,9 @@ async function fakeFetch(url, init) {
     return response(200, { access_token: issued[who] });
   }
   if (u.pathname === '/docs/openapi.json') return response(200, spec());
+  if (u.pathname === '/docs') {
+    return response(200, scenario === 'docs_page' ? DOCS_HTML : '<!doctype html><title>docs</title><div id="app"></div>');
+  }
   if (u.pathname === '/healthcheck') return response(200, { status: 'ok' });
   if (!auth) return response(401, { code: 'UNAUTHORIZED' });
   if (!Object.values(issued).some((t) => auth === `Bearer ${t}`)) return response(401, { code: 'UNAUTHORIZED' });
@@ -74,6 +89,7 @@ function fakePage(ctx) {
         // The IdP already knows this browser (or the widget step is skipped):
         // straight back to the callback with a code.
         const q = u.searchParams;
+        clientIds.push(q.get('client_id'));
         narrowNext = q.get('scope').split(' ').includes('x') === false;
         url = `${q.get('redirect_uri')}?code=CODE-${currentAccount}&state=${q.get('state')}`;
         await ctx._route(url, 'GET', {});
@@ -158,7 +174,11 @@ function plan(extra) {
 
 (async () => {
   const emitted = [];
-  const p = plan();
+  const p = plan({ docs_url: '/docs' });
+  if (scenario === 'local_config' || scenario === 'prod_local') {
+    p.oauth_fallback = { client_id: 'local-client', authorization_url: `${scenario === 'prod_local' ? 'https://id-prod.example.com' : IDP}/oauth2/v1/authorize`,
+      token_url: `${scenario === 'prod_local' ? 'https://id-prod.example.com' : IDP}/oauth2/v1/token`, redirect_uri: `${ORIGIN}/docs`, scopes: ['x.read', 'x'] };
+  }
   if (scenario === 'stopped') fs.writeFileSync(p.stop_file, '');
   // Each sign-in signs in the account whose login it was handed.
   const chromium = fakeChromium();
@@ -188,6 +208,6 @@ function plan(extra) {
     oktaCdnGet: ex.routeDecision(plan(), { method: 'GET', url: 'https://ok12static.oktacdn.com/x.js', hasAuth: false }),
     oktaCdnPost: ex.routeDecision(plan(), { method: 'POST', url: 'https://ok12static.oktacdn.com/x', hasAuth: false }),
   };
-  process.stdout.write(JSON.stringify({ code, emitted, fetched, routed, decisions, issued,
+  process.stdout.write(JSON.stringify({ code, emitted, fetched, routed, decisions, issued, clientIds,
     totp: [ex.totp('GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ', 59000), ex.totp('GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ', 1111111109000)] }));
 })().catch((e) => { process.stdout.write(JSON.stringify({ crash: String(e && e.stack || e) })); process.exit(9); });

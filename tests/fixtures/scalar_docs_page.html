@@ -1,0 +1,26 @@
+<!doctype html>
+<!-- Shape of a Scalar API docs page whose OAuth client is NOT in the spec
+     (observed on a real integ docs page 2026-12-21, hosts and ids replaced):
+     the page JSON carries the spec (bearerAuth only) plus an "oauth" scheme
+     that an inline script injects into the spec at load time. -->
+<html lang="en"><head><meta charset="utf-8"><title>Example API Reference</title></head>
+<body><div id="app"></div>
+<script type="application/json" id="docs-page">{"spec": {"openapi": "3.1.0", "info": {"title": "Example API", "version": "1"}, "components": {"securitySchemes": {"bearerAuth": {"type": "http", "scheme": "bearer", "bearerFormat": "JWT", "description": "An access token for a signed-in user, with the scopes each operation lists."}}}, "paths": {"/api/v1/things": {"get": {"operationId": "listThings", "x-scopes": [["x.read"]]}}, "/api/v1/things/{id}": {"get": {"operationId": "getThing", "x-scopes": [["x.read"]]}}}}, "configuration": {"metaData": {"title": "Example API Reference"}, "withDefaultFonts": false, "telemetry": false, "persistAuth": false, "agent": {"disabled": true}, "defaultHttpClient": {"targetKey": "shell", "clientKey": "curl"}, "authentication": {"preferredSecurityScheme": "bearerAuth"}, "darkMode": false, "theme": "none", "showToolbar": "never", "showDeveloperTools": "never", "mcp": {"disabled": true}}, "bookmarks": {"#tag/things": "#tag/things"}, "apiBaseUrl": "https://integ-api.example.com/api/v1", "docsOrigin": "https://integ-api.example.com", "oauth": {"type": "oauth2", "description": "For narrower access, uncheck scopes in the **OAuth2** editor.", "flows": {"authorizationCode": {"authorizationUrl": "https://id-integ.example.com/oauth2/v1/authorize", "tokenUrl": "https://id-integ.example.com/oauth2/v1/token", "scopes": {"x": "Create and change your things", "x.read": "Read your things"}, "x-usePkce": "SHA-256", "x-scalar-client-id": "public-docs-client", "x-scalar-redirect-uri": "https://integ-api.example.com/docs", "x-scalar-credentials-location": "body", "selectedScopes": ["x", "x.read"]}}, "x-default-scopes": ["x", "x.read"]}}</script>
+<script>
+const novaIconSignatures = {};
+(() => { /* icon swap, unrelated */ })();
+</script>
+<script src="/docs/scalar.js"></script>
+<script>
+(() => {
+  const page = JSON.parse(document.getElementById('docs-page').textContent);
+  const spec = page.spec;
+  const configuration = page.configuration;
+  if (page.oauth && window.location.origin === page.docsOrigin) {
+    spec.components.securitySchemes.oauth2 = page.oauth;
+    spec.security = [{ oauth2: [] }, { bearerAuth: [] }];
+  }
+  Scalar.createApiReference('#app', { ...configuration, content: spec, servers: [{ url: page.apiBaseUrl }] });
+})();
+</script>
+</body></html>

@@ -7,6 +7,10 @@
   roles, anonymous writes without bodies, credentials only on the signed-in
   page's origin, a cap, an approval token per exact request set.
 * The executor keeps tokens in the page: none reaches its output.
+* SK-3506: the sign-in client is found in the spec, else the docs page's
+  Scalar config (fixture of the real page shape), else signin.oauth; none
+  found, or a production IdP, stops before any check. A refused live run still
+  writes report.md + summary.json, 0600 in a 0700 folder, like a normal run.
 * Deploy discovery reaches a monorepo service built from a sub-folder whose
   values live under its Argo app name, with a digest-pinned tag.
 * A risk profile written for old repo names matches PRs in the repo they moved to.
@@ -333,6 +337,90 @@ def test_executor_in_a_fake_browser(scenario):
         assert emitted["a-cross"]["status"] == 200
 
 
+@needs_node
+@pytest.mark.parametrize("scenario,source,client", [("normal", "spec", "public-client"),
+                                                    ("docs_page", "docs_page", "public-docs-client"),
+                                                    ("local_config", "local_config", "local-client")])
+def test_signin_client_discovery_order(scenario, source, client):
+    r = subprocess.run(["node", str(HARNESS), str(EXECUTOR), scenario], capture_output=True, text=True, timeout=60)
+    out = json.loads(r.stdout)
+    assert "crash" not in out, out.get("crash")
+    assert out["code"] == 0
+    assert [e for e in out["emitted"] if "signin_source" in e] == [{"signin_source": source, "idp_host": "id-integ.example.com"}]
+    assert set(out["clientIds"]) == {client}
+    looked = [f["url"] for f in out["fetched"] if "/docs" in f["url"] and "/api/" not in f["url"]]
+    # The docs page is read only when the spec names no client, and only once for every sign-in.
+    assert looked.count("https://integ-api.example.com/docs") == (0 if source == "spec" else 1)
+
+
+@needs_node
+@pytest.mark.parametrize("scenario,why", [
+    ("none", "no sign-in client found (the spec publishes no oauth2 authorization-code flow; /docs carries no "
+             "Scalar oauth2 configuration; signin.oauth is not set in the local targets file)"),
+    ("prod_local", "looks like production (client from local_config)")])
+def test_signin_client_missing_or_prod_stops_before_any_check(scenario, why):
+    r = subprocess.run(["node", str(HARNESS), str(EXECUTOR), scenario], capture_output=True, text=True, timeout=60)
+    out = json.loads(r.stdout)
+    assert out["code"] == 4 and out["clientIds"] == []
+    fatal = [e["fatal"] for e in out["emitted"] if "fatal" in e]
+    assert len(fatal) == 1 and why in fatal[0]
+    assert not [f for f in out["fetched"] if "/api/" in f["url"] or "id-" in f["url"]]
+
+
+@needs_node
+def test_docs_page_parser_reads_the_fixture_and_a_data_configuration_attribute():
+    code = r"""
+const ex = require(process.argv[1]);
+const fs = require('fs');
+const page = ex.flowFromDocsHtml(fs.readFileSync(process.argv[2], 'utf8'));
+const cfg = JSON.stringify({ authentication: { securitySchemes: { oauth2: { flows: { authorizationCode: {
+  authorizationUrl: 'https://id-integ.example.com/a', tokenUrl: 'https://id-integ.example.com/t',
+  'x-scalar-client-id': 'attr-client', 'x-scalar-redirect-uri': 'https://integ-api.example.com/docs', scopes: { s: '' } } } } } } });
+const attr = ex.flowFromDocsHtml(`<script id="api-reference" data-url="/openapi.json" data-configuration="${cfg.replace(/"/g, '&quot;')}"></script>`);
+const none = ex.flowFromDocsHtml('<script type="application/json">{"spec":{"components":{"securitySchemes":{"bearerAuth":{"type":"http"}}}}}</script>');
+const partial = ex.flowFromDocsHtml('<script type="application/json">{"oauth":{"flows":{"authorizationCode":{"authorizationUrl":"https://i/a","tokenUrl":"https://i/t"}}}}</script>');
+process.stdout.write(JSON.stringify({ page, attr, none, partial }));
+"""
+    r = subprocess.run(["node", "-e", code, str(EXECUTOR), str(ROOT / "tests/fixtures/scalar_docs_page.html")],
+                       capture_output=True, text=True, timeout=30)
+    out = json.loads(r.stdout)
+    assert out["page"] == {"authorizationUrl": "https://id-integ.example.com/oauth2/v1/authorize",
+                           "tokenUrl": "https://id-integ.example.com/oauth2/v1/token", "clientId": "public-docs-client",
+                           "redirectUri": "https://integ-api.example.com/docs", "scopes": ["x", "x.read"]}
+    assert out["attr"]["clientId"] == "attr-client" and out["attr"]["scopes"] == ["s"]
+    assert out["none"] is None and out["partial"] is None      # no client id or redirect URI: not a usable client
+
+
+def test_local_oauth_is_public_https_nonprod_only():
+    good = {"client_id": "c", "authorization_url": "https://id-integ.example.com/a",
+            "token_url": "https://id-integ.example.com/t", "redirect_uri": "https://integ-api.example.com/docs"}
+    assert api.local_oauth({"signin": {}}) is None
+    assert api.local_oauth({"signin": {"oauth": dict(good, scopes=["s"])}})["scopes"] == ["s"]
+    for bad, why in [(dict(good, client_secret="x"), "client secret"), ({"client_id": "c"}, "missing"),
+                     (dict(good, token_url="http://id-integ.example.com/t"), "https"),
+                     (dict(good, authorization_url="https://id-prod.example.com/a"), "non-production"), ("x", "mapping")]:
+        with pytest.raises(Refused, match=why):
+            api.local_oauth({"signin": {"oauth": bad}})
+    payload = api.executor_payload({"product": "p", "allowed_hosts": ["integ-api.example.com"],
+                                    "signin": {"oauth": good}}, SimpleNamespace(
+        product="p", page_url="https://integ-api.example.com/docs", interval_s=1, requests=[]), Path("/nonexistent/STOP"))
+    assert payload["docs_url"] == "/docs" and payload["oauth_fallback"]["client_id"] == "c"
+
+
+def test_run_executor_notes_the_signin_source_and_keeps_results_when_it_stops():
+    def run(argv, **kw):
+        out = [{"signin_source": "docs_page", "idp_host": "id-integ.example.com"},
+               {"id": "health", "status": 200, "body_sha": "abc"}, {"fatal": "sign-in for b: pw-secret-123 rejected"}]
+        return SimpleNamespace(returncode=4, stdout="\n".join(json.dumps(o) for o in out), stderr="")
+
+    notes: list[str] = []
+    with pytest.raises(api.ExecutorStopped) as e:
+        api.run_executor({"requests": []}, {"b": {"login": "b", "password": "pw-secret-123"}}, run=run, notes=notes)
+    assert notes == ["sign-in client from docs_page (identity provider id-integ.example.com)"]
+    assert e.value.results == [{"id": "health", "status": 200, "body_sha": "abc"}]
+    assert "pw-secret-123" not in str(e.value)
+
+
 # --- judging and the CLI -----------------------------------------------------------------------------
 
 
@@ -403,9 +491,62 @@ def test_cli_dry_run_refresh_and_go(tmp_path, monkeypatch):
     written = "".join(p.read_text() for p in run_dir.iterdir())
     assert "PW-AAA-123" not in written + r.output
     assert (run_dir / "finding-a-cross.md").exists()
+    assert _mode(run_dir) == 0o700
+    assert {p.name: _mode(p) for p in run_dir.iterdir()} == {"report.md": 0o600, "summary.json": 0o600,
+                                                              "finding-a-cross.md": 0o600}
     (tmp_path / "STOP").write_text("")
     r = runner.invoke(app, ["api-check", "--targets-file", str(cfg), "--go", token])
     assert r.exit_code == 2 and "kill switch" in r.output
+
+
+def _mode(p: Path) -> int:
+    return p.stat().st_mode & 0o777
+
+
+def test_cli_refused_live_run_writes_a_private_record(tmp_path, monkeypatch):
+    from src.cli.main import app
+
+    cfg = _cli_config(tmp_path)
+    runner = CliRunner()
+    token = runner.invoke(app, ["api-check", "--targets-file", str(cfg), "--dry-run"]).output.split("--go ")[1].split()[0]
+    monkeypatch.setattr("src.cli.commands.api_check_cmd._protected",
+                        lambda p: [{"alias": "agent2", "identities": ["agent2@example.com"]}])
+    monkeypatch.setattr(api, "resolve_logins", lambda c, p, run=None: {
+        "a": {"login": "a@example.com", "password": "PW-AAA-123", "totp": ""},
+        "b": {"login": "b@example.com", "password": "PW-BBB-123", "totp": ""}})
+
+    def stops(payload, logins, blocked=None, notes=None, **kw):
+        notes.append("sign-in client from docs_page (identity provider id-integ.example.com)")
+        raise api.ExecutorStopped("the in-page executor stopped: sign-in for b: PW-BBB-123 rejected",
+                                  [{"id": "health", "status": 200, "body_sha": "abc123", "ms": 12}])
+
+    monkeypatch.setattr(api, "run_executor", stops)
+    r = runner.invoke(app, ["api-check", "--targets-file", str(cfg), "--go", token])
+    assert r.exit_code == 2 and "REFUSED: the in-page executor stopped" in r.output and "Report: " in r.output
+    run_dir = next((tmp_path / "ev" / "partner-api").iterdir())
+    assert _mode(run_dir) == 0o700
+    assert {p.name: _mode(p) for p in run_dir.iterdir()} == {"report.md": 0o600, "summary.json": 0o600}
+    summary = json.loads((run_dir / "summary.json").read_text())
+    assert summary["outcome"] == "refused" and summary["approval"] == token
+    assert summary["reason"].startswith("the in-page executor stopped: sign-in for b:")
+    assert summary["requests_sent"] == 1
+    assert summary["sent"] == [{"id": "health", "status": 200, "body_sha": "abc123", "ms": 12}]
+    assert "sign-in client from docs_page (identity provider id-integ.example.com)" in summary["preflight"]
+    written = (run_dir / "summary.json").read_text() + (run_dir / "report.md").read_text()
+    assert "PW-BBB-123" not in written + r.output and "REFUSED" in (run_dir / "report.md").read_text()
+
+    # Refused before anything is sent (wrong go token): still a record, nothing sent.
+    for d in (tmp_path / "ev" / "partner-api").iterdir():
+        shutil.rmtree(d)
+    r = runner.invoke(app, ["api-check", "--targets-file", str(cfg), "--go", "go-api-wrong"])
+    assert r.exit_code == 2
+    summary = json.loads(next((tmp_path / "ev" / "partner-api").iterdir()).joinpath("summary.json").read_text())
+    assert summary["outcome"] == "refused" and summary["approval"] == "go-api-wrong" and summary["sent"] == []
+    # No --go at all is not a live run: no record.
+    for d in (tmp_path / "ev" / "partner-api").iterdir():
+        shutil.rmtree(d)
+    assert runner.invoke(app, ["api-check", "--targets-file", str(cfg)]).exit_code == 2
+    assert not list((tmp_path / "ev" / "partner-api").iterdir())
 
 
 # --- deploy discovery (n39 deploy source) ---------------------------------------------------------

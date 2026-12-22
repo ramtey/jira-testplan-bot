@@ -24,10 +24,23 @@ allowed_hosts:
   - integ-api.example.com
 
 signin:
-  spec_url: /docs/openapi.json     # where the executor reads the oauth2 authorization-code flow
+  # Where the public sign-in client (OAuth authorization code + PKCE, no
+  # secret) is looked up at run time, first hit wins: the spec's oauth2 flow,
+  # then the Scalar configuration on the docs page, then signin.oauth below.
+  spec_url: /docs/openapi.json     # oauth2 authorizationCode flow with x-scalar-client-id / x-scalar-redirect-uri
+  docs_url: /docs                  # Scalar page: <script type="application/json"> or data-configuration
   scopes: [things.read, things]    # the full token
   narrow_scopes: [things.read]     # the narrow token, for "missing scope is 403" checks
-  idp_hosts: []                    # extra sign-in hosts; the spec's authorize/token hosts are added at run time
+  idp_hosts: []                    # extra sign-in hosts; the client's authorize/token hosts are added at run time
+  # Last resort, only if neither the spec nor the docs page names a client.
+  # Public settings only; a client_secret is refused. https, non-prod hosts,
+  # and the redirect URI must be on the API's own origin.
+  # oauth:
+  #   client_id: 0oaEXAMPLEpublicclient
+  #   authorization_url: https://id-integ.example.com/oauth2/default/v1/authorize
+  #   token_url: https://id-integ.example.com/oauth2/default/v1/token
+  #   redirect_uri: https://integ-api.example.com/docs
+  #   scopes: [things.read, things]
 
 # Route snapshot the checks are cross-checked against, and the spec check's
 # default operation list. Refresh it whenever the API changes.

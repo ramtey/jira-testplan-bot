@@ -160,9 +160,27 @@ def api_check(
     """
     started = datetime.now(timezone.utc)
     secrets: list[str] = []
+    live = bool(go) and not (dry_run or preflight or refresh)   # an attempted live run
+    config: Optional[dict] = None
+    plan: Optional[api.Plan] = None
 
     def say(line: str = "") -> None:
         typer.echo(ac.scrub(line, secrets))
+
+    def refused(e: Refused, pre: list[str], results: Optional[list[dict]] = None) -> None:
+        """A live run that stops before or during the checks still leaves a
+        private record (report.md + summary.json, 0600 in a 0700 folder)."""
+        say(f"REFUSED: {e}")
+        if not live or config is None:
+            raise typer.Exit(EXIT_REFUSED)
+        summary = api.refused_summary(plan, str(e), config=config, started=started, ended=datetime.now(timezone.utc),
+                                      approval=go, preflight=pre, results=results)
+        try:
+            paths = api.write_outputs(summary, api.evidence_dir(config) / started.strftime("%Y%m%dT%H%M%SZ"), secrets)
+            say(f"Report: {paths['report']}")
+        except OSError as err:
+            say(f"Could not write the refused-run record ({err.__class__.__name__}).")
+        raise typer.Exit(EXIT_REFUSED)
 
     try:
         config = api.load_targets(api.targets_path(product, targets_file))
@@ -174,8 +192,7 @@ def api_check(
         changed = _changed(changed_file, changed_files_from)
         plan = api.build_plan(config, changed=changed, only=check, preview=dry_run or preflight, routes=routes)
     except Refused as e:
-        say(f"REFUSED: {e}")
-        raise typer.Exit(EXIT_REFUSED)
+        refused(e, [])
     today = ac.pt_today(started)
     stop = api.stop_file(config)
 
@@ -185,7 +202,11 @@ def api_check(
             say(f"  [{status}] {text}")
         raise typer.Exit(EXIT_REFUSED if any(s == "gap" for s, _ in items) else EXIT_PASS)
     if dry_run:
-        for line in api.dry_run_lines(config, plan, today, stop, routes):
+        try:
+            lines = api.dry_run_lines(config, plan, today, stop, routes)
+        except Refused as e:
+            refused(e, [])
+        for line in lines:
             say(line)
         return
 
@@ -203,12 +224,14 @@ def api_check(
         if run_id is not None and not asyncio.run(_run_exists(run_id)):
             raise Refused(f"UAT run {run_id} does not exist")
         blocked: list[str] = []
-        results = api.run_executor(api.executor_payload(config, plan, stop), logins, blocked=blocked)
-        logins.clear()
+        notes: list[str] = []
+        try:
+            results = api.run_executor(api.executor_payload(config, plan, stop), logins, blocked=blocked, notes=notes)
+        finally:
+            logins.clear()
+            pre += notes + [f"network guard blocked: {b}" for b in blocked]
     except Refused as e:
-        say(f"REFUSED: {e}")
-        raise typer.Exit(EXIT_REFUSED)
-    pre += [f"network guard blocked: {b}" for b in blocked]
+        refused(e, pre, getattr(e, "results", None))
     verdicts = api.judge(plan, results)
     summary = api.summarize(plan, verdicts, started=started, ended=datetime.now(timezone.utc), approval=go,
                             preflight=pre)

@@ -8,8 +8,9 @@
 // Passwords and TOTP secrets arrive on stdin only and never leave this process.
 //
 // For each account it opens a fresh, storage-less browser context, signs in
-// with the API's own browser sign-in (OAuth authorization code + PKCE, read
-// from the published spec's oauth2 scheme) and lands on a blank page of the
+// with the API's own browser sign-in (OAuth authorization code + PKCE; the
+// public client comes from the spec, else the docs page's Scalar config, else
+// signin.oauth in the local targets file: see readFlow) and lands on a blank page of the
 // API's own origin. The code-for-token exchange and every request then run
 // INSIDE that page: the token lives in the page's memory, is never returned
 // here, and dies with the context. Nothing is written to disk.
@@ -21,7 +22,8 @@
 //   - a write method with a credential, or any request body,
 //   - every request once the kill switch file exists.
 //
-// stdout: one JSON line per request {id, status, code, body_sha, ms} or
+// stdout: {"signin_source": "spec|docs_page|local_config", "idp_host"} once,
+// one JSON line per request {id, status, code, body_sha, ms} or
 // {id, refused} / {id, error} / {id, stopped}, then {"done": true}. A fatal
 // problem prints {"fatal": "<reason>"}. Never a token, code, cookie or password.
 // Exit: 0 done · 1 usage · 3 stopped by the kill switch · 4 fatal
@@ -163,23 +165,137 @@ async function settleOff(page, isIdp, ms, totpSecret) {
   return isIdp(page.url()) ? 'still on the sign-in page' : null;
 }
 
-// The oauth2 authorization-code flow the spec publishes. Runs in a blank page
-// on the API's origin; returns only public client settings.
-async function readFlow(page, plan) {
-  return page.evaluate(async (specUrl) => {
-    const r = await fetch(specUrl, { redirect: 'manual', credentials: 'omit' });
-    if (r.status !== 200) return { error: `spec answered ${r.status}` };
-    const spec = await r.json();
-    const schemes = (spec.components && spec.components.securitySchemes) || {};
-    for (const s of Object.values(schemes)) {
-      const f = s && s.type === 'oauth2' && s.flows && s.flows.authorizationCode;
-      if (f) {
-        return { authorizationUrl: f.authorizationUrl, tokenUrl: f.tokenUrl, clientId: f['x-scalar-client-id'] || s['x-scalar-client-id'],
-          redirectUri: f['x-scalar-redirect-uri'] || s['x-scalar-redirect-uri'], scopes: Object.keys(f.scopes || {}) };
-      }
+// --- where the sign-in client comes from -----------------------------------
+// The public OAuth client (authorization-code + PKCE, no secret) is looked for
+// in this order, and the first complete one wins:
+//   1. "spec":         an oauth2 authorizationCode flow in the published spec
+//                      (components.securitySchemes, x-scalar-client-id/-redirect-uri);
+//   2. "docs_page":    the Scalar configuration on the API's own docs page: JSON
+//                      in a <script type="application/json"> block or a
+//                      data-configuration attribute (DigiSign injects its oauth2
+//                      scheme from such a block at page load, so the spec alone
+//                      shows only bearerAuth);
+//   3. "local_config": signin.oauth in the local targets file.
+// Each returns {authorizationUrl, tokenUrl, clientId, redirectUri, scopes} or null.
+
+function flowOf(scheme) {
+  const f = scheme && typeof scheme === 'object' && scheme.flows && scheme.flows.authorizationCode;
+  if (!f || typeof f !== 'object') return null;
+  const clientId = f['x-scalar-client-id'] || scheme['x-scalar-client-id'] || f.clientId || null;
+  const redirectUri = f['x-scalar-redirect-uri'] || scheme['x-scalar-redirect-uri'] || f.redirectUri || null;
+  if (!f.authorizationUrl || !f.tokenUrl || !clientId || !redirectUri) return null;
+  const scopes = Object.keys(f.scopes || {}).length ? Object.keys(f.scopes) : (Array.isArray(f.selectedScopes) ? f.selectedScopes : []);
+  return { authorizationUrl: String(f.authorizationUrl), tokenUrl: String(f.tokenUrl), clientId: String(clientId),
+    redirectUri: String(redirectUri), scopes: scopes.map(String) };
+}
+
+function flowFromSpec(spec) {
+  const schemes = (spec && spec.components && spec.components.securitySchemes) || {};
+  for (const s of Object.values(schemes)) {
+    const f = s && s.type === 'oauth2' && flowOf(s);
+    if (f) return f;
+  }
+  return null;
+}
+
+function decodeEntities(s) {
+  return s.replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+    .replace(/&#(\d+);/g, (m, n) => String.fromCharCode(Number(n))).replace(/&amp;/g, '&');
+}
+
+// The JSON blobs a Scalar docs page configures itself from.
+function docsJsonBlocks(html) {
+  const out = [];
+  for (const m of String(html || '').matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)) {
+    if (!/\btype\s*=\s*["']?application\/json/i.test(m[1])) continue;
+    try { out.push(JSON.parse(m[2])); } catch { /* not JSON */ }
+  }
+  for (const m of String(html || '').matchAll(/\bdata-configuration\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
+    try { out.push(JSON.parse(decodeEntities(m[1] !== undefined ? m[1] : m[2]))); } catch { /* not JSON */ }
+  }
+  return out;
+}
+
+// First complete oauth2 authorization-code flow anywhere in the page's config
+// (an injected scheme, configuration.authentication.securitySchemes, an
+// embedded spec). Depth-limited; the spec's own paths are not searched.
+function flowFromDocsHtml(html) {
+  const seen = new Set();
+  const walk = (o, depth) => {
+    if (!o || typeof o !== 'object' || depth > 8 || seen.has(o)) return null;
+    seen.add(o);
+    const f = flowOf(o);
+    if (f) return f;
+    for (const [k, v] of Object.entries(o)) {
+      if (k === 'paths') continue;
+      const hit = walk(v, depth + 1);
+      if (hit) return hit;
     }
-    return { error: 'the spec publishes no oauth2 authorization-code flow' };
-  }, plan.spec_url);
+    return null;
+  };
+  for (const block of docsJsonBlocks(html)) {
+    const f = walk(block, 0);
+    if (f) return f;
+  }
+  return null;
+}
+
+function flowFromLocal(oauth) {
+  if (!oauth || typeof oauth !== 'object') return null;
+  const f = { authorizationUrl: oauth.authorization_url, tokenUrl: oauth.token_url, clientId: oauth.client_id,
+    redirectUri: oauth.redirect_uri, scopes: Array.isArray(oauth.scopes) ? oauth.scopes.map(String) : [] };
+  return f.authorizationUrl && f.tokenUrl && f.clientId && f.redirectUri ? f : null;
+}
+
+// Runs the lookups from a blank page on the API's origin (so every fetch goes
+// through the same network guard, with no credentials) and returns public
+// client settings only, plus where they came from.
+async function readFlow(page, plan) {
+  if (plan._flow) return plan._flow;
+  const get = (url) => page.evaluate(async (u) => {
+    try {
+      const r = await fetch(u, { redirect: 'manual', credentials: 'omit', cache: 'no-store' });
+      return { status: r.status, text: r.status === 200 ? await r.text() : '' };
+    } catch (e) { return { status: 0, text: '', error: String(e && e.message || e).slice(0, 120) }; }
+  }, url);
+  const tried = [];
+  const spec = await get(plan.spec_url);
+  let flow = null;
+  if (spec.status === 200) {
+    try { flow = flowFromSpec(JSON.parse(spec.text)); } catch { tried.push('spec: not JSON'); }
+    if (flow) flow.source = 'spec';
+    else if (!tried.length) tried.push('the spec publishes no oauth2 authorization-code flow');
+  } else tried.push(`spec answered ${spec.status || spec.error}`);
+  if (!flow && plan.docs_url) {
+    const docs = await get(plan.docs_url);
+    if (docs.status === 200) {
+      flow = flowFromDocsHtml(docs.text);
+      if (flow) flow.source = 'docs_page';
+      else tried.push(`${plan.docs_url} carries no Scalar oauth2 configuration`);
+    } else tried.push(`${plan.docs_url} answered ${docs.status || docs.error}`);
+  }
+  if (!flow) {
+    flow = flowFromLocal(plan.oauth_fallback);
+    if (flow) flow.source = 'local_config';
+    else tried.push('signin.oauth is not set in the local targets file');
+  }
+  if (!flow) return { error: `no sign-in client found (${tried.join('; ')})` };
+  plan._flow = flow;
+  return flow;
+}
+
+// Public client settings must point at https, non-production hosts, and come
+// back to the API's own origin. Returns a reason or null.
+function flowProblem(plan, flow) {
+  for (const [what, u] of [['authorization URL', flow.authorizationUrl], ['token URL', flow.tokenUrl], ['redirect URI', flow.redirectUri]]) {
+    let url;
+    try { url = new URL(u); } catch { return `the ${what} is not an absolute URL`; }
+    if (url.protocol !== 'https:') return `the ${what} is not https`;
+    if (/prod/i.test(url.hostname)) return `the ${what} host ${url.hostname} looks like production`;
+  }
+  if (hostOf(flow.redirectUri) !== hostOf(plan.origin)) return "the redirect URI is not on the API's origin";
+  if (hostOf(flow.authorizationUrl) !== hostOf(flow.tokenUrl)) return 'the authorization and token URLs are on different hosts';
+  return null;
 }
 
 // Sign `who` in on a fresh context; the token stays in the returned page.
@@ -189,13 +305,17 @@ async function signIn(browser, plan, who, login, password, emit, scopes, ctx, to
   await page.goto(plan.origin + BLANK, { waitUntil: 'domcontentloaded', timeout: 45000 });
   const flow = await readFlow(page, plan);
   if (flow.error) throw new Error(`sign-in for ${who}: ${flow.error}`);
-  if (!flow.clientId || !flow.redirectUri) throw new Error(`sign-in for ${who}: the spec names no client id or redirect URI`);
-  plan.redirect_uri = flow.redirectUri;
-  // The identity provider the API's own spec names (a custom domain, say).
-  for (const h of [hostOf(flow.authorizationUrl), hostOf(flow.tokenUrl)]) {
-    if (h && !/prod/i.test(h) && !(plan.idp_hosts || []).includes(h)) plan.idp_hosts = (plan.idp_hosts || []).concat([h]);
+  const bad = flowProblem(plan, flow);
+  if (bad) throw new Error(`sign-in for ${who}: ${bad} (client from ${flow.source})`);
+  if (!plan._flowAnnounced) {
+    plan._flowAnnounced = true;
+    emit({ signin_source: flow.source, idp_host: hostOf(flow.authorizationUrl) });
   }
-  if (hostOf(flow.redirectUri) !== hostOf(plan.origin)) throw new Error(`sign-in for ${who}: the redirect URI is not on the API's origin`);
+  plan.redirect_uri = flow.redirectUri;
+  // The identity provider the client settings name (a custom domain, say).
+  for (const h of [hostOf(flow.authorizationUrl), hostOf(flow.tokenUrl)]) {
+    if (h && !(plan.idp_hosts || []).includes(h)) plan.idp_hosts = (plan.idp_hosts || []).concat([h]);
+  }
   const verifier = b64url(crypto.randomBytes(48));
   const challenge = b64url(crypto.createHash('sha256').update(verifier).digest());
   const state = b64url(crypto.randomBytes(16));
@@ -366,7 +486,7 @@ async function execute(plan, deps) {
   }
 }
 
-module.exports = { checkRequest, routeDecision, execute, totp, BLANK };
+module.exports = { checkRequest, routeDecision, execute, totp, BLANK, flowFromSpec, flowFromDocsHtml, flowFromLocal, flowProblem };
 
 if (require.main === module) {
   (async () => {
