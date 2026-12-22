@@ -272,6 +272,89 @@ def test_sim_signin_probe_reads_the_configured_markers(tmp_path, screen, code, s
     assert says in r.stdout
 
 
+# p3 (runs 286-291): the previous leg left the Forms app on a file's checklist.
+# A plain `simctl launch` resumed there, so the probe saw neither home nor
+# Login and said "unreachable" about a signed-in app. Now it cold-starts.
+CHECKLIST = [{"type": "StaticText", "AXLabel": "SkySlope Integ", "frame": {}},
+             {"type": "Button", "AXLabel": "back arrow icon", "frame": {}},
+             {"type": "StaticText", "AXLabel": "Checklists", "frame": {}},
+             {"type": "StaticText", "AXLabel": "Sales Documentation", "frame": {}}]
+HOME = [{"type": "Button", "AXLabel": "side menu", "frame": {}}]
+
+
+def _stateful_sim(tmp_path: Path, udid: str, before: list[dict], after: list[dict], *,
+                  terminate_rc: int = 0) -> dict:
+    """Stand-in xcrun/idb: `before` shows until the first simctl terminate, then
+    `after`. Every simctl verb lands in calls.log, in order."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (tmp_path / "before.json").write_text(json.dumps(before))
+    (tmp_path / "after.json").write_text(json.dumps(after))
+    (bin_dir / "xcrun").write_text(f"""#!/bin/sh
+case "$2" in
+  list) echo '    iPhone ({udid}) (Booted)' ;;
+  terminate) echo "terminate $3 $4" >> '{tmp_path}/calls.log'; touch '{tmp_path}/terminated'
+             [ {terminate_rc} -eq 0 ] || {{ echo 'found nothing to terminate' >&2; exit {terminate_rc}; }} ;;
+  launch) echo "launch $3 $4" >> '{tmp_path}/calls.log'; echo "$4: 4242" ;;
+esac
+exit 0
+""")
+    (bin_dir / "idb").write_text(f"""#!/bin/sh
+[ "$1 $2" = 'ui describe-all' ] || exit 0
+if [ -e '{tmp_path}/terminated' ]; then cat '{tmp_path}/after.json'; else cat '{tmp_path}/before.json'; fi
+""")
+    for f in bin_dir.iterdir():
+        f.chmod(0o755)
+    return {"PATH": f"{bin_dir}:{os.environ['PATH']}", "HOME": str(tmp_path),
+            "QA_RUNNER_IOS_HOME_MARKERS": "home_root,side menu", "QA_RUNNER_IOS_LAUNCH_WAIT": "1"}
+
+
+def _probe(env: dict, udid: str) -> subprocess.CompletedProcess:
+    import sys
+    return subprocess.run([sys.executable, "-I", str(SCRIPTS / "sim_signin.py"), "probe", udid, "com.example.app"],
+                          capture_output=True, text=True, timeout=60, env=env)
+
+
+@pytest.mark.parametrize("terminate_rc", [0, 3])  # 3: simctl's "not running"; ignored
+def test_sim_signin_probe_cold_starts_out_of_a_leftover_checklist(tmp_path, terminate_rc):
+    udid = "00000000-0000-0000-0000-000000000002"
+    r = _probe(_stateful_sim(tmp_path, udid, CHECKLIST, HOME, terminate_rc=terminate_rc), udid)
+    assert (r.returncode, r.stderr, r.stdout.strip()) == (0, "", "ok: already signed in")
+    calls = (tmp_path / "calls.log").read_text().splitlines()
+    assert calls[:2] == [f"terminate {udid} com.example.app", f"launch {udid} com.example.app"]
+
+
+def test_sim_signin_probe_terminates_before_every_launch(tmp_path):
+    udid = "00000000-0000-0000-0000-000000000003"
+    r = _probe(_stateful_sim(tmp_path, udid, CHECKLIST, CHECKLIST), udid)
+    calls = [c.split()[0] for c in (tmp_path / "calls.log").read_text().splitlines()]
+    assert calls == ["terminate", "launch", "terminate", "launch"]
+    assert r.returncode == 4
+
+
+def test_sim_signin_probe_still_unknown_screen_stays_unreachable(tmp_path):
+    """Two cold starts that both land on a screen that is neither home nor
+    Login: exit 4, never 0 (a guess) and never 5 (a sign-in we cannot see)."""
+    udid = "00000000-0000-0000-0000-000000000004"
+    r = _probe(_stateful_sim(tmp_path, udid, CHECKLIST, CHECKLIST), udid)
+    assert (r.returncode, r.stderr) == (4, "")
+    line = r.stdout.strip()
+    assert "\n" not in line
+    assert line.startswith("unreachable: unknown screen after 2 cold launches")
+    assert line.count("Checklists") == 2 and "back arrow icon" in line
+
+
+def test_sim_signin_signin_still_unknown_screen_is_unreachable_not_a_login(tmp_path):
+    import sys
+    udid = "00000000-0000-0000-0000-000000000005"
+    env = _stateful_sim(tmp_path, udid, CHECKLIST, CHECKLIST)
+    r = subprocess.run([sys.executable, "-I", str(SCRIPTS / "sim_signin.py"), "signin", udid, "com.example.app",
+                        "agent@example.com"], input="not-a-real-password\n", capture_output=True, text=True,
+                       timeout=60, env=env)
+    assert r.returncode == 4 and "no Login button after 2 cold launches" in r.stdout
+    assert "not-a-real-password" not in r.stdout
+
+
 # --- web-record.sh: the deployed-image check and never-overwrite (n26) -------
 # SK-3261: integ files-ui flipped builds mid-run and nothing in the runner
 # noticed. web-record.sh reads the image before and after; a stub Grafana

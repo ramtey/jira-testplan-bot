@@ -5,8 +5,10 @@
 
 Types into the identifier-first web sign-in sheet (Okta-style) the app opens
 (Login -> system alert Continue -> username -> Next -> password -> Verify) and
-waits for the signed-in home. It never boots, erases or installs anything; it
-launches the app if it is not in front.
+waits for the signed-in home. It never boots, erases or installs anything. It
+terminates the app and launches it fresh, so a screen the previous leg left
+behind (a file's checklist, say) cannot hide home or Login: a plain launch
+resumes where the app was (p3, runs 286-291).
 
 App-specific screen markers come from the environment (sim-signin.sh loads
 them from qa-runner.env):
@@ -14,6 +16,8 @@ them from qa-runner.env):
                                one of which means "signed-in home" (required)
   QA_RUNNER_IOS_LOGIN_ANCHOR   label of the button just before an UNLABELED
                                Login button, for apps that ship one (optional)
+  QA_RUNNER_IOS_LAUNCH_WAIT    seconds to wait for home or Login after each
+                               launch (optional, default 30)
 
 Screen reads and taps use the idb CLI (nothing secret in them). The password is
 typed through idb's Python client inside this process, so it is never in any
@@ -42,6 +46,14 @@ CHALLENGE = re.compile(r"(verify with|okta verify|enter (the )?code|security que
 REJECTED = re.compile(r"(password is incorrect|unable to sign in|incorrect username or password|"
                       r"user is not assigned|account is locked|locked out)", re.I)
 DISMISS = ("Not Now", "Don't Allow", "Later", "Skip")
+LAUNCH_ATTEMPTS = 2
+
+
+def _launch_wait() -> float:
+    try:
+        return max(1.0, float(os.environ.get("QA_RUNNER_IOS_LAUNCH_WAIT", "30")))
+    except ValueError:
+        return 30.0
 
 SECRET = ""
 
@@ -185,6 +197,16 @@ async def type_secret(udid: str, text: str) -> None:
         await client.text(text)
 
 
+def relaunch(udid: str, bundle: str) -> None:
+    """Terminate, then launch: always a cold start. terminate fails when the app
+    is not running, which is fine; a failed launch is not."""
+    subprocess.run(["xcrun", "simctl", "terminate", udid, bundle], capture_output=True, text=True, timeout=60)
+    time.sleep(1)  # let the old process go before launching a new one
+    r = subprocess.run(["xcrun", "simctl", "launch", udid, bundle], capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        out(4, f"unreachable: simctl could not launch {bundle} ({(r.stderr or r.stdout).strip()[-160:]})")
+
+
 def main() -> None:
     global SECRET
     args = sys.argv[1:]
@@ -206,7 +228,6 @@ def main() -> None:
     booted = subprocess.run(["xcrun", "simctl", "list", "devices", "booted"], capture_output=True, text=True)
     if udid not in booted.stdout:
         out(4, f"unreachable: simulator {udid} is not booted (this script never boots one)")
-    subprocess.run(["xcrun", "simctl", "launch", udid, bundle], capture_output=True, text=True, timeout=60)
 
     def home_or_login(els):
         if at_home(els):
@@ -218,15 +239,25 @@ def main() -> None:
             tap(udid, d)
         return None
 
-    els, state = wait_for(udid, home_or_login, 30)
+    # A screen that is neither home nor Login stays "unreachable": it is never
+    # read as signed in. One more cold start before giving up, and the line
+    # names what each attempt saw.
+    seen: list[str] = []
+    state = None
+    for _ in range(LAUNCH_ATTEMPTS):
+        relaunch(udid, bundle)
+        els, state = wait_for(udid, home_or_login, _launch_wait())
+        if state:
+            break
+        seen.append(page_text(els)[:200])
     if state == "home":
         out(0, "ok: already signed in")
-    if mode == "probe":
-        if state == "login":
-            out(5, "needs sign-in: the app shows Login")
-        out(4, f"unreachable: unknown screen after launch ({page_text(els)[:200]})")
+    if state == "login" and mode == "probe":
+        out(5, "needs sign-in: the app shows Login")
     if state != "login":
-        out(4, f"unreachable: no Login button after launch ({page_text(els)[:200]})")
+        what = "unknown screen" if mode == "probe" else "no Login button"
+        tries = " / then: ".join(f"({t})" for t in seen)
+        out(4, f"unreachable: {what} after {LAUNCH_ATTEMPTS} cold launches {tries}")
 
     tap(udid, login_button(els))
     # ASWebAuthenticationSession asks "wants to use <domain> to sign in".
