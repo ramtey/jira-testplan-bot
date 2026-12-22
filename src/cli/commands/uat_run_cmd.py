@@ -110,6 +110,11 @@ def build_prompt(run: dict, leg: str, profile: dict) -> str:
         methods = ", ".join(m.upper() for m in profile["http_allowed_methods"])
         lines.append(f"http_allowed_methods: {methods} (read-only leg: a case that needs any other "
                      "method is not_run permission_denied, and nothing else may write to the environment)")
+    if profile.get("http_send_guard") or profile.get("http_refused_paths"):
+        lines.append("send_guard: on. http_request refuses (send_guard_refused) any request that could email or "
+                     "text a real person: send, resend, remind, notify, sign-now, in-person, signing sessions, "
+                     "verification codes, cancel/correct, recipient and share changes. Never work around it with "
+                     "another tool, host or method; a case that needs one is not_run permission_denied.")
     droid = _leg_android(profile)
     if droid:
         lines.append(f"android: this leg drives an Android emulator through the {MCP_NAME} android_* tools "
@@ -279,6 +284,18 @@ def _check_profile(name: str, profile: dict) -> str | None:
             # An empty list would mean "any method" downstream: the opposite of
             # what someone writing the key meant.
             return f"profile {name}: http_allowed_methods must list methods from {', '.join(sorted(HTTP_METHODS))}"
+    guard = profile.get("http_send_guard")
+    if guard is not None and not isinstance(guard, bool):
+        return f"profile {name}: http_send_guard must be true or false"
+    refused = profile.get("http_refused_paths")
+    if refused is not None:
+        if not isinstance(refused, list) or not all(isinstance(p, str) and p for p in refused):
+            return f"profile {name}: http_refused_paths must be a list of path regexes"
+        for pattern in refused:
+            try:
+                re.compile(pattern)
+            except re.error as e:
+                return f"profile {name}: http_refused_paths entry {pattern!r} is not a valid regex ({e})"
     return None
 
 
@@ -707,7 +724,12 @@ def run_leg(run: dict, leg: str, profile: dict, *, wall_clock_min: int, budget_u
     env_vars = {"TESTPLAN_API_URL": _api(), "UAT_RUN_ID": str(run["run_id"]), "UAT_LEG": leg,
                 "UAT_EVIDENCE_DIR": str(evidence),
                 "UAT_HTTP_ALLOWED_HOSTS": ",".join(profile.get("http_allowed_hosts") or []),
-                "UAT_HTTP_ALLOWED_METHODS": ",".join(m.upper() for m in profile.get("http_allowed_methods") or [])}
+                "UAT_HTTP_ALLOWED_METHODS": ",".join(m.upper() for m in profile.get("http_allowed_methods") or []),
+                # The send guard (src/app/send_guard.py): http_request refuses
+                # anything that could email or text a real person.
+                "UAT_HTTP_SEND_GUARD": "1" if profile.get("http_send_guard") else "",
+                "UAT_HTTP_REFUSED_PATHS": json.dumps(profile["http_refused_paths"])
+                if profile.get("http_refused_paths") else ""}
     logs, _, logs_why = backend_logs(profile)
     env_vars["UAT_BACKEND_LOGS"] = logs or ""
     env_vars["UAT_BACKEND_LOGS_WHY"] = logs_why

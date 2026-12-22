@@ -2,6 +2,7 @@
 
 from .auto_intake_cmd import auto_intake_cmd
 from .auto_post_cmd import auto_post_status
+from .api_check_cmd import api_check
 from .authz_check_cmd import authz_check
 from .authz_setup_cmd import authz_setup_app
 from .config_cmd import app as config_app
@@ -22,4 +23,4 @@ from .uat_preflight_cmd import uat_preflight
 from .uat_run_cmd import uat_run
 from .watch_cmd import watch
 
-__all__ = ["auto_intake_cmd", "auto_post_status", "authz_check", "authz_setup_app", "config_app", "escaped_bugs", "health", "load_check", "fetch", "gap_ready_cmd", "generate", "setup", "smoke_flakes_app", "swarm_fix_brief_cmd", "timings", "uat_android_check", "uat_dispatch", "uat_gap_cmd", "uat_preflight", "uat_run", "uat_signoff_cmd", "watch"]
+__all__ = ["api_check", "auto_intake_cmd", "auto_post_status", "authz_check", "authz_setup_app", "config_app", "escaped_bugs", "health", "load_check", "fetch", "gap_ready_cmd", "generate", "setup", "smoke_flakes_app", "swarm_fix_brief_cmd", "timings", "uat_android_check", "uat_dispatch", "uat_gap_cmd", "uat_preflight", "uat_run", "uat_signoff_cmd", "watch"]

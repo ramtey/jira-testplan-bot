@@ -86,3 +86,51 @@ The plan's **Security exploratory** list (`src/app/security_exploratory.py`)
 names these routes and the file's `open_items` for any ticket whose PRs touch
 a mapped repo. It sits outside the progress key, like the other out-of-UAT
 lists.
+
+# `testplan api-check` (n39 phase 1)
+
+Status checks against a partner-style HTTP API that signs in with OAuth on its
+own docs page. It runs from inside a signed-in browser page so no token ever
+leaves the page or touches disk. There are two kinds of check:
+
+| Kind | What it does |
+|---|---|
+| `status` | one request by a role (`a`, `b`, `a_narrow`, `b_narrow`, `anon`, `garbage`); pass when the status (and the API's error `code`, if given) matches |
+| `spec` | one anonymous GET of the OpenAPI document; fails if an operation the run cares about is missing or declares no scope |
+
+A **finding** is a status check whose `finding_if_ok` is set and that got a 2xx
+(for example account A read B's object, or an anonymous caller listed
+objects). Drafts are private (mode 0600) and nothing posts them.
+
+## Guardrails (`src/app/api_check.py`, `agents/qa-runner/scripts/api-check.cjs`, tested in `tests/test_api_check_n39.py`)
+
+- Integ hosts only, from an explicit allow list (shared with `authz-check`).
+- Signed-in roles may only read (GET/HEAD). Only `anon` may send a write, to
+  prove it is refused, and never with a body.
+- **Send guard** (`src/app/send_guard.py`, mirrored in
+  `agents/qa-runner/scripts/send-guard.cjs`, same fixture
+  `tests/fixtures/send_guard_cases.json`): a request that could email or SMS
+  a person (send, resend, remind, in-person signing, signer links, sharing,
+  notify switches) is refused for any role before it leaves, in the planner,
+  in the browser executor and at the browser's network layer. The UAT
+  runner's `http_request` tool applies the same guard when a profile sets
+  `"http_send_guard": true`.
+- Max 30 requests, at least 1s apart, no retries. A live run needs
+  `--go <token>` (a digest of the exact request list plus the PT date) and a
+  stop file halts it between requests.
+- Credentials come from the Keychain only (login, password, optional TOTP
+  seed per account), go to the executor on stdin and are scrubbed from its
+  output. Protected shared accounts are refused.
+
+The real target file is local:
+`~/.config/jira-testplan-bot/api_checks/<product>.yaml` (or
+`API_CHECK_TARGETS_FILE`). `api_checks.example.yaml` shows the shape.
+
+```sh
+testplan api-check --product partner-api --refresh-routes --from-source /path/to/service/src
+testplan api-check --product partner-api --preflight      # local checks only
+testplan api-check --product partner-api --dry-run        # prints the exact requests + go token
+testplan api-check --product partner-api --go <token> --run-id N
+```
+
+Exit codes: 0 pass, 1 finding, 2 refused, 3 stopped, 4 inconclusive.

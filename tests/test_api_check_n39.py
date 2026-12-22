@@ -1,0 +1,498 @@
+"""n39: partner API checks, phase 1 (generic parts only; no network anywhere).
+
+* The send guard refuses anything that could email or text a person, in
+  Python and in the in-page executor alike, for every role and method, and the
+  runner's http_request applies it before a request leaves.
+* api-check plans only guarded requests: integ hosts, reads for credentialed
+  roles, anonymous writes without bodies, credentials only on the signed-in
+  page's origin, a cap, an approval token per exact request set.
+* The executor keeps tokens in the page: none reaches its output.
+* Deploy discovery reaches a monorepo service built from a sub-folder whose
+  values live under its Argo app name, with a digest-pinned tag.
+* A risk profile written for old repo names matches PRs in the repo they moved to.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import yaml
+from typer.testing import CliRunner
+
+from src.app import api_check as api
+from src.app import send_guard
+from src.app.authz_check import Refused
+
+ROOT = Path(__file__).resolve().parents[1]
+CASES = json.loads((ROOT / "tests/fixtures/send_guard_cases.json").read_text())
+GUARD_CJS = ROOT / "agents/qa-runner/scripts/send-guard.cjs"
+EXECUTOR = ROOT / "agents/qa-runner/scripts/api-check.cjs"
+HARNESS = ROOT / "tests/js/api_check_executor_harness.cjs"
+EXAMPLE = ROOT / "securitytests/api_checks.example.yaml"
+needs_node = pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+
+
+# --- send guard -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("case", CASES, ids=[f"{c['method']} {c['url'][-40:]}" for c in CASES])
+def test_send_guard_cases(case):
+    why = send_guard.refusal(case["method"], case["url"], case.get("extra") or [])
+    assert bool(why) == case["refused"], f"{case['why']}: {why}"
+
+
+@needs_node
+def test_js_guard_agrees_with_python_on_every_case_and_has_the_same_floor():
+    script = ("const g=require(process.argv[1]);const c=JSON.parse(require('fs').readFileSync(0,'utf8'));"
+              "process.stdout.write(JSON.stringify({floor:g.FLOOR,got:c.map(x=>!!g.refusal(x.method,x.url,x.extra||[]))}))")
+    r = subprocess.run(["node", "-e", script, str(GUARD_CJS)], input=json.dumps(CASES), capture_output=True,
+                       text=True, timeout=30, check=True)
+    out = json.loads(r.stdout)
+    assert out["got"] == [c["refused"] for c in CASES]
+    assert out["floor"] == send_guard.FLOOR
+
+
+def test_send_guard_is_not_role_aware_an_anonymous_send_is_refused():
+    # "It would be a 401 anyway" is what the check tests; if auth failed open it would send.
+    assert send_guard.refusal("POST", "https://integ-x.example.com/api/v1/envelopes/e/send")
+
+
+# --- runner http_request ------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_http_request_send_guard_refuses_before_sending(tmp_path, monkeypatch):
+    from src.uat_mcp import server
+
+    class Boom:
+        def __init__(self, *a, **k):
+            raise AssertionError("a guarded request reached the network")
+
+    monkeypatch.setattr(server.httpx, "AsyncClient", Boom)
+    monkeypatch.setenv("UAT_HTTP_SEND_GUARD", "1")
+    monkeypatch.delenv("UAT_HTTP_REFUSED_PATHS", raising=False)
+    env = {**server._env(), "evidence": str(tmp_path), "hosts": {"integ-api.example.com"}, "methods": set()}
+    for method, url in (("POST", "https://integ-api.example.com/api/v1/envelopes/e/send"),
+                        ("GET", "https://integ-api.example.com/api/v1/envelopes/e/resend"),
+                        ("POST", "https://integ-api.example.com/api/envelopes/e/inPersonVerificationCode")):
+        out = await server._http(env, {"method": method, "url": url})
+        assert out["error"] == "send_guard_refused", url
+        assert "Nothing was sent" in out["message"]
+    assert not list(tmp_path.rglob("*.json"))
+
+
+def test_refused_paths_env_that_is_not_a_list_refuses_everything(monkeypatch):
+    from src.uat_mcp import server
+
+    monkeypatch.delenv("UAT_HTTP_SEND_GUARD", raising=False)
+    monkeypatch.setenv("UAT_HTTP_REFUSED_PATHS", "not json")
+    env = server._guard_env()
+    assert env["send_guard"] is True
+    assert send_guard.refusal("GET", "/healthcheck", env["refused_paths"])
+    monkeypatch.setenv("UAT_HTTP_REFUSED_PATHS", "")
+    assert server._guard_env() == {"send_guard": False, "refused_paths": []}
+
+
+def test_profile_send_guard_keys_are_validated_and_reach_the_leg(tmp_path):
+    from src.cli.commands import uat_run_cmd
+
+    (tmp_path / "s.json").write_text(json.dumps({"permissions": {"deny": list(uat_run_cmd.KEYCHAIN_DENY)}}))
+    base = {"repos": ["acme/api"], "surfaces": ["backend_http"], "agent": "qa-runner", "cwd": str(tmp_path),
+            "settings": str(tmp_path / "s.json"), "http_allowed_hosts": ["integ-api.example.com"]}
+    assert uat_run_cmd._check_profile("p", {**base, "http_send_guard": True}) is None
+    assert "true or false" in uat_run_cmd._check_profile("p", {**base, "http_send_guard": "yes"})
+    assert "regex" in uat_run_cmd._check_profile("p", {**base, "http_refused_paths": ["(bad"]})
+    assert "list of path regexes" in uat_run_cmd._check_profile("p", {**base, "http_refused_paths": "x"})
+    run = {"ticket_key": "SK-1", "run_id": 1, "evidence_dir": str(tmp_path)}
+    prompt = uat_run_cmd.build_prompt(run, "p", {**base, "http_send_guard": True})
+    assert "send_guard: on" in prompt
+    assert "send_guard: on" not in uat_run_cmd.build_prompt(run, "p", base)
+
+
+# --- plan -------------------------------------------------------------------------------------------
+
+
+def _config(tmp_path, **over) -> dict:
+    data = yaml.safe_load(EXAMPLE.read_text())
+    data["objects"] = {"thingId": "B1"}
+    data.update(over)
+    data["_path"] = str(tmp_path / "partner-api.yaml")
+    return data
+
+
+def test_example_file_is_a_valid_preview_with_no_go_token(tmp_path):
+    config = yaml.safe_load(EXAMPLE.read_text())
+    config["_path"] = str(tmp_path / "x.yaml")
+    plan = api.build_plan(config, preview=True)
+    assert "thingId" in plan.missing
+    with pytest.raises(Refused, match="no go token"):
+        plan.go_token("20261221")
+    with pytest.raises(Refused, match="unset"):
+        api.build_plan(config)
+
+
+def test_plan_go_token_names_the_exact_request_set(tmp_path):
+    plan = api.build_plan(_config(tmp_path))
+    token = plan.go_token("20261221")
+    assert token.startswith("go-api-") and token.endswith(f"-{len(plan.requests)}q-20261221")
+    other = api.build_plan(_config(tmp_path, objects={"thingId": "B2"}))
+    assert other.go_token("20261221") != token
+    assert plan.accounts == ["a", "b"]
+
+
+@pytest.mark.parametrize("check, why", [
+    ({"role": "anon", "method": "POST", "url": "{base}/things/{thingId}/send", "expect": [401]}, "send guard"),
+    ({"role": "anon", "method": "POST", "url": "{base}/things/{thingId}/cancel", "expect": [401]}, "send guard"),
+    ({"role": "b", "method": "DELETE", "url": "{base}/things/{thingId}", "expect": [401]}, "only an anonymous"),
+    ({"role": "garbage", "method": "POST", "url": "{base}/things", "expect": [401]}, "only an anonymous"),
+    ({"role": "anon", "method": "POST", "url": "{base}/things", "expect": [401], "body": {"a": 1}}, "body"),
+    ({"role": "b", "method": "GET", "url": "https://integ-other.example.com/x", "expect": [200]}, "origin"),
+    ({"role": "anon", "method": "GET", "url": "https://integ-other.example.com/x", "expect": [401]}, "allow list"),
+    ({"role": "anon", "method": "GET", "url": "https://prod-api.example.com/x", "expect": [401]}, "production"),
+    ({"role": "anon", "method": "GET", "url": "{base}/things", "expect": [200]}, "2xx"),
+    ({"role": "b", "method": "GET", "url": "{base}/things", "expect": [200], "headers": {"Authorization": "x"}}, "header"),
+    ({"role": "root", "method": "GET", "url": "{base}/things", "expect": [200]}, "role"),
+    ({"role": "anon", "kind": "spec", "method": "POST", "url": "{origin}/docs/openapi.json", "expect": [200]}, "spec"),
+])
+def test_plan_refuses_unsafe_checks(tmp_path, check, why):
+    config = _config(tmp_path, checks=[{"id": "x", **check}])
+    with pytest.raises(Refused, match=why):
+        api.build_plan(config)
+
+
+def test_plan_caps_requests(tmp_path):
+    checks = [{"id": f"c{i}", "role": "anon", "method": "GET", "url": "{base}/things", "expect": [401]}
+              for i in range(api.MAX_REQUESTS + 1)]
+    with pytest.raises(Refused, match="cap"):
+        api.build_plan(_config(tmp_path, checks=checks, max_requests=999))
+
+
+def test_runtime_user_id_signs_that_account_in(tmp_path):
+    checks = [{"id": "obo", "role": "b", "method": "GET", "url": "{base}/things/{thingId}?onBehalfOf={a_uid}",
+               "expect": [403]}]
+    plan = api.build_plan(_config(tmp_path, checks=checks))
+    assert plan.accounts == ["a", "b"]
+    assert "{a_uid}" in plan.requests[0].url
+
+
+def test_change_picks_areas_and_spec_operations(tmp_path):
+    routes = {"operations": [
+        {"operationId": "listThings", "method": "GET", "path": "/api/v1/things", "source_file": "src/routes/v1/things/list.ts"},
+        {"operationId": "getThing", "method": "GET", "path": "/api/v1/things/{id}", "source_file": "src/routes/v1/things/get.ts"},
+        {"operationId": "health", "method": "GET", "path": "/api/v1/other", "source_file": "src/routes/v1/other.ts"}]}
+    config = _config(tmp_path)
+    narrow_off = api.build_plan(config, changed=["services/unrelated/x.ts"], routes=routes)
+    assert "narrow-scope" not in [r.id for r in narrow_off.requests]
+    assert any("narrow-scope" in s for s in narrow_off.skipped)
+    plan = api.build_plan(config, changed=["svc/src/routes/v1/things/list.ts"], routes=routes)
+    assert "narrow-scope" in [r.id for r in plan.requests]
+    assert [r for r in plan.requests if r.kind == "spec"][0].operations == ["listThings"]
+    full = api.build_plan(config, routes=routes)
+    assert [r for r in full.requests if r.kind == "spec"][0].operations == ["listThings", "getThing", "health"]
+    b_own = [r for r in full.requests if r.id == "b-own"][0]
+    assert b_own.operation == "getThing"          # matched on the template, not the filled-in id
+
+
+def test_routes_from_source_and_openapi(tmp_path):
+    src = tmp_path / "svc" / "src"
+    (src / "routes" / "v1").mkdir(parents=True)
+    (src / "routes" / "v1" / "things.ts").write_text("""
+export const a = defineRoute<{
+  Params: X;
+}>({
+  method: 'GET',
+  url: '/things/:thingId',
+  scopes: readThings,
+  delegation: true,
+  schema: { operationId: 'getThing', tags: ['Things'] },
+});
+export const b = defineRoute({ method: 'POST', url: '/things/:thingId/send', scopes: manageThings,
+  schema: { operationId: 'sendThing' } });
+""")
+    (src / "routes" / "v1" / "things.test.ts").write_text("operationId: 'ignored'")
+    ops = api.routes_from_source(src, "/api/v1")
+    assert [(o["operationId"], o["method"], o["path"]) for o in ops] == [
+        ("getThing", "GET", "/api/v1/things/{thingId}"), ("sendThing", "POST", "/api/v1/things/{thingId}/send")]
+    assert ops[0]["source_file"] == "src/routes/v1/things.ts" and ops[0]["delegation"] is True
+    spec = {"paths": {"/api/v1/things/{thingId}": {"get": {"operationId": "getThing", "x-scopes": [["t.read"]]},
+                                                  "parameters": []}}}
+    assert api.routes_from_openapi(spec) == [{"operationId": "getThing", "method": "GET",
+                                             "path": "/api/v1/things/{thingId}", "scopes": [["t.read"]],
+                                             "source_file": None}]
+    with pytest.raises(Refused, match="twice"):
+        api.snapshot(ops + ops, source="x")
+
+
+# --- accounts and Keychain --------------------------------------------------------------------------
+
+
+def test_accounts_refuse_shared_or_identical_logins(tmp_path):
+    plan = api.build_plan(_config(tmp_path))
+    protected = [{"alias": "agent2", "identities": ["qa-agent2@example.com"]}]
+    ok = {"a": {"login": "sec-a@example.com"}, "b": {"login": "sec-b@example.com"}}
+    assert len(api.check_accounts({}, plan, protected, ok)) == 2
+    with pytest.raises(Refused, match="protected shared account agent2"):
+        api.check_accounts({}, plan, protected, {**ok, "a": {"login": "QA-Agent2@example.com"}})
+    with pytest.raises(Refused, match="same login"):
+        api.check_accounts({}, plan, protected, {"a": ok["a"], "b": ok["a"]})
+    with pytest.raises(Refused, match="no protected accounts"):
+        api.check_accounts({}, plan, [], ok)
+
+
+def test_logins_come_from_keychain_items_by_account_field(tmp_path):
+    calls = []
+
+    def run(argv, **kw):
+        calls.append(argv)
+        assert "input" not in kw
+        item = argv[argv.index("-a") + 1]
+        svc = argv[argv.index("-s") + 1]
+        values = {"email": f"{svc}@example.com", "password": f"pw-{svc}", "totp": ""}
+        v = values[item]
+        return SimpleNamespace(returncode=0 if v else 44, stdout=v + "\n" if v else "", stderr="")
+
+    plan = api.build_plan(_config(tmp_path))
+    logins = api.resolve_logins(_config(tmp_path), plan, run=run)
+    assert logins["a"] == {"login": "tpb-authz:account-a@example.com", "password": "pw-tpb-authz:account-a", "totp": ""}
+    assert all(c[:2] == ["security", "find-generic-password"] and "-a" in c for c in calls)
+
+
+# --- executor ---------------------------------------------------------------------------------------
+
+
+def test_run_executor_sends_secrets_on_stdin_only_and_scrubs_its_output(tmp_path):
+    seen = {}
+
+    def run(argv, **kw):
+        seen["argv"], seen["input"], seen["env"] = argv, kw["input"], kw.get("env")
+        out = [{"id": "x", "status": 200, "error": "echo pw-secret-123"}, {"blocked": "POST h/send"}, {"done": True}]
+        return SimpleNamespace(returncode=0, stdout="\n".join(json.dumps(o) for o in out), stderr="")
+
+    blocked: list[str] = []
+    res = api.run_executor({"requests": []}, {"a": {"login": "a@x", "password": "pw-secret-123", "totp": "T0TP"}},
+                           run=run, blocked=blocked)
+    assert "pw-secret-123" not in json.dumps(seen["argv"]) and "pw-secret-123" in seen["input"]
+    assert "pw-secret-123" not in json.dumps(res)
+    assert blocked == ["POST h/send"]
+
+    def fatal(argv, **kw):
+        return SimpleNamespace(returncode=4, stdout=json.dumps({"fatal": "sign-in for a: pw-secret-123"}), stderr="")
+
+    with pytest.raises(Refused) as e:
+        api.run_executor({"requests": []}, {"a": {"login": "a", "password": "pw-secret-123"}}, run=fatal)
+    assert "pw-secret-123" not in str(e.value)
+
+
+def test_runner_env_reads_only_runner_keys_and_caller_wins(tmp_path):
+    f = tmp_path / "qa-runner.env"
+    f.write_text("UAT_PLAYWRIGHT=~/pw\nexport QA_RUNNER_IDP_HOST='id.example.com'\nSECRET=x\nUAT_KEEP=file\n")
+    env = api.runner_env({"UAT_KEEP": "caller", "HOME": str(tmp_path)}, file=str(f))
+    assert env["QA_RUNNER_IDP_HOST"] == "id.example.com" and env["UAT_KEEP"] == "caller"
+    assert env["UAT_PLAYWRIGHT"].endswith("/pw") and "SECRET" not in env
+
+
+@needs_node
+@pytest.mark.parametrize("scenario", ["normal", "leak", "stopped"])
+def test_executor_in_a_fake_browser(scenario):
+    r = subprocess.run(["node", str(HARNESS), str(EXECUTOR), scenario], capture_output=True, text=True, timeout=60)
+    out = json.loads(r.stdout)
+    assert "crash" not in out, out.get("crash")
+    emitted = {e["id"]: e for e in out["emitted"] if "id" in e}
+    text = json.dumps(out["emitted"])
+    for token in out["issued"].values():
+        assert token not in text                       # the token never leaves the page
+    assert "PW-A-secret" not in text and "JBSWY3DPEHPK3PXP" not in text
+    sent = [(f["method"], f["url"]) for f in out["fetched"]]
+    assert not any(u.endswith("/send") or "evil" in u for _, u in sent)
+    assert not any(m == "DELETE" for m, _ in sent)
+    assert out["totp"] == ["287082", "081804"]          # RFC 6238 vectors
+    d = out["decisions"]
+    assert d == {"sendPost": "abort", "credWrite": "abort", "anonWrite": "continue", "offHost": "abort",
+                 "oktaToken": "continue", "oktaSendCode": "abort", "oktaCdnGet": "continue", "oktaCdnPost": "abort"}
+    if scenario == "stopped":
+        assert out["code"] == 3 and all(e.get("stopped") or e.get("refused") for e in emitted.values())
+        assert not [u for _, u in sent if "/api/" in u]
+        return
+    assert out["code"] == 0
+    assert emitted["send"]["refused"].startswith("send guard")
+    assert "credential" in emitted["cred-write"]["refused"] and "not allowed" in emitted["off-host"]["refused"]
+    assert emitted["no-token"]["status"] == 401 and emitted["garbage"]["status"] == 401
+    assert emitted["obo"]["status"] == 403 and emitted["narrow"]["code"] == "FORBIDDEN"
+    assert emitted["spec"]["spec"] == {"missing": ["goneThing"], "no_scope": ["getThing"], "count": 2}
+    auth = {f["url"]: f["auth"] for f in out["fetched"] if "/api/v1/things/B1?onBehalfOf" in f["url"]}
+    assert list(auth)[0].endswith("onBehalfOf=00uAAAA")
+    anon = [f for f in out["fetched"] if f["method"] == "POST" and f["url"].endswith("/api/v1/things")]
+    assert anon and anon[0]["auth"] is None
+    if scenario == "leak":
+        assert emitted["a-cross"]["status"] == 200
+
+
+# --- judging and the CLI -----------------------------------------------------------------------------
+
+
+def _verdicts(tmp_path, results):
+    plan = api.build_plan(_config(tmp_path))
+    return {v["check"]: v for v in api.judge(plan, results)}, plan
+
+
+def test_judge_finding_control_and_spec(tmp_path):
+    ok = [{"id": "health", "status": 200}, {"id": "b-own", "status": 200}, {"id": "a-cross", "status": 404, "code": "NOT_FOUND"},
+          {"id": "spec", "status": 200, "spec": {"missing": ["x"], "no_scope": []}}, {"id": "anon-create", "refused": "send guard: y"}]
+    v, _ = _verdicts(tmp_path, ok)
+    assert v["a-cross"]["outcome"] == "pass" and v["spec"]["outcome"] == "fail"
+    assert v["anon-create"]["outcome"] == "refused_by_guard" and v["no-token"]["outcome"] == "inconclusive"
+    v, _ = _verdicts(tmp_path, [{"id": "b-own", "status": 200}, {"id": "a-cross", "status": 200}])
+    assert v["a-cross"]["outcome"] == "finding"
+    v, _ = _verdicts(tmp_path, [{"id": "b-own", "status": 500}, {"id": "a-cross", "status": 404, "code": "NOT_FOUND"}])
+    assert v["a-cross"]["outcome"] == "inconclusive" and "control" in v["a-cross"]["why"]
+    assert api.overall(list(v.values())) == "fail"
+
+
+def _cli_config(tmp_path) -> Path:
+    data = yaml.safe_load(EXAMPLE.read_text())
+    data["objects"] = {"thingId": "B1"}
+    data["evidence_dir"] = str(tmp_path / "ev")
+    data["stop_file"] = str(tmp_path / "STOP")
+    data["routes_file"] = "routes.json"
+    p = tmp_path / "partner-api.yaml"
+    p.write_text(yaml.safe_dump(data))
+    return p
+
+
+def test_cli_dry_run_refresh_and_go(tmp_path, monkeypatch):
+    from src.cli.main import app
+
+    cfg = _cli_config(tmp_path)
+    src = tmp_path / "svc" / "src" / "routes"
+    src.mkdir(parents=True)
+    (src / "t.ts").write_text("defineRoute({ method: 'GET', url: '/things/:id', scopes: r, schema: { operationId: 'getThing' } })")
+    runner = CliRunner()
+    r = runner.invoke(app, ["api-check", "--targets-file", str(cfg), "--refresh-routes", "--from-source",
+                            str(tmp_path / "svc" / "src")])
+    assert r.exit_code == 0, r.output
+    assert json.loads((tmp_path / "routes.json").read_text())["count"] == 1
+    r = runner.invoke(app, ["api-check", "--targets-file", str(cfg), "--dry-run"])
+    assert r.exit_code == 0, r.output
+    assert "NOTHING SENT" in r.output and "(getThing)" in r.output
+    token = r.output.split("--go ")[1].split()[0]
+    r = runner.invoke(app, ["api-check", "--targets-file", str(cfg), "--go", "go-api-wrong"])
+    assert r.exit_code == 2 and "REFUSED" in r.output
+
+    monkeypatch.setattr("src.cli.commands.api_check_cmd._protected",
+                        lambda p: [{"alias": "agent2", "identities": ["agent2@example.com"]}])
+    monkeypatch.setattr(api, "resolve_logins", lambda c, p, run=None: {
+        "a": {"login": "a@example.com", "password": "PW-AAA-123", "totp": ""},
+        "b": {"login": "b@example.com", "password": "PW-BBB-123", "totp": ""}})
+    leak = {"b-own": 200, "a-cross": 200}
+
+    def fake_exec(payload, logins, blocked=None, **kw):
+        assert logins["a"]["password"] == "PW-AAA-123"
+        return [{"id": q["id"], "status": leak.get(q["id"], 401), "body_sha": "abc", "error": "PW-AAA-123"}
+                for q in payload["requests"]]
+
+    monkeypatch.setattr(api, "run_executor", fake_exec)
+    r = runner.invoke(app, ["api-check", "--targets-file", str(cfg), "--go", token])
+    assert r.exit_code == 1, r.output                 # A read B's thing: a finding
+    run_dir = next((tmp_path / "ev" / "partner-api").iterdir())
+    written = "".join(p.read_text() for p in run_dir.iterdir())
+    assert "PW-AAA-123" not in written + r.output
+    assert (run_dir / "finding-a-cross.md").exists()
+    (tmp_path / "STOP").write_text("")
+    r = runner.invoke(app, ["api-check", "--targets-file", str(cfg), "--go", token])
+    assert r.exit_code == 2 and "kill switch" in r.output
+
+
+# --- deploy discovery (n39 deploy source) ---------------------------------------------------------
+
+
+def test_digest_pinned_tag_still_names_its_commit():
+    from src.app.deploy_state import commit_of_tag
+
+    assert commit_of_tag("ssAP-4266_docs-navigation-1348441@sha256:" + "6f" * 32) == "1348441"
+    assert commit_of_tag("release-1.96.0-6f8dbf9") == "6f8dbf9"
+    assert commit_of_tag("latest@sha256:" + "ab" * 32) is None
+
+
+PIPELINE = """argo-pipeline:
+  pipelines:
+    svc-apidocs:
+      argocdLink: argo-apps?view=list&resource=name%3A*.svc-api
+      harborRepoName: old.apidocs
+      trigger:
+        repoName: mono
+      simpleSteps:
+        steps:
+          - - type: harbor
+              parameters:
+                subfolder-path: docs/apidocs
+"""
+
+
+def test_pipeline_subfolder_is_the_context_and_the_argo_app_is_an_alias():
+    from src.app.build_targets import parse_service_pipeline
+
+    svcs = parse_service_pipeline(PIPELINE, "team/pipelines/svc-apidocs/values.yaml")
+    assert [(s["service"], s["context"], s.get("alias_of")) for s in svcs] == [
+        ("old.apidocs", "docs/apidocs", None), ("svc-api", "docs/apidocs", "old.apidocs")]
+
+
+def test_files_under_a_docs_build_context_ship():
+    from src.app.build_targets import ships_change
+
+    assert ships_change("docs/apidocs", ["docs/apidocs/src/app.ts"]) is True
+    assert ships_change("docs/apidocs", ["docs/apidocs/README.md"]) is None
+    assert ships_change("services/user", ["docs/apidocs/src/app.ts"]) is None   # still never guessed
+
+
+@pytest.mark.asyncio
+async def test_trigger_discovery_reaches_values_under_the_argo_app_name():
+    from src.app.build_targets import discover_deployments
+
+    tree = ["team/pipelines/svc-apidocs/values.yaml", "team/svc-api/integ.integ-west/values.yaml",
+            "team/svc-api/prod.prod-west/values.yaml", "team/other/integ/values.yaml"]
+    searched = {}
+
+    class GH:
+        async def list_tree(self, repo, ref):
+            return tree
+
+        async def search_code_hits(self, q, scope, max_hits=8):
+            searched["max_hits"] = max_hits
+            return [{"repo": "acme/deploys", "path": "team/pipelines/svc-apidocs/values.yaml"}]
+
+        async def fetch_files_at_ref(self, repo, ref, paths):
+            return {p: PIPELINE for p in paths if p.endswith("svc-apidocs/values.yaml")}
+
+    pr = {"repository": "acme/mono", "files_changed": [{"filename": "docs/apidocs/src/app.ts"}]}
+    out = await discover_deployments(GH(), [pr], deployments_repos=["acme/deploys"])
+    assert out["deploy_sources"]["acme/mono"] == {
+        "integ.integ-west (svc-api)": "acme/deploys/team/svc-api/integ.integ-west/values.yaml",
+        "prod.prod-west (svc-api)": "acme/deploys/team/svc-api/prod.prod-west/values.yaml"}
+    assert out["deploy_services"]["acme/mono"]["integ.integ-west (svc-api)"]["context"] == "docs/apidocs"
+    assert searched["max_hits"] >= 50
+
+
+# --- risk profiles follow repo moves -------------------------------------------------------------------
+
+
+def test_risk_profile_for_old_repo_names_matches_the_repo_they_moved_to(monkeypatch):
+    from src.app import repo_moves
+    from src.app.config import settings
+    from src.app.risk_profiles import parse_profile
+
+    monkeypatch.setattr(settings, "repo_moves", {"acme/sign.sender.envelope": {"repo": "acme/sign", "commit_map": "m.tsv"},
+                                                 "acme/forms-ui": "acme/forms-mono"})
+    repo_moves.clear_cache()
+    prof = parse_profile("---\nname: Sign\nmatch:\n  repos: [\"sign.sender.envelope\"]\n---\nbody\n", Path("sign.md"))
+    assert prof.matches("x", {"pull_requests": [{"repository": "acme/sign"}]})
+    assert prof.matches("x", {"pull_requests": [{"url": "https://github.com/acme/sign/pull/53"}]})
+    assert not prof.matches("x", {"pull_requests": [{"repository": "acme/forms-mono"}]})
+    assert not prof.matches("x", {"pull_requests": [{"repository": "acme/signature"}]})
+    monkeypatch.setattr(settings, "repo_moves", {})
+    assert not prof.matches("x", {"pull_requests": [{"repository": "acme/sign"}]})

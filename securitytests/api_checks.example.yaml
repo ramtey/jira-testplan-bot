@@ -1,0 +1,78 @@
+# Shape of ~/.config/jira-testplan-bot/api_checks/<product>.yaml (n39 api-check).
+# Copy it there and fill in your team's values. Never commit the filled-in
+# file: it names real hosts, routes and object ids. Every value below is a
+# placeholder; the check refuses placeholder object ids, so this cannot run.
+#
+#   testplan api-check --product <product> --refresh-routes --from-source <service>/src   # or --from-openapi spec.json
+#   testplan api-check --product <product> --preflight
+#   testplan api-check --product <product> --dry-run [--changed-file <path> ...]
+#   testplan api-check --product <product> --go <token the dry run printed>
+#
+# Every authenticated request is sent from inside a page signed in with the
+# API's own browser sign-in (OAuth code + PKCE from the spec's oauth2 scheme).
+# The token stays in that page's memory. Nothing that could email or text a
+# person is ever sent (src/app/send_guard.py), whatever the role.
+
+product: partner-api               # the file name, and the evidence folder
+title: Example Partner API
+page_url: https://integ-api.example.com/docs     # its origin hosts the API, the spec and the sign-in callback
+base_url: https://integ-api.example.com/api/v1   # {base} in check urls; {origin} is page_url's origin
+
+# Explicit allow list: named integ hosts only (integ-*, *-integ, *-integ-*),
+# https, never "prod". The identity provider is allowed for sign-in only.
+allowed_hosts:
+  - integ-api.example.com
+
+signin:
+  spec_url: /docs/openapi.json     # where the executor reads the oauth2 authorization-code flow
+  scopes: [things.read, things]    # the full token
+  narrow_scopes: [things.read]     # the narrow token, for "missing scope is 403" checks
+  idp_hosts: []                    # extra sign-in hosts; the spec's authorize/token hosts are added at run time
+
+# Route snapshot the checks are cross-checked against, and the spec check's
+# default operation list. Refresh it whenever the API changes.
+routes_file: partner-api.routes.json   # relative to this file
+routes_prefix: /api/v1
+
+# Dedicated test accounts, never shared QA logins (the n35 protected-accounts
+# file is checked). One Keychain service each, with items told apart by their
+# account field: email, password and (if the login has an authenticator app)
+# totp, the base32 secret. Set "login" here to skip the email item.
+accounts:
+  a: {keychain: "tpb-authz:account-a"}
+  b: {keychain: "tpb-authz:account-b"}
+
+# Objects account B owns. A placeholder blocks the go token.
+objects:
+  thingId: REPLACE-with-B-owned-id
+
+evidence_dir: ~/.local/share/jira-testplan-bot/api-checks
+stop_file: ~/.agents/AUTHZ_STOP    # shared kill switch with authz-check
+min_interval_s: 1                  # floor 1s
+max_requests: 30                   # ceiling 30
+send_guard_extra: []               # team regexes the send guard also refuses (path); can only add
+
+# Which check areas a change touches (regexes on the changed file paths).
+# "baseline" checks always run; with no --changed-file every check runs.
+selectors:
+  - {paths: ["src/routes/v1/things/"], areas: [things]}
+
+# Roles: a, b (full token) · a_narrow, b_narrow (narrow_scopes) · anon (no
+# Authorization) · garbage (a made-up bearer). Only anon may use a write
+# method, never with a body. Only a or b may expect a 2xx on an API route.
+# requires: the control that must pass for this check to count.
+# expect_code: the error code in the JSON body ({"code": "..."}).
+checks:
+  - {id: health, title: Service health, role: anon, method: GET, url: "{origin}/healthcheck", expect: [200]}
+  - {id: no-token, title: No token is refused, role: anon, method: GET, url: "{base}/things", expect: [401]}
+  - {id: garbage-token, title: A made-up token is refused, role: garbage, method: GET, url: "{base}/things", expect: [401]}
+  - {id: b-own, title: B reads B's thing (control), role: b, method: GET, url: "{base}/things/{thingId}", expect: [200]}
+  - {id: a-cross, title: A reads B's thing, role: a, method: GET, url: "{base}/things/{thingId}",
+     expect: [404], expect_code: [NOT_FOUND], requires: b-own}
+  - {id: on-behalf-of, title: onBehalfOf naming another user, role: b, method: GET,
+     url: "{base}/things/{thingId}?onBehalfOf={a_uid}", expect: [403, 404], requires: b-own, finding_if_ok: true}
+  - {id: narrow-scope, title: Read-only token cannot manage, role: b_narrow, method: GET, url: "{base}/admin-things",
+     expect: [403], expect_code: [FORBIDDEN], area: things}
+  - {id: anon-create, title: Anonymous create is refused, role: anon, method: POST, url: "{base}/things", expect: [401]}
+  - {id: spec, title: Spec declares the changed routes with scopes, role: anon, kind: spec, method: GET,
+     url: "{origin}/docs/openapi.json", expect: [200]}

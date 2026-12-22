@@ -45,9 +45,16 @@ def parse_tag(values_text: str) -> str | None:
     return m.group(1) if m else None
 
 
+_DIGEST_RE = re.compile(r"@sha256:[0-9a-f]{64}$", re.I)
+
+
 def commit_of_tag(tag: str | None) -> str | None:
-    """The commit a tag was built from, when the tag ends in one."""
-    m = _SHA_SUFFIX_RE.search(tag or "")
+    """The commit a tag was built from, when the tag ends in one.
+
+    A tag pinned to its image digest (``branch-1348441@sha256:<64 hex>``) is
+    read without the digest: the digest names the image bytes, not a commit.
+    """
+    m = _SHA_SUFFIX_RE.search(_DIGEST_RE.sub("", tag or ""))
     return m.group(1) if m else None
 
 

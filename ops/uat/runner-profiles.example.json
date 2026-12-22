@@ -127,5 +127,32 @@
         }
       }
     }
+  },
+  "partner-api": {
+    "repos": [
+      "your-org/monorepo"
+    ],
+    "surfaces": [
+      "backend_http"
+    ],
+    "agent": "qa-runner",
+    "cwd": "/abs/path/to/uat-walkthroughs",
+    "settings": "/abs/path/to/.config/jira-testplan-bot/uat-runner-settings-readonly.json",
+    "http_allowed_hosts": [
+      "integ-api.example.com"
+    ],
+    "http_allowed_methods": [
+      "GET",
+      "HEAD"
+    ],
+    "http_send_guard": true,
+    "http_refused_paths": [
+      "^/api/v1/legacy-notify/"
+    ],
+    "context": {
+      "scripts_dir": "/abs/path/to/.claude/agents/qa-runner/scripts",
+      "read_only": "read-only leg: anonymous http_request GET/HEAD only; anything that writes is not_run permission_denied",
+      "api_check": "signed-in checks run only through `testplan api-check --product partner-api` with the day's go token; a case that needs a signed-in account is not_run needs_client_token"
+    }
   }
 }

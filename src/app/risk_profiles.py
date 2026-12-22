@@ -74,13 +74,37 @@ class RiskProfile:
     ids: set[str] = field(default_factory=set)
 
     def matches(self, summary: str | None, development_info: dict | None) -> bool:
+        moved = _moved_to(self.repos)
         for repo in _repositories(development_info):
             if any(r.lower() in repo for r in self.repos):
+                return True
+            # A profile written before its repos moved (REPO_MOVES: 27 DigiSign
+            # repos imported into one) still matches PRs in the repo they
+            # moved to, without anyone rewriting the profile.
+            if any(repo == new or repo.endswith(f"/{new}") or f"/{new}/" in repo for new in moved):
                 return True
         text = summary or ""
         if any(p.search(text) for p in self.exclude_summary):
             return False
         return any(p.search(text) for p in self.summary)
+
+
+def _moved_to(entries: list[str]) -> set[str]:
+    """The repos (lower case) that repos named by ``entries`` moved to.
+
+    An entry matches a moved repo the same way it matches a PR's repo: as a
+    substring of its ``owner/name``. Never raises: no moves configured, or a
+    config that cannot be read, is no moves.
+    """
+    if not entries:
+        return set()
+    try:
+        from .repo_moves import moves
+        configured = moves()
+    except Exception:
+        return set()
+    wanted = [e.lower() for e in entries if e]
+    return {m.new.lower() for old, m in configured.items() if any(w in old for w in wanted)}
 
 
 def _repositories(development_info: dict | None) -> list[str]:

@@ -251,7 +251,10 @@ def names_repo(text: str, repo_name: str) -> bool:
 # (``harborRepoName``), the Argo app (``app-name``) and the Dockerfile; the
 # app's per-environment values files carry the tag.
 
-_PIPE_KEY_RE = re.compile(r"^\s*-?\s*(harborRepoName|app-name|dockerfile)\s*:\s*[\"']?([^\"'\s#]+)", re.M)
+_PIPE_KEY_RE = re.compile(r"^\s*-?\s*(harborRepoName|app-name|dockerfile|subfolder-path|argocdLink)\s*:\s*"
+                          r"[\"']?([^\"'\s#]+)", re.M)
+# The Argo app a pipeline links to: ``...resource=name%3A*.digisign-api`` or ``name:*.x``.
+_ARGO_APP_RE = re.compile(r"name(?:%3A|:)\*?\.?([A-Za-z0-9][A-Za-z0-9_.-]*)", re.I)
 _API_NAME = re.compile(r"(?:^|[-_/])(?:api|server|backend|gateway|service|svc|worker)(?:$|[-_/])", re.I)
 _FUNCTIONS_NAME = re.compile(r"(?:^|[-_/])(?:functions?|lambdas?|cloud-functions)(?:$|[-_/])", re.I)
 _WEB_NAME = re.compile(r"(?:^|[-_/])(?:ui|web|frontend|site|portal|dashboard|spa|www|admin-ui)(?:$|[-_/])", re.I)
@@ -293,8 +296,24 @@ def parse_service_pipeline(text: str, path: str) -> list[dict]:
     names = found.get("app-name") or ([image] if image else [posixpath.basename(posixpath.dirname(path))])
     dockerfile = (found.get("dockerfile") or [None])[0]
     context = posixpath.dirname(dockerfile.lstrip("./")) if dockerfile else None
-    return [{"service": n, "image": image or n, "dockerfile": dockerfile, "context": context or None,
-             "kind": deployable_kind(n, context)} for n in names if n]
+    if not context and found.get("subfolder-path"):
+        # A monorepo pipeline builds from a folder (``subfolder-path:
+        # docs/apidocs``) with no dockerfile key: that folder is the context.
+        context = found["subfolder-path"][0].strip("./").strip("/") or None
+    out = [{"service": n, "image": image or n, "dockerfile": dockerfile, "context": context or None,
+            "kind": deployable_kind(n, context)} for n in names if n]
+    if not found.get("app-name") and out:
+        # The image may be named after an old repo (``digisign.apidocs``) while
+        # its values live under the Argo app's name (``digisign-api``). Offer
+        # that name too, as an alias tried only when the image name has no
+        # values directory.
+        for link in found.get("argocdLink") or []:
+            m = _ARGO_APP_RE.search(link)
+            if m and m.group(1) not in names:
+                out.append({**out[0], "service": m.group(1), "alias_of": out[0]["service"],
+                            "kind": deployable_kind(m.group(1), context)})
+                break
+    return out
 
 
 _NON_SHIPPING = re.compile(r"(^|/)(docs?|\.github)/|\.(md|mdx|txt)$|(^|/)(AGENTS|CLAUDE|README|CHANGELOG)[^/]*$", re.I)
@@ -308,7 +327,11 @@ def ships_change(context: str | None, changed: Iterable[str], service: str | Non
     monorepo); None when it cannot be told (root lockfiles, shared packages,
     no context known) — never guessed either way.
     """
-    files = [f for f in changed if f and not _NON_SHIPPING.search(f)]
+    ctx_dir = (context or "").strip("/")
+    # A file under the build context ships, even when the context itself sits
+    # under docs/ (a service built from docs/apidocs); its prose files don't.
+    files = [f for f in changed if f and (not _NON_SHIPPING.search(f) or (
+        ctx_dir and f.startswith(ctx_dir + "/") and not _NON_SHIPPING.search(f[len(ctx_dir) + 1:])))]
     if not context:
         # One shared Dockerfile built per app (``--build-arg APP=<name>``):
         # a changed file in a directory named for the service ships in it.
@@ -361,7 +384,8 @@ async def _services_by_trigger(github, code: str, deploy_repos: list[str],
         return
     name = short_name(code)
     try:
-        hits = await search(f'"repoName: {name}"', " ".join(f"repo:{d}" for d in listed), max_hits=20)
+        # A monorepo's pushes can trigger dozens of pipelines (DigiSign: 22).
+        hits = await search(f'"repoName: {name}"', " ".join(f"repo:{d}" for d in listed), max_hits=100)
     except Exception as e:
         out["errors"].append(f"could not search {', '.join(listed)} for the pipelines that build {code} "
                              f"under another name ({type(e).__name__}), so its deployments were not read")
@@ -379,10 +403,14 @@ async def _services_by_trigger(github, code: str, deploy_repos: list[str],
                 continue
             if not names_repo(texts[p], name):
                 continue
+            found_here: set[str] = set()
             for svc in parse_service_pipeline(texts[p], p):
+                if svc.get("alias_of") in found_here:
+                    continue
                 values = find_deploy_values(trees[drepo], svc["service"])
                 if not values:
                     continue
+                found_here.add(svc["service"])
                 srcs = out["deploy_sources"].setdefault(code, {})
                 svcs = out["deploy_services"].setdefault(code, {})
                 for env, vpath in values.items():
@@ -412,10 +440,14 @@ def _add_sibling_services(code: str, drepo: str, tree: list[str], paths: list[st
             continue
         if not names_repo(texts[p], name):
             continue
+        found_here: set[str] = set()
         for svc in parse_service_pipeline(texts[p], p):
+            if svc.get("alias_of") in found_here:
+                continue
             values = find_deploy_values(tree, svc["service"])
             if values and all(s["service"] != svc["service"] for s, _, _ in svcs):
                 svcs.append((svc, values, p))
+                found_here.add(svc["service"])
     if len(svcs) < 2:
         return
     srcs = out["deploy_sources"].setdefault(code, {})

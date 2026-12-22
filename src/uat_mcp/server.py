@@ -18,6 +18,11 @@ Environment:
     UAT_HTTP_ALLOWED_METHODS  comma-separated methods it may use (unset: any).
                             A read-only leg sets GET,HEAD: anything else is
                             refused before a request is sent.
+    UAT_HTTP_SEND_GUARD     "1": refuse any request that could email or text a
+                            real person (src/app/send_guard.py), whatever the
+                            method or host, before it is sent.
+    UAT_HTTP_REFUSED_PATHS  JSON list of extra path regexes the send guard
+                            refuses (only adds refusals; implies the guard).
     UAT_SIMULATOR_UDID      the leg's own simulator (mobile legs only). The
                             sim_settings tool acts on it and nothing else.
     UAT_ANDROID_SERIAL      the leg's own Android emulator (Android legs only).
@@ -48,7 +53,7 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import ImageContent, TextContent, Tool
 
-from ..app import backend_check
+from ..app import backend_check, send_guard
 from . import android, sim_settings
 from .redact import redact
 
@@ -68,7 +73,24 @@ def _env() -> dict:
         "methods": {m.strip().upper() for m in os.environ.get("UAT_HTTP_ALLOWED_METHODS", "").split(",") if m.strip()},
         "logs": os.environ.get("UAT_BACKEND_LOGS", "").strip(),
         "logs_why": os.environ.get("UAT_BACKEND_LOGS_WHY", "").strip(),
+        **_guard_env(),
     }
+
+
+def _guard_env() -> dict:
+    """The send guard's settings. A refused-paths value that is not a JSON list
+    of strings turns the guard on with a pattern that refuses everything: a
+    typo must never switch it off."""
+    raw = os.environ.get("UAT_HTTP_REFUSED_PATHS", "").strip()
+    extra: list[str] = []
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            extra = [str(p) for p in parsed] if isinstance(parsed, list) else ["("]
+        except ValueError:
+            extra = ["("]
+    on = os.environ.get("UAT_HTTP_SEND_GUARD", "").strip().lower() in ("1", "true", "yes") or bool(extra)
+    return {"send_guard": on, "refused_paths": extra}
 
 
 def _now() -> str:
@@ -522,6 +544,13 @@ async def _http(env: dict, args: dict) -> dict:
                            f"{', '.join(sorted(allowed_methods))}): it may only read. Nothing was sent. "
                            f"Record the case as not_run permission_denied naming the method and host; "
                            f"do not try another route."}
+    if env.get("send_guard"):
+        why = send_guard.refusal(method, url, env.get("refused_paths") or [])
+        if why:
+            return {"error": "send_guard_refused",
+                    "message": f"{why}. Nothing was sent. This leg never sends anything that could email or "
+                               f"text a real person. Record the case as not_run permission_denied quoting this "
+                               f"reason; do not try another route or method."}
     headers = {str(k): str(v) for k, v in (args.get("headers") or {}).items()}
     body = args.get("body")
     kwargs: dict[str, Any] = {"headers": headers}
