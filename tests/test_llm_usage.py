@@ -181,3 +181,20 @@ def test_served_counts_calls_by_the_model_and_speed_the_api_reported():
         return llm_usage.served_summary()
 
     assert asyncio.run(run()) == {"claude-opus-5-5|fast": 2, "claude-opus-5-6|standard": 1}
+
+
+def test_cache_read_multiplier_follows_the_published_price_table():
+    reads = {"cache_read_input_tokens": 1_000_000}
+    # $4 input: 0.05x -> $0.20 per million cached tokens (pricing page, 2026-12-22).
+    assert llm_usage.cost_of("claude-opus-5-5", reads) == Decimal("0.20")
+    assert llm_usage.cost_of("claude-opus-5-6", reads) == Decimal("0.20")
+    assert llm_usage.cost_of("claude-sonnet-5-5", reads) == Decimal("0.10")
+    # Fable 5.2 and 5.1: 0.025x; plain Fable 5 keeps the standard 0.1x.
+    assert llm_usage.cost_of("claude-fable-5-2", reads) == Decimal("0.20")
+    assert llm_usage.cost_of("claude-fable-5-1", reads) == Decimal("0.25")
+    assert llm_usage.cost_of("claude-fable-5", reads) == Decimal("1.00")
+    # Everything else stays at 0.1x.
+    assert llm_usage.cost_of("claude-opus-5", reads) == Decimal("0.50")
+    assert llm_usage.cost_of("claude-haiku-4-5", reads) == Decimal("0.10")
+    # Fast mode doubles the input price; the cache multiplier applies on top.
+    assert llm_usage.cost_of("claude-opus-5-5", reads, fast=True) == Decimal("0.40")

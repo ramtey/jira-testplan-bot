@@ -12,8 +12,11 @@ task, so a meter left over from the previous ticket would otherwise keep
 growing. Calls made while no meter is active are simply not counted.
 
 Prices are USD per million tokens, Anthropic first-party rates (checked
-2026-11-03). Cache writes bill at 1.25x input, cache reads at 0.1x input, and
-fast mode at 2x both. A model missing from the table still has its tokens
+2026-12-22 against platform.claude.com/docs/en/about-claude/pricing). Cache
+writes bill at 1.25x input. Cache reads bill at 0.1x input, except on the
+models in ``CACHE_READ_MULTIPLIERS`` (0.05x on Opus/Sonnet 5.5 and 5.6, 0.025x
+on Fable/Mythos 5.1 and 5.2). Fast mode is 2x input and output, and the cache
+multipliers apply on top of it. A model missing from the table still has its tokens
 counted; its cost is left out and the meter says so (``unpriced_models``)
 rather than reporting a cost that looks complete.
 
@@ -62,6 +65,18 @@ PRICES_PER_MTOK: dict[str, tuple[Decimal, Decimal]] = {
 
 CACHE_WRITE_MULTIPLIER = Decimal("1.25")
 CACHE_READ_MULTIPLIER = Decimal("0.1")
+# Models whose cache reads bill below the standard 0.1x. Longest prefix wins,
+# as in PRICES_PER_MTOK; "claude-fable-5" itself stays at 0.1x ($1/MTok).
+CACHE_READ_MULTIPLIERS: dict[str, Decimal] = {
+    "claude-fable-5-2": Decimal("0.025"),
+    "claude-mythos-5-2": Decimal("0.025"),
+    "claude-fable-5-1": Decimal("0.025"),
+    "claude-mythos-5-1": Decimal("0.025"),
+    "claude-opus-5-6": Decimal("0.05"),
+    "claude-opus-5-5": Decimal("0.05"),
+    "claude-sonnet-5-6": Decimal("0.05"),
+    "claude-sonnet-5-5": Decimal("0.05"),
+}
 FAST_MODE_MULTIPLIER = Decimal("2")
 _MTOK = Decimal(1_000_000)
 
@@ -150,6 +165,14 @@ def price_for(model: str | None) -> tuple[Decimal, Decimal] | None:
     return best[1] if best else None
 
 
+def cache_read_multiplier(model: str | None) -> Decimal:
+    best = None
+    for prefix, mult in CACHE_READ_MULTIPLIERS.items():
+        if model and model.startswith(prefix) and (best is None or len(prefix) > len(best[0])):
+            best = (prefix, mult)
+    return best[1] if best else CACHE_READ_MULTIPLIER
+
+
 def cost_of(model: str | None, usage: dict, *, fast: bool = False) -> Decimal | None:
     """USD cost of one response's usage, or None when the model is unpriced."""
     price = price_for(model)
@@ -166,7 +189,7 @@ def cost_of(model: str | None, usage: dict, *, fast: bool = False) -> Decimal | 
     total = (
         inp * in_price
         + cw * in_price * CACHE_WRITE_MULTIPLIER
-        + cr * in_price * CACHE_READ_MULTIPLIER
+        + cr * in_price * cache_read_multiplier(model)
         + out * out_price
     )
     return total / _MTOK
