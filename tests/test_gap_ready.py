@@ -90,7 +90,10 @@ async def test_eligible_detection(db):
         return await _fake_gap(db_, run)
 
     ready, skipped = await gap_ready.find_ready(db, gap_fn=gap_fn)
-    assert [r.run_id for r in ready] == [1, 2, 11]
+    # 3, 4 and 10 tested something and still hold a gap: partial (p3).
+    assert [r.run_id for r in ready] == [1, 2, 3, 4, 10, 11]
+    assert {r.run_id: r.kind for r in ready} == {1: "zero", 2: "zero", 3: "partial", 4: "partial",
+                                                 10: "partial", 11: "zero"}
     assert dict(skipped) == {9: "already has gap marks", 12: "no case a gap worker can try"}
     assert "no runner leg" in ready[0].why and "not_automatable x3" in ready[0].why
     assert "leg `files` (finished) reported every case Not Run" in ready[1].why
@@ -226,3 +229,101 @@ async def test_send_via_t3_reports_missing_binary(monkeypatch):
     monkeypatch.setattr(settings, "watch_gap_ready_t3_bin", "/nonexistent/t3")
     out = await gap_ready.send_via_t3(THREAD, "hi")
     assert out.ok is False and out.maybe_sent is False and "could not start" in out.detail
+
+
+# --- p3 (SK-3504): partial runs -------------------------------------------------
+
+
+def _partial_gap(covered: int, worker: list[str], blocked: list[str] | None = None):
+    async def gap_fn(db, run):
+        gap = ([{"id": i, "code": "missing_fixture", "worker_can_try": True} for i in worker]
+               + [{"id": i, "code": "pr_not_merged", "worker_can_try": False} for i in blocked or []])
+        return {"total_cases": covered + len(gap), "covered": covered, "worker_case_ids": list(worker),
+                "gap": gap, "counts": {"passed": covered, "failed": 0}}
+    return gap_fn
+
+
+async def test_zero_run_still_announces_as_before(db):
+    await _moved(db, "SK-1")
+    await _run(db, 1, "SK-1")
+    send = Sender()
+    result = await gap_ready.sweep(db, gap_fn=_fake_gap, send=send)
+    assert result.sent == [1]
+    msg = send.calls[0][1]
+    assert "with nothing tested by the automated runner" in msg and "Why nothing ran" in msg
+    assert "partial" not in msg
+    assert (await db.gap_ready_dispatches.find_one({"_id": 1}))["kind"] == "zero"
+
+
+async def test_partial_with_gap_announces_once(db):
+    await _moved(db, "SK-1")
+    await _run(db, 1, "SK-1", counts={"passed": 4, "failed": 1, "not_run": 2, "skipped": 0},
+               legs={"files": {"status": "finished"}}, cases=7)
+    gap_fn = _partial_gap(5, ["edge_cases:1", "happy_path:3"], blocked=["regression_checklist:0"])
+    send = Sender()
+    first = await gap_ready.sweep(db, gap_fn=gap_fn, send=send)
+    assert first.sent == [1] and len(send.calls) == 1
+    msg = send.calls[0][1]
+    assert "partial: 5 of 8 covered, gap: `edge_cases:1`, `happy_path:3` (2 a worker can try)" in msg
+    assert "part of the plan tested by the automated runner (partial)" in msg
+    assert "4 passed, 1 failed" in msg and "missing_fixture x2" in msg
+    row = await db.gap_ready_dispatches.find_one({"_id": 1})
+    assert row["kind"] == "partial" and row["covered"] == 5 and row["state"] == "sent"
+    assert row["worker_case_ids"] == ["edge_cases:1", "happy_path:3"]
+    # No duplicate on the next sweep.
+    second = await gap_ready.sweep(db, gap_fn=gap_fn, send=send)
+    assert second.sent == [] and len(send.calls) == 1
+
+
+async def test_partial_seen_only_in_results_counts_too(db):
+    """Counts not refreshed yet, but a leg's pass is recorded: still partial, not zero."""
+    await _moved(db, "SK-1")
+    await _run(db, 1, "SK-1")
+    await db.case_results.insert_one({"_id": 5, "run_id": 1, "leg": "web", "status": "passed"})
+    ready, _ = await gap_ready.find_ready(db, gap_fn=_partial_gap(1, ["c1", "c2"]))
+    assert [(r.run_id, r.kind) for r in ready] == [(1, "partial")]
+
+
+async def test_partial_with_no_gap_is_quiet(db):
+    await _moved(db, "SK-1")
+    await _run(db, 1, "SK-1", counts={"passed": 3, "failed": 0, "not_run": 2, "skipped": 0})
+    # The gap holds only cases nobody can fix by testing.
+    ready, skipped = await gap_ready.find_ready(db, gap_fn=_partial_gap(3, [], blocked=["a", "b"]))
+    assert ready == [] and skipped == []
+    send = Sender()
+    assert (await gap_ready.sweep(db, gap_fn=_partial_gap(3, [], blocked=["a", "b"]), send=send)).sent == []
+    assert send.calls == []
+
+
+async def test_fully_covered_is_quiet(db):
+    await _moved(db, "SK-1")
+    await _run(db, 1, "SK-1", counts={"passed": 3, "failed": 0, "not_run": 0, "skipped": 0})
+    send = Sender()
+    result = await gap_ready.sweep(db, gap_fn=_partial_gap(3, []), send=send)
+    assert result.sent == [] and send.calls == [] and result.skipped == []
+
+
+async def test_mixed_batch_says_how_many_of_each(db):
+    await _moved(db, "SK-1")
+    await _run(db, 1, "SK-1")
+    await _moved(db, "SK-2")
+    await _run(db, 2, "SK-2", counts={"passed": 1, "failed": 0, "not_run": 2, "skipped": 0})
+
+    async def gap_fn(db_, run):
+        if run.id == 1:
+            return await _fake_gap(db_, run)
+        return await _partial_gap(1, ["x", "y"])(db_, run)
+
+    send = Sender()
+    result = await gap_ready.sweep(db, gap_fn=gap_fn, send=send)
+    assert result.sent == [1, 2]
+    assert "(1 tested nothing, 1 partial)" in send.calls[0][1]
+
+
+async def test_partial_gap_list_is_trimmed(db):
+    await _moved(db, "SK-1")
+    await _run(db, 1, "SK-1", counts={"passed": 1, "failed": 0, "not_run": 20, "skipped": 0})
+    ids = [f"c{i}" for i in range(20)]
+    ready, _ = await gap_ready.find_ready(db, gap_fn=_partial_gap(1, ids))
+    line = ready[0].line()
+    assert "`c11`" in line and "`c12`" not in line and "(+8 more)" in line

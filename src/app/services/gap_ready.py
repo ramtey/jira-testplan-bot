@@ -1,4 +1,4 @@
-"""Gap-ready (n51): tell the In Testing lead when an intaken ticket's run tested nothing.
+"""Gap-ready (n51): tell the In Testing lead when an intaken ticket's run left cases for a gap worker.
 
 Auto-intake (n31, ``auto_intake.py``) moves a ticket to In Testing and the
 dispatcher queues its UAT run. For a backend, MCP, web or infra ticket that
@@ -17,11 +17,20 @@ A run is announced when:
 * a ticket it covers was moved by auto-intake (an ``auto_intake_events``
   row with action ``moved``) at or before the run was created;
 * it is ``awaiting_review``, created within ``WATCH_GAP_READY_MAX_AGE_HOURS``;
-* nothing was tested: its counts and its recorded results have no pass and no
-  failure, from any leg;
 * it has no gap marks yet (no result on leg ``gap``);
 * ``uat_gap.gap`` lists at least one case a worker can try;
 * it has no ``gap_ready_dispatches`` row.
+
+Two kinds, recorded on the dispatch row as ``kind``:
+
+* ``zero``: nothing was tested; its counts and its recorded results have no
+  pass and no failure, from any leg (n51 as first shipped);
+* ``partial`` (p3, SK-3504): a dispatcher leg passed or failed at least one
+  case and the gap still holds a case a worker can try. Until then nothing
+  automatic filled the rest, so the only way to finish was a hand ask. Its
+  line says "partial: X of Y covered, gap: ...". A run whose gap holds no case
+  a worker can try (fully covered, or only cases nobody can fix by testing)
+  is not announced.
 
 Dedupe is that collection, keyed by run id (``_id``): a run is claimed
 (insert, so two sweeps cannot both claim it) before the message is sent and
@@ -60,6 +69,12 @@ DISPATCHES = "gap_ready_dispatches"
 INTAKE_EVENTS = "auto_intake_events"
 CASE_RESULTS = "case_results"
 JIRA_BROWSE = "https://skyslope.atlassian.net/browse/"
+
+# What a dispatch announced: a run that tested nothing, or one a dispatcher
+# leg covered in part (p3).
+KIND_ZERO = "zero"
+KIND_PARTIAL = "partial"
+MAX_GAP_IDS_SHOWN = 12
 
 STATE_CLAIMED = "claimed"
 STATE_SENT = "sent"
@@ -106,12 +121,20 @@ class ReadyRun:
     case_count: int
     worker_case_ids: list[str]
     why: str
+    kind: str = KIND_ZERO
+    covered: int = 0
 
     def line(self) -> str:
         keys = [self.ticket_key] + [k for k in self.covered_keys if k != self.ticket_key]
         links = ", ".join(f"[{k}]({JIRA_BROWSE}{k})" for k in keys)
-        return (f"- {links}: run {self.run_id}, plan {self.plan_id} v{self.plan_version}, "
-                f"{self.case_count} cases ({len(self.worker_case_ids)} a worker can try). "
+        head = f"- {links}: run {self.run_id}, plan {self.plan_id} v{self.plan_version}, "
+        if self.kind == KIND_PARTIAL:
+            shown = self.worker_case_ids[:MAX_GAP_IDS_SHOWN]
+            more = len(self.worker_case_ids) - len(shown)
+            gap = ", ".join(f"`{c}`" for c in shown) + (f" (+{more} more)" if more > 0 else "")
+            return (head + f"partial: {self.covered} of {self.case_count} covered, gap: {gap} "
+                    f"({len(self.worker_case_ids)} a worker can try). {self.why}")
+        return (head + f"{self.case_count} cases ({len(self.worker_case_ids)} a worker can try). "
                 f"Why nothing ran: {self.why}")
 
 
@@ -161,6 +184,17 @@ async def _intake_moves(db) -> dict[str, datetime]:
         if key and at and (key not in out or at < out[key]):
             out[key] = at
     return out
+
+
+def _what_ran(run: UatRun, gap: dict) -> str:
+    """Plain words for a partial run: what the legs decided, and why the rest is open."""
+    c = run.counts if (run.counts or {}).get("passed") or (run.counts or {}).get("failed") else (
+        gap.get("counts") or run.counts or {})
+    open_codes = Counter(g.get("code") or "no_result" for g in gap.get("gap") or [] if g.get("worker_can_try"))
+    code_text = ", ".join(f"{code} x{n}" for code, n in open_codes.most_common())
+    legs = ", ".join(f"`{n}`" for n in sorted(run.legs or {})) or "none"
+    return (f"Dispatcher legs {legs}: {c.get('passed', 0)} passed, {c.get('failed', 0)} failed. "
+            f"Open for a worker: {code_text or 'none recorded'}")
 
 
 def _why_nothing_ran(run: UatRun, gap: dict) -> str:
@@ -224,8 +258,7 @@ async def find_ready(db, *, now: datetime | None = None, gap_fn: GapFn | None = 
             skipped.append((run.id, "already has gap marks"))
             continue
         counts = run.counts or {}
-        if counts.get("passed") or counts.get("failed") or run.id in tested:
-            continue  # something was tested: the dispatcher's run did its job
+        partial = bool(counts.get("passed") or counts.get("failed") or run.id in tested)
         try:
             gap = await gap_fn(db, run)
         except Exception as e:  # noqa: BLE001 — one unreadable run costs the others nothing
@@ -234,22 +267,35 @@ async def find_ready(db, *, now: datetime | None = None, gap_fn: GapFn | None = 
             continue
         worker_ids = list(gap.get("worker_case_ids") or [])
         if not worker_ids:
-            skipped.append((run.id, "no case a gap worker can try"))
+            # A partial run with nothing left a worker can try did its job: quiet.
+            if not partial:
+                skipped.append((run.id, "no case a gap worker can try"))
             continue
+        total = int(gap.get("total_cases") or len(run.routing or {}))
         ready.append(ReadyRun(
             run_id=run.id, ticket_key=run.ticket_key.upper(),
             covered_keys=[k.upper() for k in run.covered_keys or []],
             plan_id=run.plan_id, plan_version=run.plan_version,
-            case_count=int(gap.get("total_cases") or len(run.routing or {})),
-            worker_case_ids=worker_ids, why=_why_nothing_ran(run, gap)))
+            case_count=total, worker_case_ids=worker_ids,
+            why=_what_ran(run, gap) if partial else _why_nothing_ran(run, gap),
+            kind=KIND_PARTIAL if partial else KIND_ZERO,
+            covered=int(gap.get("covered") if gap.get("covered") is not None else total - len(gap.get("gap") or []))))
     return ready, skipped
 
 
 def compose(ready: list[ReadyRun]) -> str:
     """One message for every run of the sweep."""
     n = len(ready)
+    partial = sum(1 for r in ready if r.kind == KIND_PARTIAL)
+    if not partial:
+        what = "with nothing tested by the automated runner"
+    elif partial == n:
+        what = "with part of the plan tested by the automated runner (partial) and a gap a worker can cover"
+    else:
+        what = (f"with cases left for a gap worker ({n - partial} tested nothing, "
+                f"{partial} partial)")
     head = (f"[gap-ready] {n} intaken ticket run{'s' if n != 1 else ''} finished awaiting review "
-            f"with nothing tested by the automated runner. Please start read-only gap workers.")
+            f"{what}. Please start read-only gap workers.")
     body = "\n".join(r.line() for r in ready)
     return f"{head}\n\n{body}\n\n{GUIDANCE}\n\n(Sent once per run by the Test Plan Bot watcher, n51.)"
 
@@ -323,6 +369,7 @@ async def sweep(db, *, dry_run: bool | None = None, force: bool = False,
                 "_id": r.run_id, "run_id": r.run_id, "ticket_key": r.ticket_key,
                 "covered_keys": r.covered_keys, "plan_id": r.plan_id, "plan_version": r.plan_version,
                 "case_count": r.case_count, "worker_case_ids": r.worker_case_ids, "why": r.why,
+                "kind": r.kind, "covered": r.covered,
                 "thread_id": thread_id, "batch_id": batch_id, "state": STATE_CLAIMED,
                 "claimed_at": utcnow()})
             claimed.append(r)
