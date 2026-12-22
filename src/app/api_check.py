@@ -662,12 +662,29 @@ def dry_run_lines(config: dict, plan: Plan, today: str, stop: Path, routes: Opti
     return lines
 
 
+def asset_prefixes(config: dict) -> list[str]:
+    """signin.asset_prefixes: exact https URL prefixes a sign-in page may read
+    static assets from (GET/HEAD only, enforced again in the executor). A prefix
+    must name a path under a host (never a bare host), end in "/", carry no
+    query, and not look like production."""
+    out = []
+    for raw in (config.get("signin") or {}).get("asset_prefixes") or []:
+        p = str(raw)
+        u = urllib.parse.urlparse(p)
+        if (u.scheme != "https" or not u.netloc or not p.endswith("/") or len(u.path) < 2
+                or u.query or u.fragment or "@" in u.netloc or re.search("prod", p, re.I)):
+            raise Refused(f"signin.asset_prefixes: {p} must be an https path prefix ending in '/', not production")
+        out.append(p)
+    return out
+
+
 def executor_payload(config: dict, plan: Plan, stop: Path) -> dict:
     """What the in-page executor gets (before the logins are added at run time)."""
     signin = config.get("signin") or {}
     return {
         "product": plan.product, "page_url": plan.page_url, "origin": origin_of(plan.page_url),
         "allowed_hosts": sorted(ac.allowed_hosts(config)), "idp_hosts": [str(h) for h in signin.get("idp_hosts") or []],
+        "asset_prefixes": asset_prefixes(config),
         "spec_url": signin.get("spec_url") or "/docs/openapi.json",
         "docs_url": signin.get("docs_url") or "/docs",
         "oauth_fallback": local_oauth(config),

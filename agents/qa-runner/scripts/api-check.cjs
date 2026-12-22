@@ -77,6 +77,29 @@ function checkRequest(plan, req) {
   return null;
 }
 
+// signin.asset_prefixes: exact https URL prefixes (ending in "/") a sign-in
+// page may read static assets from. Never prod, never a write, and the URL is
+// normalised first so "..", "%2e" or "%2f" cannot climb out of the prefix.
+function assetPrefixProblem(prefix) {
+  let u;
+  try { u = new URL(prefix); } catch { return `not a URL: ${prefix}`; }
+  if (u.protocol !== 'https:') return `not https: ${prefix}`;
+  if (!prefix.endsWith('/') || u.pathname.length < 2) return `must be a path prefix ending in "/": ${prefix}`;
+  if (u.search || u.hash || u.username || u.password) return `must be a bare prefix: ${prefix}`;
+  if (u.href !== prefix) return `not in normal form: ${prefix}`;
+  if (/prod/i.test(u.href)) return `looks like production: ${prefix}`;
+  return null;
+}
+
+function assetAllowed(plan, method, url) {
+  if (!['GET', 'HEAD'].includes(method)) return false;
+  let u;
+  try { u = new URL(url); } catch { return false; }
+  if (u.protocol !== 'https:' || /%2e|%2f|%5c/i.test(url)) return false;
+  const href = u.origin + u.pathname;
+  return (plan.asset_prefixes || []).some((p) => !assetPrefixProblem(p) && href.startsWith(p));
+}
+
 // Network-layer guard for everything a page sends (sign-in included).
 function routeDecision(plan, { method, url, hasAuth }) {
   method = String(method || 'GET').toUpperCase();
@@ -90,6 +113,11 @@ function routeDecision(plan, { method, url, hasAuth }) {
   if (/(^|\.)oktacdn\.com$/.test(host)) {
     // The sign-in widget's own scripts and styles: reads only.
     return READ.includes(method) ? 'continue' : 'abort';
+  }
+  if (assetAllowed(plan, method, url)) {
+    // A sign-in page's static assets on a shared host (an S3 bucket prefix,
+    // say): GET/HEAD under one exact configured prefix only.
+    return 'continue';
   }
   if (!plan.allowed_hosts.includes(host)) return 'abort';
   if (refusal(method, url, plan.send_guard_extra || [])) return 'abort';
@@ -486,7 +514,7 @@ async function execute(plan, deps) {
   }
 }
 
-module.exports = { checkRequest, routeDecision, execute, totp, BLANK, flowFromSpec, flowFromDocsHtml, flowFromLocal, flowProblem };
+module.exports = { checkRequest, routeDecision, assetPrefixProblem, execute, totp, BLANK, flowFromSpec, flowFromDocsHtml, flowFromLocal, flowProblem };
 
 if (require.main === module) {
   (async () => {

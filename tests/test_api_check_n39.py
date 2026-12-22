@@ -637,3 +637,47 @@ def test_risk_profile_for_old_repo_names_matches_the_repo_they_moved_to(monkeypa
     assert not prof.matches("x", {"pull_requests": [{"repository": "acme/signature"}]})
     monkeypatch.setattr(settings, "repo_moves", {})
     assert not prof.matches("x", {"pull_requests": [{"repository": "acme/sign"}]})
+
+
+@needs_node
+def test_sign_in_asset_prefix_allows_only_reads_under_the_exact_prefix():
+    code = r"""
+const ex = require(process.argv[1]);
+const P = 'https://s3.amazonaws.com/integ-cdn.example.com/';
+const plan = { allowed_hosts: ['integ-api.example.com'], idp_hosts: ['id-integ.example.com'], asset_prefixes: [P] };
+const d = (method, url) => ex.routeDecision(plan, { method, url, hasAuth: false });
+const W = P + 'login/widget/latest/dist/auth-widget-hosted.js';
+process.stdout.write(JSON.stringify({
+  get: d('GET', W), head: d('HEAD', W), query: d('GET', W + '?v=1'),
+  post: d('POST', W), put: d('PUT', W), del: d('DELETE', W),
+  otherBucket: d('GET', 'https://s3.amazonaws.com/other-bucket/x.js'),
+  lookalike: d('GET', 'https://s3.amazonaws.com/integ-cdn.example.com.evil/x.js'),
+  bareS3: d('GET', 'https://s3.amazonaws.com/x.js'),
+  climb: d('GET', P + '../other-bucket/x.js'),
+  encoded: d('GET', P + '%2e%2e/other-bucket/x.js'),
+  slash: d('GET', P + '..%2fother-bucket/x.js'),
+  http: d('GET', 'http://s3.amazonaws.com/integ-cdn.example.com/x.js'),
+  none: ex.routeDecision({ allowed_hosts: [], idp_hosts: [] }, { method: 'GET', url: W, hasAuth: false }),
+  bad: [P.slice(0, -1), 'http://x.example.com/a/', 'https://cdn-prod.example.com/a/', 'https://x.example.com/a/?q=1',
+        'https://x.example.com/', P].map((p) => ex.assetPrefixProblem(p)),
+  badPrefixIgnored: ex.routeDecision({ allowed_hosts: [], asset_prefixes: ['https://s3.amazonaws.com/'] },
+                                      { method: 'GET', url: 'https://s3.amazonaws.com/any/x.js', hasAuth: false }),
+}));
+"""
+    r = subprocess.run(["node", "-e", code, str(EXECUTOR)], capture_output=True, text=True, timeout=30)
+    out = json.loads(r.stdout)
+    assert out["get"] == out["head"] == out["query"] == "continue"
+    for k in ("post", "put", "del", "otherBucket", "lookalike", "bareS3", "climb", "encoded", "slash", "http", "none",
+              "badPrefixIgnored"):
+        assert out[k] == "abort", k
+    assert all(out["bad"][:5]) and out["bad"][5] is None
+
+
+def test_asset_prefixes_reach_the_executor_and_bad_ones_are_refused():
+    cfg = {"signin": {"asset_prefixes": ["https://s3.amazonaws.com/integ-cdn.example.com/"]}}
+    assert api.asset_prefixes(cfg) == ["https://s3.amazonaws.com/integ-cdn.example.com/"]
+    assert api.asset_prefixes({"signin": {}}) == []
+    for bad in ["https://s3.amazonaws.com/", "http://s3.amazonaws.com/b/", "https://s3.amazonaws.com/prod-cdn/",
+                "https://s3.amazonaws.com/b", "https://s3.amazonaws.com/b/?x=1"]:
+        with pytest.raises(api.Refused):
+            api.asset_prefixes({"signin": {"asset_prefixes": [bad]}})

@@ -32,6 +32,7 @@ signin:
   scopes: [things.read, things]    # the full token
   narrow_scopes: [things.read]     # the narrow token, for "missing scope is 403" checks
   idp_hosts: []                    # extra sign-in hosts; the client's authorize/token hosts are added at run time
+  asset_prefixes: []               # e.g. ["https://s3.amazonaws.com/<your-cdn-bucket>/login/"]: GET-only static assets a sign-in page loads from a shared host
   # Last resort, only if neither the spec nor the docs page names a client.
   # Public settings only; a client_secret is refused. https, non-prod hosts,
   # and the redirect URI must be on the API's own origin.
