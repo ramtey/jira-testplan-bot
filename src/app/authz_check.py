@@ -790,26 +790,34 @@ def finding_draft(config: dict, verdict: dict, *, when: str) -> str:
     ]) + "\n"
 
 
+def _write_private(path: Path, text: str, *, append: bool = False) -> None:
+    """Create or update ``path`` as 0600 (owner only). A plain write_text uses
+    the umask (usually 0644), which left report.md and summary.json world-readable;
+    chmod after the write also tightens a file an older run left at 0644."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | (os.O_APPEND if append else os.O_TRUNC), 0o600)
+    with os.fdopen(fd, "a" if append else "w") as f:
+        f.write(text)
+    os.chmod(path, 0o600)
+
+
 def write_outputs(config: dict, summary: dict, run_dir: Path, secrets: Iterable[str] = ()) -> dict[str, Any]:
-    """summary.json, report.md and one 0600 draft per finding, all scrubbed;
-    plus a line in runs.jsonl beside the run folders."""
+    """summary.json, report.md and one draft per finding, all scrubbed and 0600
+    in a 0700 folder; plus a 0600 line in runs.jsonl beside the run folders."""
     run_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(run_dir, 0o700)
     paths: dict[str, Any] = {"dir": str(run_dir), "drafts": []}
-    (run_dir / "summary.json").write_text(json.dumps(scrub(summary, secrets), indent=2) + "\n")
-    (run_dir / "report.md").write_text(scrub(report_md(summary), secrets))
+    _write_private(run_dir / "summary.json", json.dumps(scrub(summary, secrets), indent=2) + "\n")
+    _write_private(run_dir / "report.md", scrub(report_md(summary), secrets))
     paths["report"] = str(run_dir / "report.md")
     for v in summary["routes"]:
         if v["outcome"] != "finding":
             continue
         p = run_dir / f"finding-draft-{v['route']}.md"
-        p.write_text(scrub(finding_draft(config, v, when=summary["started_at"][:10]), secrets))
-        os.chmod(p, 0o600)
+        _write_private(p, scrub(finding_draft(config, v, when=summary["started_at"][:10]), secrets))
         paths["drafts"].append(str(p))
     line = {"at": summary["started_at"], "mode": summary["mode"], "outcome": summary["outcome"],
             "routes": {v["route"]: v["outcome"] for v in summary["routes"]}, "dir": str(run_dir)}
-    with open(run_dir.parent / "runs.jsonl", "a") as f:
-        f.write(json.dumps(scrub(line, secrets)) + "\n")
+    _write_private(run_dir.parent / "runs.jsonl", json.dumps(scrub(line, secrets)) + "\n", append=True)
     return paths
 
 

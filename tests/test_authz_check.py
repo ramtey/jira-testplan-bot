@@ -22,6 +22,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 import httpx
 import pytest
@@ -447,6 +448,11 @@ def test_end_to_end_against_mock(tmp_path, mock_server, protected_file):
     assert [d.name for d in drafts] == ["finding-draft-leaky-read.md", "finding-draft-open-read.md"]
     for d in drafts:
         assert stat.S_IMODE(d.stat().st_mode) == 0o600
+    # Every output is owner-only, not just the drafts (report.md/summary.json were 0644).
+    assert stat.S_IMODE(run_dir.stat().st_mode) == 0o700
+    for name in ("report.md", "summary.json"):
+        assert stat.S_IMODE((run_dir / name).stat().st_mode) == 0o600, name
+    assert stat.S_IMODE((tmp_path / "evidence" / "runs.jsonl").stat().st_mode) == 0o600
     assert drafts[0].read_text().startswith("# [Mock][Security] Leaky read: account A can read")
     assert "DRAFT for Ram" in drafts[0].read_text()
     assert (tmp_path / "evidence" / "runs.jsonl").exists()
@@ -628,3 +634,28 @@ def test_test_plan_model_keeps_the_list():
 
     from src.app.models import TestPlan
     assert "security_exploratory" in {f.name for f in dataclasses.fields(TestPlan)}
+
+
+def test_write_outputs_owner_only_even_over_old_0644_files(tmp_path):
+    """report.md, summary.json and runs.jsonl are 0600 under a 0700 folder, with a
+    permissive umask and over files an older run left at 0644; runs.jsonl appends."""
+    import os as _os
+    run_dir = tmp_path / "runs" / "20261221T000000Z"
+    run_dir.mkdir(parents=True)
+    for p in (run_dir / "report.md", run_dir / "summary.json", tmp_path / "runs" / "runs.jsonl"):
+        p.write_text("old\n")
+        _os.chmod(p, 0o644)
+    summary = {"started_at": "2026-12-21T00:00:00+00:00", "ended_at": "2026-12-21T00:00:01+00:00",
+               "mode": "go", "outcome": "pass", "routes": []}
+    old = _os.umask(0o022)
+    try:
+        with mock.patch.object(ac, "report_md", return_value="# r\n"):
+            ac.write_outputs({}, summary, run_dir)
+    finally:
+        _os.umask(old)
+    assert stat.S_IMODE(run_dir.stat().st_mode) == 0o700
+    for p in (run_dir / "report.md", run_dir / "summary.json", tmp_path / "runs" / "runs.jsonl"):
+        assert stat.S_IMODE(p.stat().st_mode) == 0o600, p.name
+    assert (run_dir / "report.md").read_text() == "# r\n"
+    lines = (tmp_path / "runs" / "runs.jsonl").read_text().splitlines()
+    assert lines[0] == "old" and json.loads(lines[1])["outcome"] == "pass"
