@@ -121,6 +121,16 @@ objects). Drafts are private (mode 0600) and nothing posts them.
 - Credentials come from the Keychain only (login, password, optional TOTP
   seed per account), go to the executor on stdin and are scrubbed from its
   output. Protected shared accounts are refused.
+- **Sign-in widget** (SK-3506): the executor walks the identity provider's
+  Okta Identity Engine widget one screen at a time from element metadata
+  (never a value): email → choose **Password** → password → choose the
+  **authenticator app** → TOTP code (one retry, with the next 30 s code, only
+  after the page says the first was wrong). Email, SMS, phone and push are
+  never chosen, and the network layer blocks any "choose this authenticator"
+  call the executor did not make itself. A stop names the step and the page,
+  e.g. `sign-in for a: step 'password' - no submit button matched
+  (id-integ.example.com/oauth2/v1/authorize)`. Screen model:
+  `tests/fixtures/okta_oie_widget_screens.json`.
 
 The real target file is local:
 `~/.config/jira-testplan-bot/api_checks/<product>.yaml` (or

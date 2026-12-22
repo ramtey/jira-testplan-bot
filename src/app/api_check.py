@@ -753,7 +753,8 @@ def run_executor(payload: dict, logins: dict[str, dict[str, str]], *, run: Optio
     network guard aborted; ``notes`` where the sign-in client came from."""
     run = run or subprocess.run
     stdin = json.dumps({**payload, "logins": logins})
-    secrets = [v.get("password", "") for v in logins.values()]
+    # Never echoed: passwords, TOTP secrets and the login names themselves.
+    secrets = [v.get(k, "") for v in logins.values() for k in ("password", "totp", "login")]
     try:
         r = run([node, str(executor)], input=stdin, capture_output=True, text=True, timeout=timeout_s,
                 env=runner_env())

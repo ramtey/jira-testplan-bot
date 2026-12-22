@@ -8,7 +8,8 @@
 // Passwords and TOTP secrets arrive on stdin only and never leave this process.
 //
 // For each account it opens a fresh, storage-less browser context, signs in
-// with the API's own browser sign-in (OAuth authorization code + PKCE; the
+// with the API's own browser sign-in (OAuth authorization code + PKCE, the
+// identity provider's widget walked step by step: see driveWidget; the
 // public client comes from the spec, else the docs page's Scalar config, else
 // signin.oauth in the local targets file: see readFlow) and lands on a blank page of the
 // API's own origin. The code-for-token exchange and every request then run
@@ -35,8 +36,15 @@ const { refusal } = require('./send-guard.cjs');
 const READ = ['GET', 'HEAD'];
 const CREDENTIALED = ['a', 'b', 'a_narrow', 'b_narrow'];
 const BLANK = '/__tpb_api_check_blank__';
-const CHALLENGE = /(verify with|okta verify|enter (the )?code|security question|select an authenticator|send (me )?(a )?(code|push)|set up (multifactor|security methods))/i;
-const REJECTED = /(password is incorrect|unable to sign in|incorrect username or password|user is not assigned|account is locked|locked out)/i;
+// A page error that ends the sign-in: the identity provider said no.
+const REJECTED = /(password is incorrect|unable to sign in|incorrect username or password|user is not assigned|account is locked|locked out|not allowed to access this app|you do not have permission|no account with (the|that) (username|email))/i;
+// Error text that is no stop: the widget's passkey (WebAuthn autofill) probe
+// fails in every automated browser and says so on the first screen.
+const BENIGN_ERROR = /passkey/i;
+// A wrong authenticator code (a 30 s window edge, say): one more try with the next code.
+const CODE_REFUSED = /(invalid|incorrect|expired) (code|passcode)|code (is )?(invalid|incorrect)|try again/i;
+// Words that mean a step would send something to a person (email, SMS, call, push).
+const SENDS = /(e-?mail|sms|text message|phone|voice call|okta verify|push|send (me )?(a )?(code|push|link)|magic link)/i;
 
 // RFC 6238 TOTP (SHA-1, 30 s, 6 digits) from a base32 secret. Computed here
 // at the moment the sign-in page asks; the secret never leaves this process.
@@ -139,6 +147,16 @@ function playwrightPath() {
   return null;
 }
 
+// An Okta Identity Engine "choose this authenticator" call on the sign-in host.
+function idxChallenge(plan, method, url) {
+  if (String(method).toUpperCase() !== 'POST') return false;
+  let u;
+  try { u = new URL(url); } catch { return false; }
+  const host = u.hostname.toLowerCase();
+  const idp = (plan.idp_hosts || []).map((h) => h.toLowerCase()).includes(host) || /(^|\.)okta(preview)?\.com$/.test(host);
+  return idp && /\/idp\/idx\/challenge\/?$/.test(u.pathname);
+}
+
 async function newGuardedContext(browser, plan, emit) {
   const ctx = await browser.newContext({ acceptDownloads: false, serviceWorkers: 'block' });
   await ctx.route((u) => true, async (route) => {
@@ -151,6 +169,16 @@ async function newGuardedContext(browser, plan, emit) {
       return route.fulfill({ status: 200, contentType: 'text/html', body: '<!doctype html><title>api-check</title>' });
     }
     const headers = req.headers();
+    if (idxChallenge(plan, req.method(), url)) {
+      // Choosing an authenticator. Only the executor's own pick (password or
+      // the authenticator app) is let through: an email, SMS or push factor the
+      // page chose by itself would send something to a person.
+      if (!(plan._idxArmed > 0)) {
+        emit({ blocked: `${req.method()} ${hostOf(url)}${new URL(url).pathname} (an authenticator the executor did not choose)` });
+        return route.abort('blockedbyclient');
+      }
+      plan._idxArmed -= 1;
+    }
     const decision = routeDecision(plan, { method: req.method(), url, hasAuth: !!headers.authorization });
     if (decision === 'abort') {
       emit({ blocked: `${req.method()} ${hostOf(url)}${new URL(url).pathname}` });
@@ -161,36 +189,216 @@ async function newGuardedContext(browser, plan, emit) {
   return ctx;
 }
 
-// Leave the sign-in pages. An authenticator-app step is answered with a code
-// from the account's own TOTP secret; any other factor (push, SMS, email) is
-// a challenge we stop at: choosing one would send something.
-async function settleOff(page, isIdp, ms, totpSecret) {
-  const end = Date.now() + ms;
-  let answered = 0;
-  while (Date.now() < end && isIdp(page.url())) {
-    await page.waitForTimeout(1000);
-    const t = (await page.locator('body').innerText({ timeout: 3000 }).catch(() => '')) || '';
-    if (REJECTED.test(t)) return `rejected: ${t.match(REJECTED)[0]}`;
-    const form = page.locator('form').first();
-    const code = form.locator("input[name='credentials.passcode'], input[name='answer'], input[autocomplete='one-time-code']")
-      .or(form.getByLabel(/enter (the )?code|verification code|passcode/i)).first();
-    if (totpSecret && await code.isVisible({ timeout: 500 }).catch(() => false)) {
-      if (answered >= 2) return 'challenge: the authenticator code was not accepted';
-      await code.fill(totp(totpSecret));
-      answered += 1;
-      await form.getByRole('button', { name: /^(verify|next|sign in|submit)$/i }).first().click();
-      continue;
-    }
-    const app = page.getByRole('link', { name: /google authenticator|authenticator app|enter a code/i })
-      .or(page.getByRole('button', { name: /google authenticator|authenticator app|enter a code/i })).first();
-    if (totpSecret && /select an authenticator|verify it'?s you|choose a method/i.test(t)
-        && await app.isVisible({ timeout: 500 }).catch(() => false)) {
-      await app.click();
-      continue;
-    }
-    if (CHALLENGE.test(t) && !totpSecret) return `challenge: ${t.match(CHALLENGE)[0]}`;
+// --- the identity provider's sign-in widget ---------------------------------
+// Walked live once on 2026-12-21 (SK-3506) for a partner API docs client on
+// the integ identity provider: the Okta Identity Engine widget, plain DOM (no shadow
+// root; the only iframe is the hidden Okta account-chooser discovery one).
+//   identifier  input[name=identifier] (label "Enter your email"), submit "Next"
+//   choose      "Verify your Account": links aria-label "Select Google Authenticator." /
+//               "Select Email - …" / "Select Password."
+//   password    input[type=password][name=credentials.passcode] (no label), submit "Next"
+//   choose      again: Google Authenticator / Email
+//   totp        input[name=credentials.passcode][autocomplete=one-time-code], submit "Verify"
+// then back to the redirect URI with ?code=, or an error on the page.
+// The driver reads element metadata only (never a value), takes one step at a
+// time, and a stop names the step, what failed and the page's host and path.
+// Password and the authenticator app are the only factors it ever picks:
+// email, SMS, phone and push would send something to a person.
+
+// Runs in the page. What the current screen offers, metadata only. Each field,
+// submit button and option is tagged data-tpb-act so the next action finds
+// exactly that element (Playwright's CSS reaches into open shadow roots).
+function screenOf() {
+  const t = (s) => String(s || '').replace(/\s+/g, ' ').trim().slice(0, 160);
+  const vis = (e) => !!(e.offsetWidth || e.offsetHeight || (e.getClientRects && e.getClientRects().length));
+  const out = { host: location.host, path: location.pathname, inputs: [], submits: [], options: [], headings: [], errors: [], iframes: [], shadow: false };
+  let n = 0;
+  const tag = (e) => { const id = `t${n++}`; e.setAttribute('data-tpb-act', id); return id; };
+  const labelOf = (root, e) => {
+    if (e.getAttribute('aria-label')) return t(e.getAttribute('aria-label'));
+    if (e.id) { const l = root.querySelector(`label[for="${CSS.escape(e.id)}"]`); if (l) return t(l.innerText); }
+    const l = e.closest('label');
+    return l ? t(l.innerText) : '';
+  };
+  const walk = (root) => {
+    root.querySelectorAll('[data-tpb-act]').forEach((e) => e.removeAttribute('data-tpb-act'));
+    root.querySelectorAll('input,textarea,select').forEach((e) => {
+      if (!vis(e) || ['hidden', 'submit', 'button', 'checkbox', 'radio'].includes(e.type)) return;
+      out.inputs.push({ type: e.type, name: e.name || '', autocomplete: e.getAttribute('autocomplete') || '', label: labelOf(root, e), act: tag(e) });
+    });
+    root.querySelectorAll('input[type=submit],button').forEach((e) => {
+      if (!vis(e) || e.disabled) return;
+      const text = t(e.tagName === 'INPUT' ? e.value : e.innerText);
+      if (e.type === 'submit' || /^(next|sign in|verify|submit|continue)$/i.test(text)) out.submits.push({ text, act: tag(e) });
+    });
+    root.querySelectorAll('a,button,[role=button]').forEach((e) => {
+      if (!vis(e)) return;
+      let name = '';
+      const m = /^select (.+?)\.?$/i.exec(e.getAttribute('aria-label') || '');
+      if (m) name = m[1];
+      else {
+        const row = e.closest('[data-se$="authenticator-button"], .authenticator-row');
+        const lab = row && row.querySelector('.authenticator-label, h3');
+        if (lab) name = t(lab.innerText);
+      }
+      // "Email - <masked address>": keep the kind, drop the address.
+      if (name) out.options.push({ name: t(name.split(' - ')[0]), act: tag(e) });
+    });
+    root.querySelectorAll('h1,h2,h3').forEach((e) => { if (vis(e) && t(e.innerText)) out.headings.push(t(e.innerText)); });
+    root.querySelectorAll('[role=alert],.o-form-error-container,.okta-form-infobox-error,.o-form-input-error').forEach((e) => {
+      const s = t(e.innerText);
+      if (vis(e) && s && !out.errors.includes(s)) out.errors.push(s);
+    });
+    root.querySelectorAll('*').forEach((e) => { if (e.shadowRoot) { out.shadow = true; walk(e.shadowRoot); } });
+  };
+  walk(document);
+  document.querySelectorAll('iframe').forEach((f) => {
+    let src = '';
+    try { const u = new URL(f.src); src = u.host + u.pathname; } catch { /* about:blank */ }
+    out.iframes.push({ src, visible: vis(f) });
+  });
+  return out;
+}
+
+const STEP_TIMEOUT_MS = 20000;   // one screen may take this long to move on
+const SIGNIN_TIMEOUT_MS = 120000;
+
+function maskText(s) {
+  return String(s || '').replace(/[^\s@"']+@[^\s@"']+\.[a-z]{2,}/gi, '<email>').slice(0, 140);
+}
+
+// What to do on this screen. Pure: `st` says what was already done and what
+// this sign-in holds (never the values). Returns {step, do: 'fill'|'pick'|'wait'|'stop', ...}.
+function classifyScreen(scr, st) {
+  const errors = (scr.errors || []).filter((e) => !BENIGN_ERROR.test(e));
+  const said = errors.find((e) => REJECTED.test(e));
+  if (said) return { step: st.last || 'first screen', do: 'stop', reason: `the sign-in page says: "${maskText(said)}"` };
+  const inputs = scr.inputs || [];
+  const submit = (scr.submits || [])[0];
+  const heading = (scr.headings || []).join(' / ');
+  const pw = inputs.find((i) => i.type === 'password');
+  const code = inputs.find((i) => i.type !== 'password' && (i.autocomplete === 'one-time-code'
+    || /passcode|otp|verificationcode|^code$/i.test(i.name) || /enter (the )?code|verification code|passcode/i.test(i.label)));
+  const id = inputs.find((i) => ['text', 'email', ''].includes(i.type) && i !== code
+    && (/^(identifier|username|email|login)$/i.test(i.name) || /username/.test(i.autocomplete) || /email|username/i.test(i.label)));
+  if (pw || id) {
+    const step = pw && id ? 'identifier+password' : (pw ? 'password' : 'identifier');
+    if (id && !st.hasLogin) return { step, do: 'stop', reason: 'the page asks for an account and this sign-in has none (a signed-in session was expected)' };
+    if (pw && !st.hasPassword) return { step, do: 'stop', reason: 'the page asks for a password and this sign-in has none' };
+    if (pw && st.passwordSent) return { step, do: 'stop', reason: 'the password page came back after the password was sent' };
+    if (!pw && st.identifierSent >= 2) return { step, do: 'stop', reason: 'the email page came back twice' };
+    if (!submit) return { step, do: 'stop', reason: 'no submit button matched' };
+    return { step, do: 'fill', fields: [id && { act: id.act, what: 'login' }, pw && { act: pw.act, what: 'password' }].filter(Boolean), submit: submit.act };
   }
-  return isIdp(page.url()) ? 'still on the sign-in page' : null;
+  if (code) {
+    const step = 'totp';
+    if (SENDS.test(heading) && !/authenticator app|google authenticator/i.test(heading)) {
+      return { step, do: 'stop', reason: `the code page is for "${maskText(heading)}", not an authenticator app; nothing was entered` };
+    }
+    if (!st.hasTotp) return { step, do: 'stop', reason: 'an authenticator code is asked and this account has no TOTP secret' };
+    if (st.totpTries >= 2 || (st.totpTries === 1 && !errors.some((e) => CODE_REFUSED.test(e)))) {
+      return { step, do: 'stop', reason: `the authenticator code was not accepted (${st.totpTries} ${st.totpTries === 1 ? 'try' : 'tries'})${errors.length ? `; the page says: "${maskText(errors[0])}"` : ''}` };
+    }
+    if (!submit) return { step, do: 'stop', reason: 'no submit button matched' };
+    return { step, do: 'fill', fields: [{ act: code.act, what: 'totp' }], submit: submit.act };
+  }
+  const options = scr.options || [];
+  if (options.length) {
+    const step = 'choose-authenticator';
+    const offered = options.map((o) => o.name).join(', ');
+    let pick = null;
+    if (!st.passwordSent && st.hasPassword) pick = options.find((o) => /^password$/i.test(o.name));
+    if (!pick && st.hasTotp && !st.picked.includes('authenticator app')) {
+      pick = options.find((o) => /google authenticator|authenticator app/i.test(o.name) && !SENDS.test(o.name));
+    }
+    if (!pick) {
+      return { step, do: 'stop', reason: `no usable option (offered: ${offered}); email, SMS, phone and push are never chosen` };
+    }
+    return { step, do: 'pick', option: pick.act, kind: /^password$/i.test(pick.name) ? 'password' : 'authenticator app', name: pick.name };
+  }
+  if (SENDS.test(heading)) return { step: 'challenge', do: 'stop', reason: `the page asks for "${maskText(heading)}"; nothing is sent` };
+  const frame = (scr.iframes || []).find((f) => f.visible);
+  if (frame) return { step: st.last || 'first screen', do: 'wait', note: `the only visible form may be inside an iframe (${frame.src || 'about:blank'}), which is not supported` };
+  return { step: st.last || 'first screen', do: 'wait' };
+}
+
+function screenSig(scr) {
+  return JSON.stringify([scr.host, scr.path, scr.headings, (scr.inputs || []).map((i) => [i.type, i.name]),
+    (scr.options || []).map((o) => o.name), scr.errors]);
+}
+
+// Walk the widget until the browser leaves the identity provider. Returns
+// null, or the stop reason ("step '<name>' - <what> (<host><path>)").
+async function driveWidget(page, isIdp, creds, plan, opts) {
+  const now = opts.now || Date.now;
+  const st = { hasLogin: !!creds.login, hasPassword: !!creds.password, hasTotp: !!creds.totp,
+    identifierSent: 0, passwordSent: false, totpTries: 0, picked: [], last: null };
+  const where = (scr) => `${scr.host}${scr.path}`;
+  const start = now();
+  let acted = null;
+  let lastTotpWindow = null;
+  let idleSince = now();
+  let idleSig = null;
+  while (isIdp(page.url())) {
+    if (now() - start > (opts.signinTimeoutMs || SIGNIN_TIMEOUT_MS)) {
+      return `step '${st.last || 'first screen'}' - the sign-in did not finish in ${Math.round((opts.signinTimeoutMs || SIGNIN_TIMEOUT_MS) / 1000)} s`;
+    }
+    const scr = await page.evaluate(screenOf, { tpbScreen: true }).catch(() => null);
+    if (!scr) { await page.waitForTimeout(500); continue; } // between pages
+    const sig = screenSig(scr);
+    if (acted && sig === acted.sig) {
+      // The last action has not moved the page on yet.
+      if (now() - acted.at > (opts.stepTimeoutMs || STEP_TIMEOUT_MS)) {
+        const e = (scr.errors || []).filter((x) => !BENIGN_ERROR.test(x))[0];
+        return `step '${acted.step}' - the page did not move on after it${e ? `; the page says: "${maskText(e)}"` : ''} (${where(scr)})`;
+      }
+      await page.waitForTimeout(500);
+      continue;
+    }
+    const d = classifyScreen(scr, st);
+    if (d.do === 'stop') return `step '${d.step}' - ${d.reason} (${where(scr)})`;
+    if (d.do === 'wait') {
+      if (sig !== idleSig) { idleSig = sig; idleSince = now(); }
+      if (now() - idleSince > (opts.stepTimeoutMs || STEP_TIMEOUT_MS)) {
+        const h = (scr.headings || []).map(maskText).join(' / ') || 'none';
+        return `step '${d.step}' - no known field, button or option on the page (heading: ${h})${d.note ? `; ${d.note}` : ''} (${where(scr)})`;
+      }
+      await page.waitForTimeout(500);
+      continue;
+    }
+    const act = async (fn, what) => {
+      try { await fn(); } catch (e) {
+        throw new Error(`step '${d.step}' - could not ${what} (${String(e && e.message || e).split('\n')[0].slice(0, 80)}) (${where(scr)})`);
+      }
+    };
+    const loc = (a) => page.locator(`[data-tpb-act="${a}"]`).first();
+    if (d.do === 'pick') {
+      // The network guard lets exactly one authenticator choice through per pick.
+      plan._idxArmed = (plan._idxArmed || 0) + 1;
+      await act(() => loc(d.option).click({ timeout: 10000 }), `choose ${d.name}`);
+      st.picked.push(d.kind);
+    } else {
+      if (d.fields.some((f) => f.what === 'totp')) {
+        const w = Math.floor(now() / 30000);
+        if (w === lastTotpWindow) { await page.waitForTimeout(1000); continue; } // a new code needs a new 30 s window
+        lastTotpWindow = w;
+      }
+      for (const f of d.fields) {
+        const value = f.what === 'login' ? creds.login : f.what === 'password' ? creds.password : totp(creds.totp, now());
+        await act(() => loc(f.act).fill(value, { timeout: 10000 }), `fill the ${f.what === 'totp' ? 'code' : f.what} field`);
+      }
+      await act(() => loc(d.submit).click({ timeout: 10000 }), 'press the submit button');
+      for (const f of d.fields) {
+        if (f.what === 'login') st.identifierSent += 1;
+        if (f.what === 'password') st.passwordSent = true;
+        if (f.what === 'totp') st.totpTries += 1;
+      }
+    }
+    st.last = d.step;
+    acted = { step: d.step, sig, at: now() };
+    await page.waitForTimeout(500);
+  }
+  return null;
 }
 
 // --- where the sign-in client comes from -----------------------------------
@@ -327,7 +535,7 @@ function flowProblem(plan, flow) {
 }
 
 // Sign `who` in on a fresh context; the token stays in the returned page.
-async function signIn(browser, plan, who, login, password, emit, scopes, ctx, totpSecret) {
+async function signIn(browser, plan, who, login, password, emit, scopes, ctx, totpSecret, opts) {
   ctx = ctx || await newGuardedContext(browser, plan, emit);
   const page = await ctx.newPage();
   await page.goto(plan.origin + BLANK, { waitUntil: 'domcontentloaded', timeout: 45000 });
@@ -352,21 +560,10 @@ async function signIn(browser, plan, who, login, password, emit, scopes, ctx, to
     state, code_challenge: challenge, code_challenge_method: 'S256' });
   const isIdp = (u) => hostOf(u) === hostOf(flow.authorizationUrl);
   await page.goto(`${flow.authorizationUrl}?${q}`, { waitUntil: 'domcontentloaded', timeout: 45000 });
-  if (isIdp(page.url()) && login) {
-    const form = page.locator('form').first();
-    const idField = form.getByLabel(/username|email/i).or(form.getByPlaceholder(/username|email/i))
-      .or(form.locator("input[name='identifier']")).first();
-    await idField.waitFor({ state: 'visible', timeout: 30000 });
-    await idField.fill(login);
-    await form.getByRole('button', { name: /^(next|sign in)$/i }).first().click();
-    const pwField = form.getByLabel(/password/i).or(form.getByPlaceholder(/password/i)).or(form.locator("input[type='password']")).first();
-    if (!(await pwField.waitFor({ state: 'visible', timeout: 20000 }).then(() => true).catch(() => false))) {
-      throw new Error(`sign-in for ${who}: no password field`);
-    }
-    await pwField.fill(password);
-    await form.getByRole('button', { name: /^(next|sign in|verify)$/i }).first().click();
-  }
-  const stuck = await settleOff(page, isIdp, 60000, totpSecret);
+  let stuck;
+  try {
+    stuck = await driveWidget(page, isIdp, { login, password, totp: totpSecret }, plan, opts || {});
+  } catch (e) { stuck = String(e && e.message || e).split('\n')[0]; }
   if (stuck) throw new Error(`sign-in for ${who}: ${stuck}`);
   if (!page.url().startsWith(flow.redirectUri)) throw new Error(`sign-in for ${who}: did not return to the redirect URI`);
   // In the page: check state, swap the code for a token, keep the token in
@@ -437,9 +634,10 @@ async function execute(plan, deps) {
   const stopped = () => (deps.exists || fs.existsSync)(plan.stop_file);
   const logins = plan.logins || {};
   delete plan.logins;
+  const signinOpts = { now: deps.now, stepTimeoutMs: deps.stepTimeoutMs, signinTimeoutMs: deps.signinTimeoutMs };
   const redact = (s) => {
     let out = String(s);
-    for (const l of Object.values(logins)) for (const v of [l && l.password, l && l.totp]) if (v) out = out.split(v).join('***');
+    for (const l of Object.values(logins)) for (const v of [l && l.password, l && l.totp, l && l.login]) if (v) out = out.split(v).join('***');
     return out;
   };
 
@@ -474,12 +672,12 @@ async function execute(plan, deps) {
       if (!roles.has(who) && !roles.has(`${who}_narrow`)) continue;
       const l = logins[who];
       if (!l || !l.login || !l.password) throw new Error(`no login for account ${who}`);
-      const s = await signIn(browser, plan, who, l.login, l.password, emit, plan.scopes, null, l.totp);
+      const s = await signIn(browser, plan, who, l.login, l.password, emit, plan.scopes, null, l.totp, signinOpts);
       pages[who] = s.page;
       uids[`${who}_uid`] = s.uid;
       if (roles.has(`${who}_narrow`)) {
         // Same browser session (no second password), a token with fewer scopes.
-        const n = await signIn(browser, plan, `${who} (narrow)`, null, null, emit, plan.narrow_scopes, s.ctx, l.totp);
+        const n = await signIn(browser, plan, `${who} (narrow)`, null, null, emit, plan.narrow_scopes, s.ctx, l.totp, signinOpts);
         pages[`${who}_narrow`] = n.page;
       }
     }
@@ -507,14 +705,15 @@ async function execute(plan, deps) {
     }
     return code;
   } catch (e) {
-    emit({ fatal: redact(String(e && e.message || e).split('\n')[0].slice(0, 240)) });
+    emit({ fatal: redact(String(e && e.message || e).split('\n')[0].slice(0, 400)) });
     return 4;
   } finally {
     await browser.close().catch(() => {});
   }
 }
 
-module.exports = { checkRequest, routeDecision, assetPrefixProblem, execute, totp, BLANK, flowFromSpec, flowFromDocsHtml, flowFromLocal, flowProblem };
+module.exports = { checkRequest, routeDecision, assetPrefixProblem, execute, totp, BLANK, flowFromSpec, flowFromDocsHtml, flowFromLocal, flowProblem,
+  classifyScreen, idxChallenge, screenOf };
 
 if (require.main === module) {
   (async () => {

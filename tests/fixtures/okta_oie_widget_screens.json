@@ -1,0 +1,55 @@
+{
+  "_about": "Metadata-only model of the Okta Identity Engine sign-in widget, as walked live once on 2026-12-21 (SK-3506) for a partner API docs client on the integ identity provider. Shape = api-check.cjs screenOf(). No values, no real addresses: the masked email option is replaced by an example one. The passkey error is really there on the first screen in an automated browser.",
+  "host": "id-integ.example.com",
+  "path": "/oauth2/v1/authorize",
+  "screens": {
+    "identifier": {
+      "inputs": [{"type": "text", "name": "identifier", "autocomplete": "username webauthn", "label": "Enter your email", "act": "t0"}],
+      "submits": [{"text": "Next", "act": "t1"}],
+      "options": [],
+      "headings": ["Welcome back!"],
+      "errors": ["Could not sign in with a passkey. Try again, or sign in another way to add a passkey."],
+      "iframes": [{"src": "login.okta.com/discovery/iframe.html", "visible": false}]
+    },
+    "choose_first": {
+      "inputs": [],
+      "submits": [],
+      "options": [{"name": "Google Authenticator", "act": "t0"}, {"name": "Email", "act": "t1"}, {"name": "Password", "act": "t2"}],
+      "headings": ["Verify your Account", "Authenticator App", "Email", "Password"],
+      "errors": [],
+      "iframes": [{"src": "login.okta.com/discovery/iframe.html", "visible": false}]
+    },
+    "password": {
+      "inputs": [{"type": "password", "name": "credentials.passcode", "autocomplete": "current-password", "label": "", "act": "t0"}],
+      "submits": [{"text": "Next", "act": "t1"}],
+      "options": [],
+      "headings": ["Enter your password"],
+      "errors": [],
+      "iframes": [{"src": "login.okta.com/discovery/iframe.html", "visible": false}]
+    },
+    "choose_second": {
+      "inputs": [],
+      "submits": [],
+      "options": [{"name": "Google Authenticator", "act": "t0"}, {"name": "Email", "act": "t1"}],
+      "headings": ["Verify your Account", "Authenticator App", "Email"],
+      "errors": [],
+      "iframes": [{"src": "login.okta.com/discovery/iframe.html", "visible": false}]
+    },
+    "totp": {
+      "inputs": [{"type": "text", "name": "credentials.passcode", "autocomplete": "one-time-code", "label": "", "act": "t0"}],
+      "submits": [{"text": "Verify", "act": "t1"}],
+      "options": [],
+      "headings": ["Verify with Authenticator App"],
+      "errors": [],
+      "iframes": [{"src": "login.okta.com/discovery/iframe.html", "visible": false}]
+    },
+    "not_allowed": {
+      "inputs": [{"type": "text", "name": "credentials.passcode", "autocomplete": "one-time-code", "label": "", "act": "t0"}],
+      "submits": [{"text": "Verify", "act": "t1"}],
+      "options": [],
+      "headings": ["Verify with Authenticator App"],
+      "errors": ["You are not allowed to access this app. To request access, contact an admin."],
+      "iframes": [{"src": "login.okta.com/discovery/iframe.html", "visible": false}]
+    }
+  }
+}

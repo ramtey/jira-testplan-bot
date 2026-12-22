@@ -11,6 +11,9 @@
   Scalar config (fixture of the real page shape), else signin.oauth; none
   found, or a production IdP, stops before any check. A refused live run still
   writes report.md + summary.json, 0600 in a 0700 folder, like a normal run.
+* SK-3506: the Okta widget is walked step by step (fixture of the live
+  screens, metadata only): password, then the authenticator app, never email;
+  every stop names the step and the page, never a value.
 * Deploy discovery reaches a monorepo service built from a sub-folder whose
   values live under its Argo app name, with a digest-pinned tag.
 * A risk profile written for old repo names matches PRs in the repo they moved to.
@@ -681,3 +684,137 @@ def test_asset_prefixes_reach_the_executor_and_bad_ones_are_refused():
                 "https://s3.amazonaws.com/b", "https://s3.amazonaws.com/b/?x=1"]:
         with pytest.raises(api.Refused):
             api.asset_prefixes({"signin": {"asset_prefixes": [bad]}})
+
+
+# --- SK-3506: the sign-in widget, step by step ----------------------------------------------
+# The harness serves the Okta Identity Engine screens from
+# tests/fixtures/okta_oie_widget_screens.json (metadata as walked live once on
+# 2026-12-21) and moves on only when the executor fills and presses the right things.
+
+WIDGET_HAPPY = ["identifier:fill:t0:login", "identifier:click:t1", "choose_first:click:t2",
+                "password:fill:t0:password", "password:click:t1", "choose_second:click:t0",
+                "totp:fill:t0:totp-ok", "totp:click:t1"]
+
+
+def _widget(scenario):
+    r = subprocess.run(["node", str(HARNESS), str(EXECUTOR), scenario], capture_output=True, text=True, timeout=60)
+    out = json.loads(r.stdout)
+    assert "crash" not in out, out.get("crash")
+    return out
+
+
+@needs_node
+def test_widget_full_sequence_password_then_authenticator_app_then_checks_run():
+    out = _widget("widget")
+    assert out["code"] == 0
+    # Both accounts walk the same steps; Password is chosen first, then the authenticator app, never Email.
+    assert out["widget"]["actions"] == WIDGET_HAPPY * 2
+    assert out["widget"]["emailChosen"] is False
+    assert not [e for e in out["emitted"] if "fatal" in e or "blocked" in e]
+    assert {e["id"] for e in out["emitted"] if e.get("status")} >= {"b-own", "a-cross", "narrow"}
+    # Exactly the two picks went through the authenticator-choice guard, per account.
+    picks = [r for r in out["routed"] if r["url"].endswith("/idp/idx/challenge")]
+    assert len(picks) == 4 and {r["decision"] for r in picks} == {"continue"}
+    # Nothing the executor printed carries a login, password, TOTP secret or code.
+    text = json.dumps(out["emitted"])
+    for secret in ("a@x.test", "PW-A-secret", "PW-B-secret", "JBSWY3DPEHPK3PXP"):
+        assert secret not in text
+
+
+@needs_node
+def test_widget_totp_gets_one_retry_with_the_next_window_code():
+    out = _widget("widget_totp_retry")
+    assert out["code"] == 0
+    assert out["widget"]["actions"][:10] == WIDGET_HAPPY + ["totp_invalid:fill:t0:totp-ok", "totp_invalid:click:t1"]
+    w = out["widget"]["totpWindows"]
+    assert w[1] > w[0]       # never the same code twice
+
+
+@needs_node
+@pytest.mark.parametrize("scenario,reason,last_action", [
+    ("widget_denied", "sign-in for a: step 'totp' - the sign-in page says: \"You are not allowed to access this app. "
+                      "To request access, contact an admin.\" (id-integ.example.com/oauth2/v1/authorize)", "totp:click:t1"),
+    ("widget_email_only", "sign-in for a: step 'choose-authenticator' - no usable option (offered: Email); email, SMS, "
+                          "phone and push are never chosen (id-integ.example.com/oauth2/v1/authorize)", "password:click:t1"),
+    ("widget_no_submit", "sign-in for a: step 'password' - no submit button matched (id-integ.example.com/oauth2/v1/authorize)",
+     "choose_first:click:t2"),
+    ("widget_bad_password", "sign-in for a: step 'password' - the sign-in page says: \"Password is incorrect\" "
+                            "(id-integ.example.com/oauth2/v1/authorize)", "password:click:t1"),
+    ("widget_stuck", "sign-in for a: step 'identifier' - no known field, button or option on the page (heading: Something new) "
+                     "(id-integ.example.com/oauth2/v1/authorize)", "identifier:click:t1"),
+    ("widget_iframe", "sign-in for a: step 'first screen' - no known field, button or option on the page (heading: none); "
+                      "the only visible form may be inside an iframe (id-integ.example.com/widget/frame), which is not "
+                      "supported (id-integ.example.com/oauth2/v1/authorize)", None),
+])
+def test_widget_stops_name_the_step_and_the_page_never_a_value(scenario, reason, last_action):
+    out = _widget(scenario)
+    assert out["code"] == 4
+    assert [e["fatal"] for e in out["emitted"] if "fatal" in e] == [reason]
+    acts = out["widget"]["actions"]
+    assert (acts[-1] if acts else None) == last_action
+    assert out["widget"]["emailChosen"] is False
+    assert not [e for e in out["emitted"] if e.get("status")]          # no check ran
+    assert "PW-A-secret" not in reason and "a@x.test" not in reason
+
+
+@needs_node
+def test_widget_an_authenticator_the_executor_did_not_choose_is_blocked():
+    out = _widget("widget_self_challenge")
+    blocked = [e["blocked"] for e in out["emitted"] if "blocked" in e]
+    assert blocked == ["POST id-integ.example.com/idp/idx/challenge (an authenticator the executor did not choose)"] * 2
+    assert out["code"] == 0 and out["widget"]["actions"] == WIDGET_HAPPY * 2
+
+
+@needs_node
+def test_classify_screen_rules():
+    code = r"""
+const ex = require(process.argv[1]);
+const S = JSON.parse(require('fs').readFileSync(process.argv[2], 'utf8')).screens;
+const st = (o) => Object.assign({ hasLogin: true, hasPassword: true, hasTotp: true, identifierSent: 0, passwordSent: false,
+  totpTries: 0, picked: [], last: null }, o);
+const c = (scr, o) => { const d = ex.classifyScreen(scr, st(o)); return [d.step, d.do, d.reason || d.name || null]; };
+process.stdout.write(JSON.stringify({
+  passkeyIgnored: c(S.identifier),
+  noLoginSession: c(S.identifier, { hasLogin: false }),
+  firstPick: c(S.choose_first),
+  secondPick: c(S.choose_second, { passwordSent: true }),
+  noTotpSecret: c(S.choose_second, { passwordSent: true, hasTotp: false }),
+  totpNoSecret: c(S.totp, { hasTotp: false }),
+  passwordAgain: c(S.password, { passwordSent: true }),
+  emailCodePage: c(Object.assign({}, S.totp, { headings: ['Verify with your email'] })),
+  pushPage: c(Object.assign({}, S.totp, { inputs: [], submits: [], headings: ['Get a push notification'] })),
+  totpNoError: c(S.totp, { totpTries: 1 }),
+  routeSendCode: ex.routeDecision({ allowed_hosts: [], idp_hosts: ['id-integ.example.com'] },
+    { method: 'POST', url: 'https://id-integ.example.com/idp/idx/challenge/resend', hasAuth: false }),
+  idx: [ex.idxChallenge({ idp_hosts: ['id-integ.example.com'] }, 'POST', 'https://id-integ.example.com/idp/idx/challenge'),
+        ex.idxChallenge({ idp_hosts: ['id-integ.example.com'] }, 'POST', 'https://id-integ.example.com/idp/idx/challenge/answer'),
+        ex.idxChallenge({ idp_hosts: [] }, 'POST', 'https://acme.okta.com/idp/idx/challenge'),
+        ex.idxChallenge({ idp_hosts: ['id-integ.example.com'] }, 'GET', 'https://id-integ.example.com/idp/idx/challenge')],
+}));
+"""
+    r = subprocess.run(["node", "-e", code, str(EXECUTOR), str(ROOT / "tests/fixtures/okta_oie_widget_screens.json")],
+                       capture_output=True, text=True, timeout=30)
+    out = json.loads(r.stdout)
+    assert out["passkeyIgnored"] == ["identifier", "fill", None]
+    assert out["noLoginSession"][1] == "stop" and "session was expected" in out["noLoginSession"][2]
+    assert out["firstPick"] == ["choose-authenticator", "pick", "Password"]
+    assert out["secondPick"] == ["choose-authenticator", "pick", "Google Authenticator"]
+    assert out["noTotpSecret"][1] == "stop" and "offered: Google Authenticator, Email" in out["noTotpSecret"][2]
+    assert out["totpNoSecret"][:2] == ["totp", "stop"]
+    assert out["passwordAgain"][:2] == ["password", "stop"]
+    assert out["emailCodePage"][:2] == ["totp", "stop"] and "not an authenticator app" in out["emailCodePage"][2]
+    assert out["pushPage"][:2] == ["challenge", "stop"]
+    assert out["totpNoError"][:2] == ["totp", "stop"]     # a second code only after the page said the first was wrong
+    assert out["routeSendCode"] == "abort"
+    assert out["idx"] == [True, False, True, False]
+
+
+def test_run_executor_scrubs_logins_and_totp_secrets_from_a_stop():
+    def run(argv, **kw):
+        out = [{"fatal": "sign-in for a: step 'identifier' - a.person@x.test / JBSWY3DPEHPK3PXP"}]
+        return SimpleNamespace(returncode=4, stdout="\n".join(json.dumps(o) for o in out), stderr="")
+
+    with pytest.raises(api.ExecutorStopped) as e:
+        api.run_executor({"requests": []}, {"a": {"login": "a.person@x.test", "password": "pw-secret-123",
+                                                  "totp": "JBSWY3DPEHPK3PXP"}}, run=run)
+    assert "a.person" not in str(e.value) and "JBSWY3DPEHPK3PXP" not in str(e.value)

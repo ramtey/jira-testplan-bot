@@ -32,6 +32,27 @@ let narrowNext = false;
 const OFF_SPEC = ['docs_page', 'local_config', 'none', 'prod_local'].includes(scenario);
 const DOCS_HTML = fs.readFileSync(path.join(__dirname, '..', 'fixtures', 'scalar_docs_page.html'), 'utf8');
 
+// Widget scenarios (widget*): the IdP shows the sign-in widget screens from
+// tests/fixtures/okta_oie_widget_screens.json (metadata as observed live) and
+// moves on only when the executor fills and presses the right things.
+const WIDGET = scenario.startsWith('widget');
+const SCREENS = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'fixtures', 'okta_oie_widget_screens.json'), 'utf8')).screens;
+const clock = { t: Date.UTC(2026, 11, 21, 12, 0, 5) };
+const widget = { actions: [], screens: [], emailChosen: false, totpWindows: [] };
+const LOGINS = { a: { login: 'a@x.test', password: 'PW-A-secret', totp: 'JBSWY3DPEHPK3PXP' },
+  b: { login: 'b@x.test', password: 'PW-B-secret', totp: 'JBSWY3DPEHPK3PXP' } };
+function screen(name) {
+  const base = JSON.parse(JSON.stringify(SCREENS[name] || SCREENS.identifier));
+  if (name === 'password_nosubmit') { Object.assign(base, JSON.parse(JSON.stringify(SCREENS.password))); base.submits = []; }
+  if (name === 'password_bad') { Object.assign(base, JSON.parse(JSON.stringify(SCREENS.password))); base.errors = ['Password is incorrect']; }
+  if (name === 'choose_email_only') { Object.assign(base, JSON.parse(JSON.stringify(SCREENS.choose_second))); base.options = [{ name: 'Email', act: 't1' }]; }
+  if (name === 'totp_invalid') { Object.assign(base, JSON.parse(JSON.stringify(SCREENS.totp))); base.errors = ['Invalid code. Try again.']; }
+  if (name === 'unknown') Object.assign(base, { inputs: [], submits: [], options: [], headings: ['Something new'], errors: [] });
+  if (name === 'iframe') Object.assign(base, { inputs: [], submits: [], options: [], headings: [], errors: [],
+    iframes: [{ src: 'id-integ.example.com/widget/frame', visible: true }] });
+  return base;
+}
+
 function spec() {
   if (OFF_SPEC) {
     return { components: { securitySchemes: { bearerAuth: { type: 'http', scheme: 'bearer' } } },
@@ -86,11 +107,19 @@ function fakePage(ctx) {
       const decision = await ctx._route(target, 'GET', {});
       if (decision === 'abort') throw new Error('blocked');
       if (`${u.origin}` === IDP) {
-        // The IdP already knows this browser (or the widget step is skipped):
-        // straight back to the callback with a code.
         const q = u.searchParams;
         clientIds.push(q.get('client_id'));
         narrowNext = q.get('scope').split(' ').includes('x') === false;
+        page._q = q;
+        if (WIDGET && !ctx.signedIn) {
+          // A fresh browser: the widget's first screen.
+          url = target;
+          page._screen = { widget_iframe: 'iframe' }[scenario] || 'identifier';
+          widget.screens.push(page._screen);
+          return;
+        }
+        // The IdP already knows this browser (or the widget step is skipped):
+        // straight back to the callback with a code.
         url = `${q.get('redirect_uri')}?code=CODE-${currentAccount}&state=${q.get('state')}`;
         await ctx._route(url, 'GET', {});
         return;
@@ -98,6 +127,10 @@ function fakePage(ctx) {
       url = target;
     },
     async evaluate(fn, arg) {
+      if (arg && arg.tpbScreen) {
+        const scr = screen(page._screen);
+        return Object.assign(scr, { host: new URL(url).host, path: new URL(url).pathname });
+      }
       // Run the page function here, with this page's location and the fake network.
       globalThis.location = new URL(url);
       globalThis.history = { replaceState: (a, b, p) => { url = new URL(p, url).href; } };
@@ -110,8 +143,64 @@ function fakePage(ctx) {
       };
       return fn(arg);
     },
-    locator: () => ({ innerText: async () => '' }),
-    waitForTimeout: async () => {},
+    locator: (sel) => {
+      const act = (/data-tpb-act="([^"]+)"/.exec(sel) || [])[1];
+      const loc = {
+        first: () => loc,
+        innerText: async () => '',
+        fill: async (value) => {
+          const l = LOGINS[currentAccount];
+          const kind = value === l.login ? 'login' : value === l.password ? 'password'
+            : (value === ex.totp(l.totp, clock.t) ? 'totp-ok' : 'other');
+          page._filled[kind] = true;
+          if (kind === 'totp-ok') widget.totpWindows.push(Math.floor(clock.t / 30000));
+          widget.actions.push(`${page._screen}:fill:${act}:${kind}`);
+        },
+        click: async () => {
+          widget.actions.push(`${page._screen}:click:${act}`);
+          await page._press(act);
+        },
+      };
+      return loc;
+    },
+    waitForTimeout: async (ms) => { clock.t += ms; },
+    _filled: {},
+    _totpTries: 0,
+    async _press(act) {
+      const go = (name) => { page._screen = name; page._filled = {}; widget.screens.push(name); };
+      const post = (p) => ctx._route(`${IDP}${p}`, 'POST', {});
+      const s = page._screen;
+      if (s === 'identifier' && act === 't1' && page._filled.login) {
+        await post('/idp/idx/identify');
+        if (scenario === 'widget_self_challenge') await post('/idp/idx/challenge');
+        return go(scenario === 'widget_stuck' ? 'unknown' : 'choose_first');
+      }
+      if (s === 'choose_first' || s === 'choose_second' || s === 'choose_email_only') {
+        const name = (screen(s).options.find((o) => o.act === act) || {}).name;
+        const d = await post('/idp/idx/challenge');
+        if (d === 'abort') return;
+        if (name === 'Email') { widget.emailChosen = true; return; }
+        if (name === 'Password') return go(scenario === 'widget_no_submit' ? 'password_nosubmit' : 'password');
+        if (name === 'Google Authenticator') return go('totp');
+        return;
+      }
+      if ((s === 'password' || s === 'password_nosubmit') && act === 't1' && page._filled.password) {
+        await post('/idp/idx/challenge/answer');
+        if (scenario === 'widget_bad_password') return go('password_bad');
+        return go(scenario === 'widget_email_only' ? 'choose_email_only' : 'choose_second');
+      }
+      if ((s === 'totp' || s === 'totp_invalid') && act === 't1') {
+        await post('/idp/idx/challenge/answer');
+        page._totpTries += 1;
+        if (!page._filled['totp-ok']) return go('totp_invalid');
+        if (scenario === 'widget_denied') return go('not_allowed');
+        if (scenario === 'widget_totp_retry' && page._totpTries === 1) return go('totp_invalid');
+        ctx.signedIn = true;
+        const q = page._q;
+        url = `${q.get('redirect_uri')}?code=CODE-${currentAccount}&state=${q.get('state')}`;
+        await ctx._route(url, 'GET', {});
+      }
+    },
     _window: {},
   };
   return page;
@@ -197,7 +286,8 @@ function plan(extra) {
     };
     return b;
   };
-  const code = await ex.execute(p, { chromium, emit: (o) => emitted.push(o), sleep: async () => {} });
+  const code = await ex.execute(p, { chromium, emit: (o) => emitted.push(o), sleep: async () => {},
+    now: () => clock.t, stepTimeoutMs: 20000, signinTimeoutMs: 120000 });
   const decisions = {
     sendPost: ex.routeDecision(plan(), { method: 'POST', url: `${ORIGIN}/api/v1/things/B1/send`, hasAuth: false }),
     credWrite: ex.routeDecision(plan(), { method: 'POST', url: `${ORIGIN}/api/v1/things`, hasAuth: true }),
@@ -208,6 +298,6 @@ function plan(extra) {
     oktaCdnGet: ex.routeDecision(plan(), { method: 'GET', url: 'https://ok12static.oktacdn.com/x.js', hasAuth: false }),
     oktaCdnPost: ex.routeDecision(plan(), { method: 'POST', url: 'https://ok12static.oktacdn.com/x', hasAuth: false }),
   };
-  process.stdout.write(JSON.stringify({ code, emitted, fetched, routed, decisions, issued, clientIds,
+  process.stdout.write(JSON.stringify({ code, emitted, fetched, routed, decisions, issued, clientIds, widget,
     totp: [ex.totp('GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ', 59000), ex.totp('GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ', 1111111109000)] }));
 })().catch((e) => { process.stdout.write(JSON.stringify({ crash: String(e && e.stack || e) })); process.exit(9); });
