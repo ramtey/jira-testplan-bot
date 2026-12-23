@@ -39,6 +39,15 @@ twice. Another retest needs another fail and another re-entry. A row
 (a person is retesting by hand); a later re-entry is not held. A refused
 re-queue backs the run off for ``REFUSAL_BACKOFF``.
 
+A claim that never got its run is not a retest. If the sweep is cancelled
+(``asyncio.CancelledError``) or interrupted while queueing, the claim goes
+back to ``watching`` before the exception goes on. If the process died
+instead, the row is left ``queued`` with no ``new_run_id``: once it is older
+than ``STALE_CLAIM`` and no run has ``requeued_from`` that failed run, it is
+*stranded*. A stranded row does not count toward the per-ticket cap and the
+next sweep may claim it again (same atomic update, so two sweeps still never
+both queue it). A ``queued`` row whose retest run exists keeps counting.
+
 Nothing here writes Jira, Slack, or a Swarm handoff. On by default with
 UAT_AUTO_QUEUE (``UAT_RETEST_REENTRY_ENABLED=false`` turns it off). A watcher
 ``--dry-run`` reads and writes nothing.
@@ -65,6 +74,8 @@ FAIL_NEXT_STEPS = ("fail-to-in-progress", "fail-to-todo")
 # Changelog reads per sweep.
 MAX_CHECKS_PER_SWEEP = 8
 REFUSAL_BACKOFF = timedelta(minutes=30)
+# A queued claim with no run after this long was stranded by a dead process.
+STALE_CLAIM = timedelta(minutes=15)
 
 STATE_QUEUED = "queued"
 STATE_HELD = "held"
@@ -220,6 +231,47 @@ async def _candidates(db, now: datetime) -> list[UatRun]:
     return out
 
 
+def _stale_claim_filter(now: datetime) -> dict:
+    """A ``queued`` claim old enough that its run should exist by now, yet has none recorded."""
+    return {"state": STATE_QUEUED, "new_run_id": None, "claimed_at": {"$lt": now - STALE_CLAIM}}
+
+
+async def _stranded(db, row: dict, now: datetime) -> bool:
+    """A ``queued`` row whose sweep died before creating the retest: no
+    ``new_run_id``, claimed more than ``STALE_CLAIM`` ago, and no run
+    ``requeued_from`` that failed run. A row without ``claimed_at`` is not
+    judged stranded (its age is unknown)."""
+    if row.get("state") != STATE_QUEUED or row.get("new_run_id") is not None:
+        return False
+    claimed = _aware(row.get("claimed_at"))
+    if claimed is None or now - claimed < STALE_CLAIM:
+        return False
+    replacement = await db[UatRun.__collection__].find_one({"requeued_from": row["_id"]}, {"_id": 1})
+    return replacement is None
+
+
+async def _retests_counted(db, key: str, now: datetime) -> int:
+    """The ticket's retests toward the cap: ``queued`` rows that are not stranded."""
+    n = 0
+    async for row in db[RETESTS].find({"ticket_key": key, "state": STATE_QUEUED}):
+        if not await _stranded(db, row, now):
+            n += 1
+    return n
+
+
+async def _release_claim(db, run_id: int, claimed_at: datetime) -> None:
+    """Undo our own claim after an interrupted queue: back to ``watching``, or,
+    if the retest run was created after all, record it. Best effort; the stale
+    reclaim covers a release that cannot run."""
+    mine = {"_id": run_id, "state": STATE_QUEUED, "claimed_at": claimed_at, "new_run_id": None}
+    made = await db[UatRun.__collection__].find_one({"requeued_from": run_id}, {"_id": 1})
+    if made is not None:
+        await db[RETESTS].update_one(mine, {"$set": {"new_run_id": made["_id"], "queued_at": utcnow()}})
+        return
+    await db[RETESTS].update_one(mine, {"$set": {"state": STATE_WATCHING, "last_refusal": "interrupted while "
+                                                 "queueing; claim released"}})
+
+
 async def _sweep(db, result: RetestResult, *, dry_run, now, in_testing_fn, moves_fn, queue_fn) -> None:
     from . import uat_runs
 
@@ -241,7 +293,7 @@ async def _sweep(db, result: RetestResult, *, dry_run, now, in_testing_fn, moves
     for run in runs:
         key = run.ticket_key.upper()
         row = rows.get(run.id) or {}
-        if row.get("state") == STATE_QUEUED:
+        if row.get("state") == STATE_QUEUED and not await _stranded(db, row, now):
             continue  # retested already: silent, every sweep
         refused_at = _aware(row.get("last_refused_at"))
         if refused_at is not None and now - refused_at < REFUSAL_BACKOFF:
@@ -253,7 +305,7 @@ async def _sweep(db, result: RetestResult, *, dry_run, now, in_testing_fn, moves
         if newer is not None:
             result.skipped.append((run.id, f"run {newer['_id']} is newer"))
             continue
-        done = await db[RETESTS].count_documents({"ticket_key": key, "state": STATE_QUEUED})
+        done = await _retests_counted(db, key, now)
         if done >= cap:
             result.skipped.append((run.id, f"{done} retest(s) already for {key} (cap {cap})"))
             continue
@@ -285,10 +337,12 @@ async def _sweep(db, result: RetestResult, *, dry_run, now, in_testing_fn, moves
         if dry_run:
             continue
         # Claim the failed run before creating its retest: two sweeps never both queue it.
+        # A stranded claim (dead process, no run) is claimable again by the same atomic update.
+        claimed_at = utcnow()
         try:
             claim = await db[RETESTS].update_one(
-                {"_id": run.id, "state": {"$ne": STATE_QUEUED}},
-                {"$set": {"ticket_key": key, "state": STATE_QUEUED, "claimed_at": utcnow(),
+                {"_id": run.id, "$or": [{"state": {"$ne": STATE_QUEUED}}, _stale_claim_filter(now)]},
+                {"$set": {"ticket_key": key, "state": STATE_QUEUED, "claimed_at": claimed_at,
                           "entry_at": entry.get("at"), "entry_from": entry.get("from"),
                           "entry_to": entry.get("to"), "plan_id": run.plan_id}},
                 upsert=True)
@@ -302,6 +356,13 @@ async def _sweep(db, result: RetestResult, *, dry_run, now, in_testing_fn, moves
             new, why = None, f"{e.code}: {e.message}"
         except Exception as e:  # noqa: BLE001
             new, why = None, f"{type(e).__name__}: {e}"
+        except BaseException:
+            # CancelledError / KeyboardInterrupt mid-queue: never leave a claim with no run.
+            try:
+                await _release_claim(db, run.id, claimed_at)
+            except BaseException:  # noqa: BLE001 — the stale reclaim is the backstop
+                logger.exception("retest: could not release the claim on run %s", run.id)
+            raise
         else:
             why = "another queue request held the ticket"
         if new is None:

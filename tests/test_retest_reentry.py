@@ -291,3 +291,111 @@ def test_last_entry_on_the_live_sk_2994_history():
 
 def test_a_retest_that_closes_on_a_wrong_build_is_rebuilt_like_a_sweep_run():
     assert "retest_reentry" in auto_rebuild.SOURCE_TRIGGERS
+
+
+# ---------------------------------------------------------------------------
+# Stranded claims (CodeRabbit, 2026-12-23): a claim written before its run
+# exists must never block the ticket forever or eat the per-ticket cap.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_cancelled_mid_queue_rolls_the_claim_back_and_re_raises(db, monkeypatch):
+    import asyncio
+
+    _, run = await _failed_run(db, monkeypatch)
+
+    async def cancelled(*a, **k):
+        raise asyncio.CancelledError()
+
+    stubs = Stubs(_moves_after(run))
+    with pytest.raises(asyncio.CancelledError):
+        await _sweep(db, stubs, queue_fn=cancelled)
+    row = await db.uat_retests.find_one({"_id": run.id})
+    assert row["state"] == "watching" and row.get("new_run_id") is None
+    assert "interrupted" in row["last_refusal"] and row.get("last_refused_at") is None
+    # The next sweep queues it (no back-off: nothing refused it).
+    again = await _sweep(db, stubs)
+    assert len(again.queued) == 1 and again.queued[0][0] == run.id
+
+
+@pytest.mark.asyncio
+async def test_cancelled_after_the_run_was_created_records_it_instead(db, monkeypatch):
+    import asyncio
+
+    _, run = await _failed_run(db, monkeypatch)
+
+    async def made_then_cancelled(db_, src, **kw):
+        await retest_reentry._requeue(db_, src, **kw)
+        raise asyncio.CancelledError()
+
+    with pytest.raises(asyncio.CancelledError):
+        await _sweep(db, Stubs(_moves_after(run)), queue_fn=made_then_cancelled)
+    row = await db.uat_retests.find_one({"_id": run.id})
+    new = await db.uat_runs.find_one({"requeued_from": run.id})
+    assert row["state"] == "queued" and row["new_run_id"] == new["_id"]
+
+
+@pytest.mark.asyncio
+async def test_a_stale_stranded_claim_is_reclaimed_and_queued(db, monkeypatch):
+    _, run = await _failed_run(db, monkeypatch)
+    # The process died between the claim and the run: queued, no new_run_id, no run.
+    await db.uat_retests.insert_one({"_id": run.id, "ticket_key": "SK-1", "state": "queued",
+                                     "claimed_at": utcnow() - timedelta(minutes=20)})
+    stubs = Stubs(_moves_after(run))
+    result = await _sweep(db, stubs)
+    assert len(result.queued) == 1 and result.queued[0][0] == run.id
+    row = await db.uat_retests.find_one({"_id": run.id})
+    assert row["state"] == "queued" and row["new_run_id"] == result.queued[0][1]
+    assert await db.uat_runs.count_documents({"requeued_from": run.id}) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_fresh_queued_claim_is_not_reclaimed(db, monkeypatch):
+    _, run = await _failed_run(db, monkeypatch)
+    await db.uat_retests.insert_one({"_id": run.id, "ticket_key": "SK-1", "state": "queued",
+                                     "claimed_at": utcnow() - timedelta(minutes=1)})
+    stubs = Stubs(_moves_after(run))
+    result = await _sweep(db, stubs)
+    assert result.queued == [] and stubs.reads == []
+    assert await db.uat_runs.count_documents({"requeued_from": run.id}) == 0
+
+
+@pytest.mark.asyncio
+async def test_two_sweeps_never_both_reclaim_a_stale_claim(db, monkeypatch):
+    _, run = await _failed_run(db, monkeypatch)
+    await db.uat_retests.insert_one({"_id": run.id, "ticket_key": "SK-1", "state": "queued",
+                                     "claimed_at": utcnow() - timedelta(minutes=20)})
+    calls = []
+
+    async def queue_once(db_, src, **kw):
+        calls.append(src.id)
+        # A second sweep runs while the first is mid-queue: its claim must lose.
+        second = await _sweep(db_, Stubs(_moves_after(run)))
+        assert second.queued == []
+        return await retest_reentry._requeue(db_, src, **kw)
+
+    first = await _sweep(db, Stubs(_moves_after(run)), queue_fn=queue_once)
+    assert len(first.queued) == 1 and calls == [run.id]
+    assert await db.uat_runs.count_documents({"requeued_from": run.id}) == 1
+
+
+@pytest.mark.asyncio
+async def test_cap_counts_replaced_rows_but_not_stranded_ones(db, monkeypatch):
+    _, run = await _failed_run(db, monkeypatch)
+    old = utcnow() - timedelta(hours=2)
+    # Two retests that really ran (one recorded, one whose run exists but the id write was lost) ...
+    await db.uat_retests.insert_many([
+        {"_id": 9001, "ticket_key": "SK-1", "state": "queued", "claimed_at": old, "new_run_id": 9101},
+        {"_id": 9002, "ticket_key": "SK-1", "state": "queued", "claimed_at": old},
+        # ... and one stranded claim (no run anywhere): it must not count.
+        {"_id": 9003, "ticket_key": "SK-1", "state": "queued", "claimed_at": old},
+    ])
+    await db.uat_runs.insert_one({"_id": 9102, "ticket_key": "SK-0", "status": "approved", "trigger": "sweep",
+                                  "requeued_from": 9002, "plan_id": run.plan_id, "plan_version": 1,
+                                  "progress_key": "pk", "created_at": old, "updated_at": old})
+    assert await retest_reentry._retests_counted(db, "SK-1", utcnow()) == 2
+    result = await _sweep(db, Stubs(_moves_after(run)))
+    assert len(result.queued) == 1  # 2 real retests < cap 3
+    # A third real retest reaches the cap even with the stranded row present.
+    assert await retest_reentry._retests_counted(db, "SK-1", utcnow()) == 3

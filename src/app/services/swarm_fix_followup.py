@@ -9,7 +9,10 @@ Slack read tool only; every write tool denied) and moves the row:
   when set). The ticket's own PRs quoted back are not a fix PR. Stores
   ``fix_pr_url`` and a one-line root cause.
 * ``sent`` -> ``declined``: Swarm refused, or said the app is right and the
-  expected result is wrong (``signal`` says which).
+  expected result is wrong (``signal`` says which). Negated phrases ("not
+  working as intended", "isn't by design") and replies that also say it is a
+  bug or that Swarm is investigating are not a decline: the row stays ``sent``
+  (``signal`` ``working``) and polling goes on.
 * ``sent`` -> ``needs_human``: Swarm asked us a question.
 
 Each move stores a ``notification`` payload on the row (who should look and
@@ -55,6 +58,24 @@ _REFUSAL = re.compile(
     re.I)
 _QUESTION = re.compile(r"\?\s*(?:$|\n)|\b(?:can|could|would|should)\s+you\b|\bplease\s+(?:confirm|clarify|share)\b",
                        re.I)
+
+# A declined phrase only counts when nothing in its own clause negates it: "the
+# app is NOT working as intended", "isn't by design", "I don't think the
+# expected result is wrong" are Swarm agreeing it's a bug, not declining.
+_NEGATOR = re.compile(
+    r"\b(?:not|never|no\s+longer|hardly)\b|n['’]t\b|\b(?:isnt|arent|wasnt|werent|doesnt|dont|didnt|cant|wont)\b",
+    re.I)
+_CLAUSE_END = re.compile(r"[.!?;:,\n]|\b(?:but|however|so)\b", re.I)
+NEGATION_WINDOW = 48
+# Swarm saying the app IS wrong: "this is a bug", "confirmed a bug".
+_IS_A_BUG = re.compile(
+    r"\b(?:is|it['’]s|this\s+is|that['’]s|looks\s+like|confirmed)\s+(?:(?!not\b|never\b)\w+\s+){0,2}?a\s+(?:real\s+)?bug\b",
+    re.I)
+# Swarm still on it: a reply like this keeps the brief open (polling goes on).
+_WORKING = re.compile(
+    r"\binvestigat(?:e|ing)\b|\blooking\s+into\b|\bworking\s+on\s+(?:a|the)\s+fix\b|\bon\s+it\b"
+    r"|\bwill\s+(?:open|push|raise|send)\s+(?:a\s+|the\s+)?(?:fix|pr)\b",
+    re.I)
 
 
 # ---------------------------------------------------------------------------
@@ -125,14 +146,49 @@ def root_cause(text: str) -> str | None:
     return _one_line(first) or None
 
 
+def _negated(text: str, start: int, floor: int = 0) -> bool:
+    """A negator in the same clause, just before ``start`` (and after
+    ``floor``, the previous match's end, so "can't X, won't Y" is two
+    refusals, not a negated one)."""
+    before = text[max(floor, start - NEGATION_WINDOW):start]
+    ends = list(_CLAUSE_END.finditer(before))
+    if ends:
+        before = before[ends[-1].end():]
+    return bool(_NEGATOR.search(before))
+
+
+def _split(pattern: re.Pattern, text: str) -> tuple[int, int]:
+    """(plain, negated) match counts of ``pattern`` in ``text``."""
+    plain = negated = floor = 0
+    for m in pattern.finditer(text):
+        if _negated(text, m.start(), floor):
+            negated += 1
+        else:
+            plain += 1
+        floor = m.end()
+    return plain, negated
+
+
 def classify(text: str) -> str | None:
-    """``expected_wrong`` | ``refused`` | ``question`` | None for one reply."""
-    if _EXPECTED_WRONG.search(text or ""):
+    """``expected_wrong`` | ``refused`` | ``question`` | ``working`` | None for
+    one reply. A declined phrase counts only un-negated and only when the same
+    reply carries nothing pointing the other way (a negated decline, "it is a
+    bug", "investigating the fix"): such a reply is ``working`` or None, so the
+    brief stays open and a later fix PR is still seen."""
+    text = text or ""
+    ew, ew_neg = _split(_EXPECTED_WRONG, text)
+    ref, ref_neg = _split(_REFUSAL, text)
+    working = _split(_WORKING, text)[0] > 0
+    is_bug = _split(_IS_A_BUG, text)[0] > 0
+    contrary = working or is_bug or ew_neg > 0 or ref_neg > 0
+    if ew and not contrary:
         return "expected_wrong"
-    if _REFUSAL.search(text or ""):
+    if ref and not contrary:
         return "refused"
-    if _QUESTION.search(text or ""):
+    if _QUESTION.search(text):
         return "question"
+    if contrary:
+        return "working"
     return None
 
 
@@ -151,16 +207,19 @@ def parse_replies(read: dict, *, own_prs: set[str], orgs: set[str] | None = None
             return {"state": "pr_opened", "signal": "pr_link", "fix_pr_url": urls[0],
                     "root_cause": root_cause(str(r["text"])), "reply": {"ts": r["ts"], "user_id": r.get("user_id"),
                                                                        "summary": _one_line(str(r["text"]))}}
+    kind = None
     for r in reversed(swarm):
         kind = classify(str(r.get("text") or ""))
         if kind is None:
             continue
+        if kind == "working":
+            break  # the newest decisive reply says Swarm is still on it: keep following
         state = "needs_human" if kind == "question" else "declined"
         return {"state": state, "signal": kind, "fix_pr_url": None,
                 "root_cause": root_cause(str(r["text"])) if kind == "expected_wrong" else None,
                 "reply": {"ts": r["ts"], "user_id": r.get("user_id"), "summary": _one_line(str(r["text"]))}}
-    return {"state": None, "signal": "acked" if swarm else "no_reply", "fix_pr_url": None, "root_cause": None,
-            "reply": None}
+    signal = "no_reply" if not swarm else ("working" if kind == "working" else "acked")
+    return {"state": None, "signal": signal, "fix_pr_url": None, "root_cause": None, "reply": None}
 
 
 def notification(row: dict, parsed: dict) -> dict:

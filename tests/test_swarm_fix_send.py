@@ -352,6 +352,54 @@ def test_refusal_question_and_expected_is_wrong(text, state, signal):
     assert p["reply"]["ts"] and p["fix_pr_url"] is None
 
 
+@pytest.mark.parametrize("text", [
+    # CodeRabbit 2026-12-23: this read as "working as intended" and closed the brief as declined.
+    "The app is not working as intended. I am investigating the fix.",
+    "It isn't working as intended, the save drops the id.",
+    "That's not working as designed.",
+    "It doesn't seem to be working as expected.",
+    "Not by design: it is a bug in the save handler.",
+    "I don't think the expected result is wrong.",
+    "It is a bug, not a bug in the plan.",
+    "I'm not declining this, still looking.",
+    "It's not out of scope.",
+    "Looking into it now.",
+])
+def test_negated_or_contradicted_declines_stay_open(text):
+    p = swarm_fix_followup.parse_replies(_read(text), own_prs={OWN}, orgs={"acme"})
+    assert p["state"] is None and p["signal"] == "working" and p["fix_pr_url"] is None
+
+
+def test_a_newer_still_working_reply_outranks_an_older_decline():
+    p = swarm_fix_followup.parse_replies(_read(
+        "Working as intended, I think.", "Actually it is not working as intended; investigating the fix."),
+        own_prs={OWN}, orgs={"acme"})
+    assert p["state"] is None and p["signal"] == "working"
+
+
+def test_ambiguous_replies_stay_undecided():
+    p = swarm_fix_followup.parse_replies(_read("Looking now 👀", "Thanks, will take a look."),
+                                         own_prs={OWN}, orgs={"acme"})
+    assert p["state"] is None and p["signal"] == "acked"
+
+
+def test_a_pr_link_wins_over_a_decline_or_a_negation():
+    p = swarm_fix_followup.parse_replies(_read(
+        "It is not working as intended; investigating.", f"Fixed in {FIX_PR}", "Working as intended now; not a bug."),
+        own_prs={OWN}, orgs={"acme"})
+    assert p["state"] == "pr_opened" and p["fix_pr_url"] == FIX_PR
+
+
+@pytest.mark.parametrize("text, kind", [
+    ("This is not a bug.", "expected_wrong"),
+    ("Working as intended per the new spec; not a bug.", "expected_wrong"),
+    ("Not sure about the rest, but it's working as designed.", "expected_wrong"),
+    ("I can't reproduce this on integ, so I won't open a PR.", "refused"),
+])
+def test_plain_declines_still_decline(text, kind):
+    assert swarm_fix_followup.classify(text) == kind
+
+
 def test_no_reply_or_only_our_messages_is_nothing_yet():
     p = swarm_fix_followup.parse_replies({"ok": True, "parent_user_id": "URAM", "replies": [OURS]},
                                          own_prs={OWN}, orgs={"acme"})
