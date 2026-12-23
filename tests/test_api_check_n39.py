@@ -490,7 +490,9 @@ def test_cli_dry_run_refresh_and_go(tmp_path, monkeypatch):
     monkeypatch.setattr(api, "run_executor", fake_exec)
     r = runner.invoke(app, ["api-check", "--targets-file", str(cfg), "--go", token])
     assert r.exit_code == 1, r.output                 # A read B's thing: a finding
-    run_dir = next((tmp_path / "ev" / "partner-api").iterdir())
+    # The refused --go above left its own record; when the clock ticked a second
+    # in between, that is a second run dir. The live run's is the newest.
+    run_dir = max((tmp_path / "ev" / "partner-api").iterdir(), key=lambda d: d.name)
     written = "".join(p.read_text() for p in run_dir.iterdir())
     assert "PW-AAA-123" not in written + r.output
     assert (run_dir / "finding-a-cross.md").exists()
