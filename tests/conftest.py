@@ -478,3 +478,5 @@ def no_auto_rebuild_unless_asked(monkeypatch: pytest.MonkeyPatch):
     from src.app.config import settings
 
     monkeypatch.setattr(settings, "uat_auto_rebuild_enabled", False)
+    # Retest on re-entry (p3) reads runs and Jira the same way.
+    monkeypatch.setattr(settings, "uat_retest_reentry_enabled", False)

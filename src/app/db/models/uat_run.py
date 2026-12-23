@@ -64,6 +64,11 @@ class UatRun(DocumentBase):
     # The run this one repeats, when the watcher re-queued it after a wrong
     # build landed (trigger "auto_rebuild", services/auto_rebuild.py).
     requeued_from: int | None = None
+    # Passes recorded before this time do not count on this run
+    # (``uat_runs.already_passed``): set on a retest after the ticket came back
+    # to testing (trigger "retest_reentry", services/retest_reentry.py), since
+    # those passes were on the build that failed. Carried by a re-queue.
+    passes_since: datetime | None = None
     status: UatRunStatus = "running"
     status_reason: str | None = None
     status_detail: str | None = None

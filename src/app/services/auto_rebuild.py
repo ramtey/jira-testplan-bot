@@ -12,8 +12,9 @@ Each watcher sweep now looks at such runs and re-queues one, with trigger
 ``auto_rebuild`` and ``requeued_from`` set, through ``uat_runs.requeue_run``
 when all of these hold:
 
-* the run is ``awaiting_review``, was queued by the sweep or by this re-run
-  (``trigger`` ``sweep`` or ``auto_rebuild``), and was created within
+* the run is ``awaiting_review``, was queued by the sweep, by this re-run or
+  by a retest on re-entry (``trigger`` ``sweep``, ``auto_rebuild`` or
+  ``retest_reentry``), and was created within
   ``UAT_AUTO_REBUILD_MAX_AGE_HOURS``;
 * at least one of its cases' latest result is Not Run ``wrong_build`` or
   ``waiting_for_build`` (not one skipped for a counting pass);
@@ -59,7 +60,9 @@ logger = logging.getLogger(__name__)
 REBUILDS = "uat_auto_rebuilds"
 CASE_RESULTS = "case_results"
 TRIGGER = "auto_rebuild"
-SOURCE_TRIGGERS = ("sweep", TRIGGER)
+# retest_reentry: a retest after the ticket came back to testing (retest_reentry.py)
+# that then closed on a wrong build is re-run like a sweep run.
+SOURCE_TRIGGERS = ("sweep", TRIGGER, "retest_reentry")
 BUILD_CODES = frozenset({"wrong_build", "waiting_for_build"})
 GAP_LEG = "gap"
 # Build checks read Jira and GitHub; a sweep checks at most this many runs.

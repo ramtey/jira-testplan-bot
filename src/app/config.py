@@ -528,6 +528,18 @@ class Settings(BaseSettings):
     uat_auto_rebuild_recheck_min: int = 5
     # Runs that closed longer ago than this are left alone.
     uat_auto_rebuild_max_age_hours: int = 72
+    # Retest on re-entry (p3, services/retest_reentry.py): a watcher run that
+    # closed as a fail (pass-ticket fail, or reviewed with a fail next step)
+    # is re-queued once, trigger "retest_reentry", when its ticket left
+    # testing and came back (Ready to Test / In Testing) after the run
+    # closed, on the same live plan, with no newer run. Passes recorded
+    # before the re-entry do not count on the new run. Needs UAT_AUTO_QUEUE
+    # too. Set false to turn it off.
+    uat_retest_reentry_enabled: bool = True
+    # At most this many automatic retests per ticket.
+    uat_retest_max_per_ticket: int = 3
+    # Fail-closed runs older than this are left alone.
+    uat_retest_max_age_days: int = 14
     # Where an approved run's walkthrough video goes (src/app/services/uat_video.py).
     # "jira" attaches the shrunk video to the ticket and works anywhere.
     # "drive_folder" copies it into UAT_VIDEO_DRIVE_DIR, a folder Google Drive

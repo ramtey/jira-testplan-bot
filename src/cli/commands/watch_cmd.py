@@ -353,6 +353,12 @@ def watch(
             # WATCH_GAP_READY_ENABLED; never writes Jira or Slack.
             for line in await queue_watcher.sweep_gap_ready(dry_run=dry_run):
                 print(line)
+            # p3: one fresh run for a ticket whose watcher run closed as a
+            # fail and that came back to testing since (trigger
+            # retest_reentry). On with UAT_AUTO_QUEUE unless
+            # UAT_RETEST_REENTRY_ENABLED=false; never writes Jira or Slack.
+            for line in await queue_watcher.sweep_retest_reentry(dry_run=dry_run):
+                print(line)
             # p3: re-queue a sweep run that closed on a wrong build once the
             # build landed (trigger auto_rebuild). On with UAT_AUTO_QUEUE
             # unless UAT_AUTO_REBUILD_ENABLED=false; never writes Jira or Slack.

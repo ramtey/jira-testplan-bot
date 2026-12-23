@@ -1583,6 +1583,20 @@ async def sweep_gap_ready(*, dry_run: bool = False) -> list[str]:
         return [f"gap-ready sweep raised {type(e).__name__}: {e}"[:300]]
 
 
+async def sweep_retest_reentry(*, dry_run: bool = False) -> list[str]:
+    """p3: queue one fresh run for a ticket whose watcher run closed as a fail
+    and that came back to testing since (``retest_reentry.sweep``). A watcher
+    ``--dry-run`` reads and writes nothing. Returns log lines; never raises."""
+    from ..db.mongo import get_db
+    from . import retest_reentry
+
+    try:
+        return (await retest_reentry.sweep(get_db(), dry_run=dry_run)).log_lines()
+    except Exception as e:  # noqa: BLE001 — never costs the plan sweep anything
+        logger.exception("watcher: retest sweep raised")
+        return [f"retest sweep raised {type(e).__name__}: {e}"[:300]]
+
+
 async def sweep_auto_rebuild(*, dry_run: bool = False) -> list[str]:
     """p3: re-queue a sweep run that closed on a wrong build once the build
     landed (``auto_rebuild.sweep``). A watcher ``--dry-run`` checks and writes
@@ -1642,6 +1656,8 @@ async def watch(
         for line in await sweep_swarm(dry_run=dry_run):
             logger.warning("watcher: %s", line)
         for line in await sweep_gap_ready(dry_run=dry_run):
+            logger.warning("watcher: %s", line)
+        for line in await sweep_retest_reentry(dry_run=dry_run):
             logger.warning("watcher: %s", line)
         for line in await sweep_auto_rebuild(dry_run=dry_run):
             logger.warning("watcher: %s", line)

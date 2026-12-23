@@ -33,6 +33,7 @@ import os
 import re
 import uuid
 from dataclasses import asdict
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -614,11 +615,20 @@ async def already_passed(db: AsyncIOMotorDatabase, run: UatRun, *, body: Any = N
         body = found[0].body if found is not None else None
     remap = _plan_remap(body)
     states = await test_plan_progress_repository.states_for_key(db, progress_key=run.progress_key)
+    since = getattr(run, "passes_since", None)
+    since = _aware(since) if since is not None else None
     out = {}
     for cid, state in states.items():
         entry = skip_for(state, run_plan_id=run.plan_id, remap=remap)
-        if entry is not None:
-            out[cid] = entry
+        if entry is None:
+            continue
+        # A retest after the ticket came back to testing: a pass from before
+        # that was on the build that failed, so the case runs again.
+        if since is not None:
+            at = getattr(state.effective, "created_at", None)
+            if at is None or _aware(at) < since:
+                continue
+        out[cid] = entry
     return out
 
 
@@ -762,7 +772,8 @@ async def _queue_run(db, key, *, trigger, dry_run, budget_usd, ticket_status):
 
 
 async def requeue_run(db: AsyncIOMotorDatabase, source: UatRun, *, trigger: str,
-                      ticket_status: str | None = None) -> UatRun | None:
+                      ticket_status: str | None = None,
+                      passes_since: datetime | None = None) -> UatRun | None:
     """Queue a fresh run of `source`'s plan once its build landed (``auto_rebuild``).
 
     ``queue_run`` keeps one run per plan version, so a run that closed on a
@@ -771,7 +782,9 @@ async def requeue_run(db: AsyncIOMotorDatabase, source: UatRun, *, trigger: str,
     (``RunRefused``) when the plan that is live now is not the run's (the
     sweep queues a new version itself), when a newer run of the ticket exists,
     or when a run is active. None when another queue request holds the claim.
-    The new run records ``requeued_from`` and supersedes `source`.
+    The new run records ``requeued_from`` and supersedes `source`. It keeps
+    `source`'s ``passes_since`` unless `passes_since` is given (a retest after
+    the ticket came back to testing, ``retest_reentry``).
     """
     key = source.ticket_key.upper()
 
@@ -791,7 +804,8 @@ async def requeue_run(db: AsyncIOMotorDatabase, source: UatRun, *, trigger: str,
         return await _create(db, key, run_row, plan, trigger=trigger, dry_run=source.dry_run,
                              budget_usd=source.budget_usd, status="queued",
                              ticket_status=ticket_status, test_env=source.test_env,
-                             requeued_from=source.id)
+                             requeued_from=source.id,
+                             passes_since=passes_since or getattr(source, "passes_since", None))
 
     return await _with_queue_claim(db, key, work)
 
@@ -810,10 +824,11 @@ def evidence_folder_name(ticket_key: str) -> str:
 
 async def _create(db, key, run_row, plan, *, trigger, dry_run, budget_usd, status,
                   ticket_status=None, test_env: str | None = None,
-                  requeued_from: int | None = None) -> UatRun:
+                  requeued_from: int | None = None,
+                  passes_since: datetime | None = None) -> UatRun:
     run = UatRun(
         ticket_key=key, plan_id=plan.id, plan_version=plan.version, test_env=test_env,
-        requeued_from=requeued_from,
+        requeued_from=requeued_from, passes_since=passes_since,
         progress_key=progress_key_service.build_progress_key(list(run_row.ticket_keys or []), plan.body),
         trigger=trigger, dry_run=dry_run, budget_usd=budget_usd, status=status,
         covered_keys=(
