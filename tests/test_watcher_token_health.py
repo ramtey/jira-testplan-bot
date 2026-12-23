@@ -295,6 +295,9 @@ def _github(monkeypatch, repo_status, repo_body):
     from src.app import token_service as ts
     monkeypatch.setattr(ts.settings, "github_token", "github_pat_x", raising=False)
     monkeypatch.setattr(ts.settings, "github_healthcheck_repo", "skyslope/digisign3-ui", raising=False)
+    monkeypatch.setattr(ts.settings, "deploy_state_sources", {}, raising=False)
+    monkeypatch.setattr(ts.settings, "ld_flag_sources", {}, raising=False)
+    monkeypatch.setattr(ts.settings, "repo_moves", {}, raising=False)
 
     async def _get(self, url, **kwargs):
         req = httpx.Request("GET", url)
@@ -336,3 +339,109 @@ async def test_no_repo_to_probe_says_it_did_not_check(monkeypatch):
     monkeypatch.setattr(ts.settings, "ld_flag_sources", {})
     st = await TokenHealthService().validate_github_token()
     assert st.is_valid and st.details["repo_access"].startswith("not checked")
+
+
+# --- probe choice and fallback: one gone repo is not a dead token ----------
+# skyslope/digisign3-ui moved into skyslope/digisign (REPO_MOVES) and began to
+# 404. As the first DEPLOY_STATE_SOURCES key it was the probe, and a healthy
+# token put plans on hold (2026-12-23).
+
+def _probe_config(monkeypatch, *, explicit=None, deploy=(), moves=None):
+    from src.app import token_service as ts
+    monkeypatch.setattr(ts.settings, "github_token", "github_pat_x", raising=False)
+    monkeypatch.setattr(ts.settings, "github_healthcheck_repo", explicit, raising=False)
+    monkeypatch.setattr(ts.settings, "deploy_state_sources", {r: {} for r in deploy}, raising=False)
+    monkeypatch.setattr(ts.settings, "ld_flag_sources", {}, raising=False)
+    monkeypatch.setattr(ts.settings, "repo_moves", moves or {}, raising=False)
+
+
+def _github_by_repo(monkeypatch, answers):
+    """GET /repos/<x> answers from `answers` ({repo: (status, body)}); records order."""
+    seen = []
+
+    async def _get(self, url, **kwargs):
+        req = httpx.Request("GET", url)
+        if url.endswith("/user"):
+            return httpx.Response(200, json={"login": "bot"}, request=req)
+        repo = url.split("/repos/", 1)[1]
+        seen.append(repo)
+        status, body = answers.get(repo, (404, {"message": "Not Found"}))
+        return httpx.Response(status, json=body, request=req)
+    monkeypatch.setattr(httpx.AsyncClient, "get", _get)
+    return seen
+
+
+def test_a_moved_repo_is_probed_at_its_new_home_after_unmoved_ones(monkeypatch):
+    from src.app.token_service import github_probe_repo, github_probe_repos
+    _probe_config(monkeypatch,
+                  deploy=("skyslope/digisign3-ui", "skyslope/files-ui", "skyslope/digisign3-api"),
+                  moves={"skyslope/digisign3-ui": {"repo": "skyslope/digisign", "commit_map": "m.tsv"},
+                         "skyslope/digisign3-api": "skyslope/digisign"})
+    assert github_probe_repos() == ["skyslope/files-ui", "skyslope/digisign"]
+    assert github_probe_repo() == "skyslope/files-ui"
+
+
+def test_explicit_repo_comes_first_and_duplicates_collapse(monkeypatch):
+    from src.app.token_service import github_probe_repos
+    _probe_config(monkeypatch, explicit="skyslope/agent-calculator",
+                  deploy=("skyslope/Agent-Calculator", "skyslope/files-ui"))
+    assert github_probe_repos() == ["skyslope/agent-calculator", "skyslope/files-ui"]
+
+
+@pytest.mark.asyncio
+async def test_a_404_explicit_repo_falls_back_and_warns_without_holding(monkeypatch, hold_env):
+    _probe_config(monkeypatch, explicit="skyslope/digisign3-ui", deploy=("skyslope/files-ui",))
+    seen = _github_by_repo(monkeypatch, {"skyslope/files-ui": (200, {})})
+    st = await TokenHealthService().validate_github_token()
+    assert seen == ["skyslope/digisign3-ui", "skyslope/files-ui"]
+    assert st.is_valid and st.error_type == TokenErrorType.VALID
+    assert st.details["repo_access"] == "reads skyslope/files-ui"
+    assert st.details["repo_warning"] == ("GITHUB_HEALTHCHECK_REPO skyslope/digisign3-ui not found "
+                                          "(moved or deleted?); token fine via skyslope/files-ui")
+    # The watcher's contract: a warning is not a hold, and sends no alert.
+    import src.app.token_service as ts
+    monkeypatch.setattr(ts, "TokenHealthService", lambda: FakeGitHubHealth(st))
+    assert await queue_watcher._github_hold_reason() is None
+    assert hold_env == []
+
+
+@pytest.mark.asyncio
+async def test_a_404_auto_pick_falls_back_with_a_repo_moves_hint(monkeypatch):
+    _probe_config(monkeypatch, deploy=("skyslope/gone-ui", "skyslope/files-ui"))
+    _github_by_repo(monkeypatch, {"skyslope/files-ui": (200, {})})
+    st = await TokenHealthService().validate_github_token()
+    assert st.is_valid and "skyslope/gone-ui not found" in st.details["repo_warning"]
+    assert "REPO_MOVES" in st.details["repo_warning"]
+
+
+@pytest.mark.asyncio
+async def test_every_candidate_404ing_still_holds(monkeypatch, hold_env):
+    _probe_config(monkeypatch, explicit="skyslope/a", deploy=("skyslope/b", "skyslope/c"))
+    seen = _github_by_repo(monkeypatch, {})
+    st = await TokenHealthService().validate_github_token()
+    assert seen == ["skyslope/a", "skyslope/b", "skyslope/c"]
+    assert not st.is_valid and st.error_type == TokenErrorType.INSUFFICIENT_PERMISSIONS
+    assert "can no longer read skyslope/a, skyslope/b, skyslope/c (404)" in st.error_message
+    import src.app.token_service as ts
+    monkeypatch.setattr(ts, "TokenHealthService", lambda: FakeGitHubHealth(st))
+    assert await queue_watcher._github_hold_reason()
+    assert hold_env == ["Test Plan Bot: plans on hold"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [401, 403])
+async def test_an_explicit_refusal_holds_without_trying_other_repos(monkeypatch, status):
+    _probe_config(monkeypatch, explicit="skyslope/a", deploy=("skyslope/b",))
+    seen = _github_by_repo(monkeypatch, {"skyslope/a": (status, {"message": "Resource protected"})})
+    st = await TokenHealthService().validate_github_token()
+    assert seen == ["skyslope/a"]
+    assert not st.is_valid and st.error_type == TokenErrorType.INSUFFICIENT_PERMISSIONS
+    assert f"can no longer read skyslope/a ({status})" in st.error_message
+
+
+@pytest.mark.asyncio
+async def test_a_404_then_a_refusal_holds_on_the_refusal(monkeypatch):
+    _probe_config(monkeypatch, explicit="skyslope/gone", deploy=("skyslope/b",))
+    _github_by_repo(monkeypatch, {"skyslope/b": (403, {"message": "SAML enforcement"})})
+    st = await TokenHealthService().validate_github_token()
+    assert not st.is_valid and "can no longer read skyslope/b (403)" in st.error_message

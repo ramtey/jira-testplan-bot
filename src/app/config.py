@@ -251,8 +251,10 @@ class Settings(BaseSettings):
     # An "owner/repo" the GitHub health check reads, to prove the token can
     # still see the code plans are written from. /user answers 200 for a token
     # that has lost every org repo (2026-10-12) and from a machine the org's
-    # IP allow list refuses (2026-10-07). Unset: the first repo in
-    # DEPLOY_STATE_SOURCES, then LD_FLAG_SOURCES; none of those -> not checked.
+    # IP allow list refuses (2026-10-07). Unset: repos from
+    # DEPLOY_STATE_SOURCES, then LD_FLAG_SOURCES, with REPO_MOVES applied and
+    # unmoved repos first; none of those -> not checked. A 404 on one repo
+    # falls back to the next (token_service.github_probe_repos).
     github_healthcheck_repo: str | None = None
     # GitHub orgs whose PR links, pasted in a ticket's description or comments,
     # count as the ticket's PRs when Jira's development panel has none

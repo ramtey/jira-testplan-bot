@@ -228,14 +228,50 @@ def _humanize_seconds(seconds: int | None) -> str:
     return f"{seconds / 86400:.1f} days"
 
 
-def github_probe_repo() -> str | None:
-    """The repo the GitHub health check reads (see settings.github_healthcheck_repo)."""
-    if settings.github_healthcheck_repo:
-        return settings.github_healthcheck_repo
+# How many repos one health check may read before it calls the token bad. One
+# 404 says that repo is gone (moved, deleted, renamed); every candidate 404ing
+# says the token lost the org.
+GITHUB_PROBE_MAX_REPOS = 3
+
+
+def github_probe_repos() -> list[str]:
+    """The repos the GitHub health check may read, best first, de-duplicated.
+
+    GITHUB_HEALTHCHECK_REPO first, exactly as set. Then the auto-picks from
+    DEPLOY_STATE_SOURCES and LD_FLAG_SOURCES, with REPO_MOVES applied: a repo
+    that moved is probed at its new home, and repos that never moved come
+    before moved ones. skyslope/digisign3-ui moved into skyslope/digisign and
+    began to 404; as the first DEPLOY_STATE_SOURCES key it was the probe, and
+    a healthy token put plans on hold (2026-12-23).
+    """
+    from .repo_moves import move_for
+
+    explicit = (settings.github_healthcheck_repo or "").strip()
+    unmoved: list[str] = []
+    moved: list[str] = []
     for sources in (settings.deploy_state_sources, settings.ld_flag_sources):
         for repo in (sources or {}):
-            return repo
-    return None
+            repo = (repo or "").strip()
+            if "/" not in repo:
+                continue
+            move = move_for(repo)
+            if move:
+                moved.append(move.new)
+            else:
+                unmoved.append(repo)
+    out: list[str] = []
+    seen: set[str] = set()
+    for repo in ([explicit] if explicit else []) + unmoved + moved:
+        if repo.lower() not in seen:
+            seen.add(repo.lower())
+            out.append(repo)
+    return out[:GITHUB_PROBE_MAX_REPOS]
+
+
+def github_probe_repo() -> str | None:
+    """The first repo the GitHub health check reads (see github_probe_repos)."""
+    repos = github_probe_repos()
+    return repos[0] if repos else None
 
 
 class TokenErrorType(str, Enum):
@@ -553,51 +589,86 @@ class TokenHealthService:
         /user only proves the token authenticates. Twice in one week it
         answered 200 while every org repo was refused — the org's IP allow list
         (VPN off) on 2026-10-07, a fine-grained token's org access revoked on
-        2026-10-12 — and plans went out with no code. So the check reads one
+        2026-10-12 — and plans went out with no code. So the check reads a
         real repo, and says plainly when it could not pick one.
+
+        A 404 alone says that repo is gone, not that the token is: the next
+        candidate is read, and only every candidate 404ing — or any explicit
+        401/403 — fails the check. A 404 on one repo with a 200 on another is
+        valid with details["repo_warning"], which never holds plans.
         """
-        repo = github_probe_repo()
-        if not repo:
+        repos = github_probe_repos()
+        if not repos:
             details["repo_access"] = (
                 "not checked — set GITHUB_HEALTHCHECK_REPO to a repo plans are written from"
             )
             return None
-        org = repo.split("/")[0]
-        r = await client.get(
-            f"https://api.github.com/repos/{repo}",
-            headers={"Authorization": f"Bearer {settings.github_token}",
-                     "Accept": "application/vnd.github.v3+json"},
-        )
-        if r.status_code == 200:
-            details["repo_access"] = f"reads {repo}"
-            return None
-        try:
-            message = (r.json() or {}).get("message") or ""
-        except ValueError:
-            message = ""
-        if r.status_code == 403 and "rate limit" in message.lower():
-            details["repo_access"] = "not checked — rate limited"
-            return None
-        if r.status_code == 403 and "ip allow list" in message.lower():
-            error = (f"GitHub refuses this machine: the {org} org has an IP allow list "
-                     "and this IP is not on it (VPN off?). Plans cannot read any code until it is.")
-        elif r.status_code in (403, 404):
-            error = (f"The GitHub token can no longer read {repo} ({r.status_code}). Its access "
-                     f"to the {org} org was revoked or needs re-approval; plans cannot read any code.")
-        else:
+        explicit = (settings.github_healthcheck_repo or "").strip()
+        missing: list[str] = []  # 404s: that repo is gone, or the org is
+        for repo in repos:
+            org = repo.split("/")[0]
+            r = await client.get(
+                f"https://api.github.com/repos/{repo}",
+                headers={"Authorization": f"Bearer {settings.github_token}",
+                         "Accept": "application/vnd.github.v3+json"},
+            )
+            if r.status_code == 200:
+                details["repo_access"] = f"reads {repo}"
+                if missing:
+                    gone = ", ".join(missing)
+                    if explicit and explicit.lower() == missing[0].lower():
+                        warning = (f"GITHUB_HEALTHCHECK_REPO {explicit} not found (moved or "
+                                   f"deleted?); token fine via {repo}")
+                    else:
+                        warning = (f"health-check repo {gone} not found (moved or deleted? "
+                                   f"add it to REPO_MOVES); token fine via {repo}")
+                    details["repo_warning"] = warning
+                    logger.warning("GitHub health check: %s", warning)
+                return None
+            try:
+                message = (r.json() or {}).get("message") or ""
+            except ValueError:
+                message = ""
+            if r.status_code == 403 and "rate limit" in message.lower():
+                details["repo_access"] = "not checked — rate limited"
+                return None
+            if r.status_code == 404:
+                missing.append(repo)
+                continue
+            # An explicit refusal is a fact about the token, whatever repo
+            # answered it: never shopped around for a kinder answer.
+            if r.status_code == 403 and "ip allow list" in message.lower():
+                error = (f"GitHub refuses this machine: the {org} org has an IP allow list "
+                         "and this IP is not on it (VPN off?). Plans cannot read any code until it is.")
+            elif r.status_code in (401, 403):
+                error = (f"The GitHub token can no longer read {repo} ({r.status_code}). Its access "
+                         f"to the {org} org was revoked or needs re-approval; plans cannot read any code.")
+            else:
+                return TokenStatus(
+                    service_name="GitHub", is_valid=False, is_required=False,
+                    error_type=TokenErrorType.SERVICE_UNAVAILABLE,
+                    error_message=f"GitHub returned {r.status_code} reading {repo}.",
+                    last_checked=last_checked,
+                )
             return TokenStatus(
                 service_name="GitHub", is_valid=False, is_required=False,
-                error_type=TokenErrorType.SERVICE_UNAVAILABLE,
-                error_message=f"GitHub returned {r.status_code} reading {repo}.",
+                error_type=TokenErrorType.INSUFFICIENT_PERMISSIONS,
+                error_message=error,
+                help_url="https://github.com/settings/personal-access-tokens",
                 last_checked=last_checked,
+                details={**details, "repo": repo, "github_message": message[:200]},
             )
+        # Every candidate 404'd: the token cannot see the org at all.
+        orgs = ", ".join(dict.fromkeys(r.split("/")[0] for r in missing))
+        error = (f"The GitHub token can no longer read {', '.join(missing)} (404). Its access "
+                 f"to the {orgs} org was revoked or needs re-approval; plans cannot read any code.")
         return TokenStatus(
             service_name="GitHub", is_valid=False, is_required=False,
             error_type=TokenErrorType.INSUFFICIENT_PERMISSIONS,
             error_message=error,
             help_url="https://github.com/settings/personal-access-tokens",
             last_checked=last_checked,
-            details={**details, "repo": repo, "github_message": message[:200]},
+            details={**details, "repo": missing[0], "repos_tried": missing},
         )
 
     async def validate_anthropic_token(self) -> TokenStatus:
