@@ -60,35 +60,39 @@ def _part_text(file_name: str, i: int, n: int, obj: dict) -> str:
     return f"{PREFIX}{file_name} part {i}/{n}\n```json\n{body}\n```"
 
 
-def _json_parts(handoff_json: dict, file_name: str) -> list[dict]:
+def _json_parts(handoff_json: dict, file_name: str, list_key: str = "cases") -> list[dict]:
     """The handoff JSON as objects that each fit one message once wrapped."""
-    head = {k: v for k, v in handoff_json.items() if k != "cases"}
-    cases = list(handoff_json.get("cases") or [])
-    parts: list[dict] = [{**head, "cases": "in the parts that follow, in order"}] if cases else [head]
+    head = {k: v for k, v in handoff_json.items() if k != list_key}
+    cases = list(handoff_json.get(list_key) or [])
+    parts: list[dict] = [{**head, list_key: "in the parts that follow, in order"}] if cases else [head]
     chunk: list[dict] = []
     for case in cases:
         trial = chunk + [case]
         # n is at most 2 digits here; 99/99 sizes the label conservatively.
-        if chunk and len(_part_text(file_name, 99, 99, {"ticket": head.get("ticket"), "cases": trial})) > SLACK_TEXT_LIMIT:
-            parts.append({"ticket": head.get("ticket"), "cases": chunk})
+        if chunk and len(_part_text(file_name, 99, 99, {"ticket": head.get("ticket"), list_key: trial})) > SLACK_TEXT_LIMIT:
+            parts.append({"ticket": head.get("ticket"), list_key: chunk})
             chunk = [case]
         else:
             chunk = trial
     if chunk:
-        parts.append({"ticket": head.get("ticket"), "cases": chunk})
+        parts.append({"ticket": head.get("ticket"), list_key: chunk})
     return parts
 
 
-def messages_for(handoff: dict) -> tuple[list[dict], str | None]:
+def messages_for(handoff: dict, *, list_key: str = "cases", noun: str = "case list",
+                 rest: str = "the cases in order") -> tuple[list[dict], str | None]:
     """``(messages, problem)``. Messages are ``{"where": "top"|"thread", "text"}``
-    in posting order; ``problem`` says why they cannot be posted as they are."""
+    in posting order; ``problem`` says why they cannot be posted as they are.
+
+    ``list_key`` / ``noun`` / ``rest`` let another record with the same shape
+    (a c5 fix brief: ``sections``) be split the same way."""
     js, file_name = handoff.get("json") or {}, handoff.get("file_name") or "handoff.json"
-    parts = _json_parts(js, file_name)
+    parts = _json_parts(js, file_name, list_key)
     n = len(parts)
     top = handoff.get("dm_text") or ""
-    attached = f"The full case list is in the attached {file_name}."
-    instead = (f"The full case list is in this thread as JSON ({n} part{'s' if n != 1 else ''}: the first "
-               f"has the setup and what to send back, the rest the cases in order).")
+    attached = f"The full {noun} is in the attached {file_name}."
+    instead = (f"The full {noun} is in this thread as JSON ({n} part{'s' if n != 1 else ''}: the first "
+               f"has the setup and what to send back, the rest {rest}).")
     top = top.replace(attached, instead) if attached in top else f"{top}\n{instead}"
     messages = [{"where": "top", "text": PREFIX + top}]
     messages += [{"where": "thread", "text": _part_text(file_name, i, n, p)} for i, p in enumerate(parts, 1)]

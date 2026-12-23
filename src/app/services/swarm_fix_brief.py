@@ -1,4 +1,4 @@
-"""A Swarm fix brief for one failed UAT case (next-cycle plan c5). Dry run only.
+"""A Swarm fix brief for one failed UAT case (next-cycle plan c5). Builds; never sends.
 
 When a case fails, Swarm could open a fix PR for a dev to review if it got
 everything a developer needs in one place. This module packages that: the
@@ -9,15 +9,22 @@ the changed files nearest the failure and short diff excerpts, the
 environment and account label, and the ask: open a fix PR, do not merge.
 
 **Nothing here sends.** There is no Slack, DM or Swarm call in this module or
-in the CLI and route that use it (``tests/test_swarm_fix_brief.py`` holds
-that). A brief is saved as a ``draft``: a Markdown and a JSON file next to the
-run's evidence, and a row in ``swarm_fix_briefs``.
+in the route that uses it (``tests/test_swarm_fix_brief.py`` holds that). A
+brief is saved as a ``draft``: a Markdown and a JSON file next to the run's
+evidence, and a row in ``swarm_fix_briefs``.
 
 The stored row keeps the handoff's ``json`` / ``dm_text`` / ``file_name``
-shape, so ``swarm_autosend.messages_for`` can already split it into Slack
-messages and a future live send is a state change plus the n16 send lock
-(``swarm_handoff.claim_send``), not a rewrite. ``before_send`` lists what that
-switch would still have to hold back.
+shape, so ``swarm_autosend.messages_for`` splits it into Slack messages. The
+one live send is ``swarm_fix_send`` (c5 step 2), run by hand with
+``testplan swarm-fix-brief KEY --send`` after Ram approves; it claims the row
+under the n16 send lock and refuses while ``before_send`` lists anything.
+A row past ``draft`` (sending, sent, a reply recorded) is never rebuilt over:
+``save`` leaves it as it was sent.
+
+``same_ticket`` (``--same-ticket``): the failure is a regression on the
+ticket under test, so the fix belongs to that ticket and no separate bug
+ticket is filed. It satisfies the bug-ticket hold explicitly and is recorded
+in the brief and the row.
 
 Kyle's Friday routine triages and fixes the week's *bug tickets* (next-cycle
 plan c5 note, Dec 3 1:1). So a brief names the failure's bug draft and its
@@ -306,7 +313,8 @@ def _builds(run, result: CaseResult, prs: list[dict]) -> list[str]:
 
 def build(*, key: str, summary: str | None, plan_id: int, plan_version: int | None, case: dict,
           result: CaseResult, run=None, source: str, body: dict, pr_files: dict[str, dict] | None,
-          bug_draft: dict | None, likely_cause: str | None, backend_hint: dict | None) -> dict:
+          bug_draft: dict | None, likely_cause: str | None, backend_hint: dict | None,
+          same_ticket: bool = False) -> dict:
     """The brief as ``{"json", "markdown", "dm_text", "file_name", "before_send", "pii_hits"}``. Pure."""
     item = case.get("case") if isinstance(case.get("case"), dict) else {}
     regression = case.get("case") if isinstance(case.get("case"), str) else None
@@ -370,6 +378,7 @@ def build(*, key: str, summary: str | None, plan_id: int, plan_version: int | No
         "likely_change": changes,
         "likely_cause": clean(likely_cause) or None,
         "bug_ticket": bug,
+        "same_ticket": bool(same_ticket),
         "recorded_by": {"source": result.source, "leg": result.leg,
                         "at": result.created_at.isoformat() if result.created_at else None},
         "ask": ASK,
@@ -380,7 +389,7 @@ def build(*, key: str, summary: str | None, plan_id: int, plan_version: int | No
     hits = pii_scan(out, dm + "\n" + md)
     notes = annotation_scan(out, dm)
     before = []
-    if not (bug and bug.get("jira_key")):
+    if not (bug and bug.get("jira_key")) and not same_ticket:
         before.append("no bug ticket filed yet: file it first (one ticket per bug; Kyle's Friday routine "
                       "works from tickets)")
     if not any(c.get("state") == "merged" for c in changes):
@@ -399,14 +408,23 @@ def build(*, key: str, summary: str | None, plan_id: int, plan_version: int | No
 def dm_text(b: dict, file_name: str) -> str:
     """The top-level message a live send would post (``swarm_autosend.messages_for``
     adds the JSON parts). Never posted in this dry run."""
-    repos = ", ".join(sorted({short_name(c["repo"]) for c in b["likely_change"] if c.get("repo")})) or "the app"
+    repos = ", ".join(target_repos(b)) or "the app"
     lines = [f"*Swarm fix brief: {b['ticket']}*" + (f", {b['summary']}" if b.get("summary") else ""),
              f"• *Failing case:* {b['case']['id']} {b['case']['title']}",
              f"• *Where:* {b['environment']}",
              f"• *Repo:* {repos}. The repro steps, expected vs actual, evidence and the ticket's own PRs are in "
-             f"the attached {file_name}.",
+             "the brief below.",
              f"• *Ask:* {b['ask']}"]
+    if b.get("same_ticket"):
+        lines.insert(4, f"• *Same-ticket regression:* the fix belongs to {b['ticket']} (no separate bug ticket); "
+                        f"name {b['ticket']} in the PR title.")
+    lines.append(f"The full brief is in the attached {file_name}.")
     return "\n".join(lines)
+
+
+def target_repos(b: dict) -> list[str]:
+    """The repos a fix would land in: the short names of the brief's own PRs."""
+    return sorted({short_name(c["repo"]) for c in b.get("likely_change") or [] if c.get("repo")})
 
 
 def markdown(b: dict) -> str:
@@ -476,7 +494,9 @@ def markdown(b: dict) -> str:
     if b.get("likely_cause"):
         L += [f"**Bug Lens likely cause:** {b['likely_cause']}", ""]
     bug = b.get("bug_ticket")
-    L += ["## Bug ticket", "", (f"{bug['jira_key']} ({bug['state']}): {bug['title']}" if bug and bug.get("jira_key")
+    L += ["## Bug ticket", "", (f"Same-ticket regression: the fix belongs to {b['ticket']}, no separate bug "
+                                "ticket (--same-ticket)." if b.get("same_ticket")
+                                else f"{bug['jira_key']} ({bug['state']}): {bug['title']}" if bug and bug.get("jira_key")
                                 else f"Draft only ({bug['state']}): {bug['title']}" if bug
                                 else "None drafted or filed for this failure."), ""]
     L += ["## Ask", "", b["ask"], ""]
@@ -506,7 +526,7 @@ async def _summary(db, key: str) -> str | None:
 
 
 async def briefs(db, key: str, *, run_id: int | None = None, case_id: str | None = None,
-                 with_diff: bool = True, github=None) -> list[dict]:
+                 with_diff: bool = True, github=None, same_ticket: bool = False) -> list[dict]:
     """Every brief for the picked failures, built from the store (and GitHub
     for the diffs when ``with_diff``). Writes nothing."""
     from .uat_runs import _backend_hint
@@ -536,7 +556,7 @@ async def briefs(db, key: str, *, run_id: int | None = None, case_id: str | None
                       result=result, run=run, source=group["source"], body=body, pr_files=pr_files,
                       bug_draft=await _bug_draft(db, run, result.case_id),
                       likely_cause=(analysis or {}).get("regression_introduced_by"),
-                      backend_hint=hint)
+                      backend_hint=hint, same_ticket=same_ticket)
         out.append({**brief, "evidence_dir": run.evidence_dir if run else None})
     return out
 
@@ -549,10 +569,21 @@ def brief_dir(key: str, evidence_dir: str | None) -> Path:
     return base / FOLDER
 
 
+def row_id(b: dict) -> str:
+    return f"{b['ticket']}:{b['source']}:{b['case']['id']}"
+
+
 async def save(db, brief: dict, *, evidence_dir: str | None, out: str | None = None) -> dict:
-    """Write the draft: Markdown + JSON files and a ``swarm_fix_briefs`` row.
-    ``state`` is always ``draft``; nothing reads it to send."""
+    """Write the draft: Markdown + JSON files and a ``swarm_fix_briefs`` row
+    in ``draft``. A row already past ``draft`` (claimed, sent, or with a
+    reply recorded) is left exactly as it was sent: nothing is rewritten and
+    the result carries ``locked`` with its state."""
     b = brief["json"]
+    doc_id = row_id(b)
+    existing = await db[COLLECTION].find_one({"_id": doc_id})
+    if existing and existing.get("state") not in (None, STATE):
+        return {"id": doc_id, "locked": existing["state"], "markdown_path": existing.get("markdown_path"),
+                "json_path": existing.get("json_path")}
     if out:
         md_path = Path(out).expanduser()
         if md_path.suffix.lower() != ".md":
@@ -563,12 +594,21 @@ async def save(db, brief: dict, *, evidence_dir: str | None, out: str | None = N
     json_path = md_path.with_suffix(".json")
     md_path.write_text(brief["markdown"])
     json_path.write_text(json.dumps(b, indent=2, default=str))
-    doc_id = f"{b['ticket']}:{b['source']}:{b['case']['id']}"
+    from pymongo.errors import DuplicateKeyError
+
     now = utcnow()
-    await db[COLLECTION].update_one({"_id": doc_id}, {"$set": {
-        "ticket_key": b["ticket"], "case_id": b["case"]["id"], "plan_id": b["plan_id"], "source": b["source"],
-        "state": STATE, "dry_run": True, "json": b, "dm_text": brief["dm_text"], "file_name": brief["file_name"],
-        "before_send": brief["before_send"], "pii_hits": brief["pii_hits"],
-        "markdown_path": str(md_path), "json_path": str(json_path), "built_at": now,
-    }}, upsert=True)
+    # Only a draft (or a new row) is written: a send that claimed it in
+    # between keeps what it claimed (the upsert then collides on _id).
+    try:
+        await db[COLLECTION].update_one({"_id": doc_id, "state": {"$in": [None, STATE]}}, {"$set": {
+            "ticket_key": b["ticket"], "case_id": b["case"]["id"], "plan_id": b["plan_id"], "source": b["source"],
+            "state": STATE, "dry_run": True, "same_ticket": bool(b.get("same_ticket")), "json": b,
+            "dm_text": brief["dm_text"], "file_name": brief["file_name"],
+            "before_send": brief["before_send"], "pii_hits": brief["pii_hits"],
+            "markdown_path": str(md_path), "json_path": str(json_path), "built_at": now,
+        }}, upsert=True)
+    except DuplicateKeyError:
+        current = await db[COLLECTION].find_one({"_id": doc_id}) or {}
+        return {"id": doc_id, "locked": current.get("state"), "markdown_path": current.get("markdown_path"),
+                "json_path": current.get("json_path")}
     return {"id": doc_id, "markdown_path": str(md_path), "json_path": str(json_path)}

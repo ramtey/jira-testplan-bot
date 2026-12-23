@@ -496,6 +496,18 @@ async def sweep(db, *, cwd: str, runner=run_headless, dry_run: bool = False) -> 
                 logger.exception("swarm follow-up of %s raised", doc.get("ticket_key"))
                 lines.append(f"swarm follow-up {doc.get('ticket_key')}: raised {type(e).__name__}: {e}"[:300])
 
+    # 2b. c5: replies on sent Swarm fix briefs (PR link, refusal, question,
+    # "expected is wrong"). Read-only; it never sends a brief: the only send
+    # is `testplan swarm-fix-brief --send`, run by hand after Ram's go.
+    if settings.swarm_followup_enabled:
+        from . import swarm_fix_followup
+
+        try:
+            lines += await swarm_fix_followup.sweep(db, cwd=cwd, runner=runner, dry_run=dry_run)
+        except Exception as e:  # noqa: BLE001
+            logger.exception("swarm fix-brief follow-up raised")
+            lines.append(f"swarm fix follow-up: raised {type(e).__name__}: {e}"[:300])
+
     # 3. Auto-send (flag-gated), throttled per handoff.
     if settings.swarm_autosend_enabled and not dry_run:
         try:

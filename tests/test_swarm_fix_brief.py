@@ -5,7 +5,8 @@
 * logins become labels; another ticket's PR never grounds it;
 * a failed GitHub read is said as a failed read, never as "no files";
 * drafts are saved as ``draft`` files + a row, and NOTHING sends: no code path
-  in the module, CLI or route posts to Slack or messages Swarm.
+  in the module or route posts to Slack or messages Swarm. The CLI's one send
+  is its ``--send`` branch (c5 step 2, ``tests/test_swarm_fix_send.py``).
 """
 
 from __future__ import annotations
@@ -221,7 +222,7 @@ def _route_source() -> str:
     return src[start:src.index("@router", start + 10)]
 
 
-@pytest.mark.parametrize("rel", ["src/app/services/swarm_fix_brief.py", "src/cli/commands/swarm_fix_brief_cmd.py"])
+@pytest.mark.parametrize("rel", ["src/app/services/swarm_fix_brief.py"])
 def test_no_code_path_posts_to_slack_or_messages_swarm(rel):
     path = ROOT / rel
     assert not (_referenced(path) & SEND_NAMES), _referenced(path) & SEND_NAMES

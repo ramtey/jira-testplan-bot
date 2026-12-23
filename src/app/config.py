@@ -618,6 +618,12 @@ class Settings(BaseSettings):
     # How often the sweep re-checks a pending handoff for auto-send (each check
     # re-reads the ticket's builds, so not every 5-minute sweep).
     swarm_autosend_retry_minutes: int = 30
+    # c5: repos whose devs opted in to Swarm fix PRs (plan item d3), as
+    # comma-separated repo names, e.g. "forms-api,web-app" (owner optional).
+    # `testplan swarm-fix-brief KEY --send` refuses a brief whose target repo
+    # is not listed. Drafts and --dry-run-send work on any repo. Empty (the
+    # default): no live fix-brief send at all.
+    swarm_fix_repos: str = ""
     # Time zone shown beside UTC in the handoff's build line, e.g.
     # "America/Los_Angeles". Unset: UTC only.
     swarm_local_tz: str = ""

@@ -494,17 +494,29 @@ async def _route_or_404(db, key: str) -> dict:
     return doc
 
 
+def _path(field: str, name: str) -> str:
+    """``handoff.state`` on a route doc; plain ``state`` on a row that is the
+    send record itself (``field`` empty: a c5 fix brief)."""
+    return f"{field}.{name}" if field else name
+
+
+def _sub(doc: dict | None, field: str) -> dict:
+    return ((doc or {}).get(field) or {}) if field else (doc or {})
+
+
 async def _set_state(db, doc: dict, state: str, *, expect: tuple[str, ...], extra: dict | None = None,
-                     by: str | None = None) -> dict:
+                     by: str | None = None, collection: str | None = None, field: str = "handoff") -> dict:
+    coll = db[collection or qa_router.COLLECTION]
     now = utcnow()
-    res = await db[qa_router.COLLECTION].update_one(
-        {"_id": doc["_id"], "handoff.state": {"$in": list(expect)}},
-        {"$set": {"handoff.state": state, "handoff.state_at": now, **(extra or {})},
-         "$push": {"handoff.history": {"state": state, "at": now, "by": by}}})
+    res = await coll.update_one(
+        {"_id": doc["_id"], _path(field, "state"): {"$in": list(expect)}},
+        {"$set": {_path(field, "state"): state, _path(field, "state_at"): now, **(extra or {})},
+         "$push": {_path(field, "history"): {"state": state, "at": now, "by": by}}})
     if res.modified_count != 1:
-        current = ((await db[qa_router.COLLECTION].find_one({"_id": doc["_id"]})) or {}).get("handoff") or {}
-        raise _err(409, "handoff_state", f"the handoff is {current.get('state')}, not {' or '.join(expect)}")
-    return await db[qa_router.COLLECTION].find_one({"_id": doc["_id"]})
+        current = _sub(await coll.find_one({"_id": doc["_id"]}), field)
+        what = "handoff" if field else "brief"
+        raise _err(409, "handoff_state", f"the {what} is {current.get('state')}, not {' or '.join(expect)}")
+    return await coll.find_one({"_id": doc["_id"]})
 
 
 # ---------------------------------------------------------------------------
@@ -538,28 +550,37 @@ async def _drop_mutex(db, token: str) -> None:
     await db[LOCKS].delete_one({"_id": SLOT_MUTEX, "owner": token})
 
 
-async def claim_send(db, doc: dict, *, owner: str, by: str | None) -> dict:
+async def claim_send(db, doc: dict, *, owner: str, by: str | None, collection: str | None = None,
+                     field: str = "handoff", expect: tuple[str, ...] = ("pending_approval",)) -> dict:
     """Claim ``doc``'s handoff for one sender: ``pending_approval`` -> ``sending``
     with a lease (owner, token, expiry), atomically, and only while no other
     handoff holds Swarm's slot. Exactly one of any number of concurrent callers
     (the Send button, auto-send, two sweeps) wins; the rest get a 409 and send
     nothing. A lease that runs out is settled by `settle_expired_sends`, never
-    by a blind re-send."""
+    by a blind re-send.
+
+    ``collection`` / ``field`` / ``expect`` let another send record use the
+    same lock: a c5 fix brief (``swarm_fix_send``) is its own row in
+    ``swarm_fix_briefs`` with a top-level ``state`` (``field=""``) claimed
+    from ``draft``."""
     import uuid
     from datetime import timedelta
 
     token = uuid.uuid4().hex
     await _take_mutex(db, token)
     try:
-        h = doc.get("handoff") or {}
-        busy = await qa_router.swarm_busy(db, except_key=doc["ticket_key"], own_built_at=h.get("built_at"))
+        h = _sub(doc, field)
+        # Only a route handoff's own unsent build time lets a later pending
+        # handoff stand aside; any other record waits behind every one.
+        own = h.get("built_at") if field == "handoff" else None
+        busy = await qa_router.swarm_busy(db, except_key=doc["ticket_key"], own_built_at=own)
         if busy:
             raise _err(409, "swarm_busy", f"Swarm is busy with {busy['ticket_key']} ({busy['state_words']})")
         now = utcnow()
         lease = {"owner": owner, "token": token, "at": now,
                  "expires_at": now + timedelta(minutes=settings.swarm_send_lease_minutes)}
-        return await _set_state(db, doc, "sending", expect=("pending_approval",), by=by,
-                                extra={"handoff.send_lease": lease})
+        return await _set_state(db, doc, "sending", expect=expect, by=by, collection=collection, field=field,
+                                extra={_path(field, "send_lease"): lease})
     finally:
         await _drop_mutex(db, token)
 
@@ -575,19 +596,23 @@ def lease_live(h: dict, now=None) -> bool:
     return _utc(exp) > _utc(now or utcnow())
 
 
-async def finish_send(db, doc: dict, state: str, *, by: str | None, extra: dict | None = None) -> dict:
+async def finish_send(db, doc: dict, state: str, *, by: str | None, extra: dict | None = None,
+                      collection: str | None = None, field: str = "handoff") -> dict:
     """Leave ``sending`` for ``state`` only while this sender's lease still owns
     the handoff (``expect`` sending + the lease token), clearing the lease."""
-    token = ((doc.get("handoff") or {}).get("send_lease") or {}).get("token")
+    coll = db[collection or qa_router.COLLECTION]
+    token = (_sub(doc, field).get("send_lease") or {}).get("token")
     now = utcnow()
-    res = await db[qa_router.COLLECTION].update_one(
-        {"_id": doc["_id"], "handoff.state": "sending", "handoff.send_lease.token": token},
-        {"$set": {"handoff.state": state, "handoff.state_at": now, "handoff.send_lease": None, **(extra or {})},
-         "$push": {"handoff.history": {"state": state, "at": now, "by": by}}})
+    res = await coll.update_one(
+        {"_id": doc["_id"], _path(field, "state"): "sending", _path(field, "send_lease.token"): token},
+        {"$set": {_path(field, "state"): state, _path(field, "state_at"): now, _path(field, "send_lease"): None,
+                  **(extra or {})},
+         "$push": {_path(field, "history"): {"state": state, "at": now, "by": by}}})
     if res.modified_count != 1:
-        current = ((await db[qa_router.COLLECTION].find_one({"_id": doc["_id"]})) or {}).get("handoff") or {}
-        raise _err(409, "handoff_state", f"the handoff is {current.get('state')} and no longer this sender's")
-    return await db[qa_router.COLLECTION].find_one({"_id": doc["_id"]})
+        current = _sub(await coll.find_one({"_id": doc["_id"]}), field)
+        what = "handoff" if field else "brief"
+        raise _err(409, "handoff_state", f"the {what} is {current.get('state')} and no longer this sender's")
+    return await coll.find_one({"_id": doc["_id"]})
 
 
 async def settle_expired_sends(db, *, find_post) -> list[dict]:
