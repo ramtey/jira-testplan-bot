@@ -166,6 +166,17 @@ def fresh_sprint_mode_cache():
     clear_sprint_mode_cache()
 
 
+@pytest.fixture(autouse=True)
+def no_live_vault(monkeypatch: pytest.MonkeyPatch, tmp_path):
+    """A leg with a Vault login checks the Vault token first (vault_problem).
+    Point that check at a stub that answers ok, so no test reaches the real
+    vault-safe.sh or Vault; Vault tests replace the stub or _vault_check."""
+    stub = tmp_path / "vault-safe-stub.sh"
+    stub.write_text('#!/bin/sh\necho "vault $1: ok, ttl 8h00m (test stub)"\n')
+    stub.chmod(0o755)
+    monkeypatch.setenv("QA_RUNNER_VAULT_SAFE", str(stub))
+
+
 @pytest.fixture
 def enable_sk_workflow(monkeypatch: pytest.MonkeyPatch):
     """Opt the fixture project into the workflow routes' configured gate (d9f08fb)."""

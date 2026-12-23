@@ -47,6 +47,19 @@ BODIES = {
     "SK-6": (200, {"live_plans": [], "counted_plan_id": None, "counted_role": None, "ambiguous_plan_ids": [],
                    "pending": {"state": "held", "waiting_for": ["SK-7"], "until": "2026-12-11T21:19:00+00:00",
                                "message": "held for related ticket SK-7 until 2026-12-11 13:19 PST"}}),
+    "SK-8": (200, {"live_plans": [_plan(905, keys=("SK-8",))], "counted_plan_id": 905, "counted_role": "own",
+                   "ambiguous_plan_ids": [], "pending": None}),
+    "SK-9": (200, {"live_plans": [_plan(906, keys=("SK-9",))], "counted_plan_id": 906, "counted_role": "own",
+                   "ambiguous_plan_ids": [], "pending": None}),
+}
+
+# GET /tickets/{key}/uat-runs, newest first. SK-8 has none; SK-9's lookup fails.
+UAT_RUNS = {
+    "SK-1": (200, {"ticket_key": "SK-1", "runs": [
+        {"run_id": 275, "status": "awaiting_review", "status_reason": None, "dry_run": False},
+        {"run_id": 240, "status": "approved", "status_reason": "reviewed", "dry_run": False}]}),
+    "SK-8": (200, {"ticket_key": "SK-8", "runs": []}),
+    "SK-9": (500, {"detail": "store unavailable"}),
 }
 
 
@@ -55,6 +68,8 @@ class _Stub(BaseHTTPRequestHandler):
         parts = self.path.strip("/").split("/")
         if len(parts) == 3 and parts[0] == "tickets" and parts[2] == "live-plan" and parts[1] in BODIES:
             status, body = BODIES[parts[1]]
+        elif len(parts) == 3 and parts[0] == "tickets" and parts[2] == "uat-runs" and parts[1] in UAT_RUNS:
+            status, body = UAT_RUNS[parts[1]]
         else:
             status, body = 404, {"detail": "Not Found"}
         data = json.dumps(body).encode()
@@ -88,6 +103,35 @@ def test_counted_plan_exits_0_and_names_it(bot_url):
     assert "COUNTED PLAN: 902" in r.stderr
     assert "plan 902" in r.stdout and "[happy_path:0] Opens the screen" in r.stdout
     assert "also live, not counted: plan 901" in r.stdout
+
+
+@needs_tools
+def test_uat_run_line_names_the_newest_run(bot_url):
+    r = _fetch(bot_url, "SK-1")
+    assert r.returncode == 0, r.stderr
+    assert "UAT run: 275 awaiting_review\n" in r.stderr and "240" not in r.stderr
+
+
+@needs_tools
+def test_uat_run_line_says_no_run_when_the_bot_has_none(bot_url):
+    r = _fetch(bot_url, "SK-8")
+    assert r.returncode == 0, r.stderr
+    assert "UAT run: NO RUN (no bot run exists yet)" in r.stderr
+
+
+@needs_tools
+def test_a_failed_run_lookup_is_unknown_never_no_run(bot_url):
+    r = _fetch(bot_url, "SK-9")
+    assert r.returncode == 0, r.stderr  # the plan still counts
+    assert "UAT run: UNKNOWN (GET /tickets/SK-9/uat-runs returned 500" in r.stderr
+    assert "NO RUN" not in r.stderr
+
+
+@needs_tools
+def test_json_mode_keeps_stdout_pure_and_still_says_the_run(bot_url):
+    r = _fetch(bot_url, "SK-8", "--json")
+    assert json.loads(r.stdout)["counted_plan_id"] == 905
+    assert "UAT run: NO RUN" in r.stderr
 
 
 @needs_tools

@@ -116,7 +116,7 @@ bash ~/.claude/agents/qa-runner/scripts/fetch-plan.sh SK-XXXX          # one lin
 bash ~/.claude/agents/qa-runner/scripts/fetch-plan.sh SK-XXXX --json   # full cases: steps, preconditions, test_data, environment, credentials
 ```
 
-It returns the plan **live in Jira** (the version in the comment, not a newer unposted regeneration), with every case under its canonical id and the plan id for `--plan` in Step 6. Read the `--json` output before running anything; in it the plan to run is `counted_plan_id`, listed first in `live_plans`. Act on the exit code:
+It returns the plan **live in Jira** (the version in the comment, not a newer unposted regeneration), with every case under its canonical id and the plan id for `--plan` in Step 6. Its stderr also has one `UAT run:` line: the newest bot run's id and status, `NO RUN (no bot run exists yet)`, or `UNKNOWN (...)` when the bot could not be asked (never report that as "no run"). Read the `--json` output before running anything; in it the plan to run is `counted_plan_id`, listed first in `live_plans`. Act on the exit code:
 
 | Exit | Meaning | What you do |
 |---|---|---|

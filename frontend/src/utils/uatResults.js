@@ -33,6 +33,7 @@ export const NOT_RUN_LABELS = {
   run_aborted: 'Runner stopped before this case',
   plan_changed: 'Plan changed during the run',
   backend_unchecked: 'Backend effect could not be checked',
+  vault_expired: 'Vault login expired',
 }
 
 const BUILD_LABELS = {

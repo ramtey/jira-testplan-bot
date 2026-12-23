@@ -329,8 +329,92 @@ SIGNIN_REASON = {1: "usage error", 2: "challenge (Okta asked for MFA or another 
                  4: "unreachable", 5: "needs sign-in",
                  6: "credentials unavailable (Keychain item missing or locked, or Vault not logged in)"}
 # Okta locks an account after repeated failures: one automatic attempt per
-# login and surface per hour after a failed one.
+# login and surface per hour after a failed one. Exit 6 never reached Okta (no
+# password was read, so none was submitted): it is not held for the hour, so
+# a re-run right after the Keychain or Vault is fixed signs in.
 SIGNIN_RETRY_S = 3600
+SIGNIN_NO_OKTA = frozenset({6})
+
+
+# ------------------------------------------------------------- vault token
+#
+# A leg whose login reads Vault (android) checks the Vault token before the
+# emulator boots or the build is pulled. An expired or missing login is its own
+# Not Run code, vault_expired, which says what to do; Vault being unreachable
+# (VPN down) stays blocked_environment. Neither is ever "sign-in unreachable".
+# The check is `vault-safe.sh <env> check` (QA_RUNNER_VAULT_SAFE, the same path
+# android-signin.sh uses), else `vault token lookup -format=json` with the
+# caller's VAULT_ADDR. Only the TTL is read; the token is never printed.
+
+VAULT_SAFE_DEFAULT = "~/.agents/skills/vault-secrets/vault-safe.sh"
+VAULT_CHECK_TIMEOUT_S = 30
+VAULT_MIN_TTL_S = 300
+
+
+def _vault_safe() -> Path:
+    return Path(os.path.expanduser(os.environ.get("QA_RUNNER_VAULT_SAFE") or VAULT_SAFE_DEFAULT))
+
+
+def _vault_lookup_check() -> tuple[int, str]:
+    """`vault token lookup` when vault-safe.sh is not installed: vault-safe's
+    exit codes (0 ok, 3 no valid token, 4 unreachable, 5 TTL too low)."""
+    vault = shutil.which("vault")
+    if not vault:
+        return 1, "the vault CLI is not installed"
+    env = {k: v for k, v in os.environ.items() if k != "VAULT_TOKEN"}
+    try:
+        r = subprocess.run([vault, "token", "lookup", "-format=json"], capture_output=True, text=True,
+                           timeout=VAULT_CHECK_TIMEOUT_S, stdin=subprocess.DEVNULL, env=env)
+    except subprocess.TimeoutExpired:
+        return 4, f"token lookup timed out after {VAULT_CHECK_TIMEOUT_S}s (VPN down or Vault unreachable)"
+    if r.returncode != 0:
+        err = r.stderr.lower()
+        if any(s in err for s in ("dial tcp", "no such host", "connection refused", "timeout", "deadline exceeded")):
+            return 4, "Vault unreachable (VPN down?)"
+        return 3, "no valid token (expired or not logged in)"
+    try:
+        ttl = int((json.loads(r.stdout).get("data") or {}).get("ttl"))
+    except (ValueError, TypeError, AttributeError):
+        return 3, "token lookup returned no TTL"
+    if ttl == 0:
+        return 0, "ok, token has no expiry"
+    if ttl <= VAULT_MIN_TTL_S:
+        return 5, f"token TTL {ttl}s is not above {VAULT_MIN_TTL_S // 60}m"
+    return 0, f"ok, ttl {ttl}s"
+
+
+def _vault_check(env: str) -> tuple[int, str]:
+    safe = _vault_safe()
+    if not (safe.is_file() and os.access(safe, os.X_OK)):
+        return _vault_lookup_check()
+    try:
+        r = subprocess.run([str(safe), env, "check"], capture_output=True, text=True,
+                           timeout=VAULT_CHECK_TIMEOUT_S, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return 4, f"vault-safe.sh check timed out after {VAULT_CHECK_TIMEOUT_S}s"
+    except OSError as e:
+        return 1, f"vault-safe.sh could not run ({type(e).__name__})"
+    line = (r.stdout.strip().splitlines() or r.stderr.strip().splitlines() or [""])[-1]
+    return r.returncode, line[:300]
+
+
+def vault_problem(profile: dict) -> dict | None:
+    """{"code", "detail"} when a Vault login the leg needs is not usable, else None."""
+    envs = sorted({str((x.get("vault") or {}).get("env")) for x in _logins(profile)
+                   if isinstance(x.get("vault"), dict) and (x["vault"].get("env"))})
+    for env in envs:
+        code, line = _vault_check(env)
+        if code == 0:
+            continue
+        if code in (3, 5):
+            return {"code": "vault_expired",
+                    "detail": f"Vault {env} login expired: run the Vault login (vault-safe.sh {env} login), "
+                              f"then re-run. No sign-in was attempted ({line})"}
+        if code == 4:
+            return {"code": "blocked_environment",
+                    "detail": f"Vault {env} unreachable (VPN down?), not a sign-in problem: {line}"}
+        return {"code": "blocked_environment", "detail": f"Vault {env} token check failed (exit {code}): {line}"}
+    return None
 UAT_BROWSER = "uat-browser"
 
 
@@ -514,7 +598,7 @@ def _sign_in_once(profile: dict, login: dict, evidence: Path | None = None) -> s
     key = f"{surface}:{label}"
     last = _attempts().get(key) or {}
     age = time.time() - float(last.get("at") or 0)
-    if last and last.get("code") != 0 and age < SIGNIN_RETRY_S:
+    if last and last.get("code") not in (0, *SIGNIN_NO_OKTA) and age < SIGNIN_RETRY_S:
         nxt = time.strftime("%H:%M", time.localtime(float(last["at"]) + SIGNIN_RETRY_S))
         return (f"needs sign-in as {who}: the last automatic sign-in {int(age // 60)} min ago ended "
                 f"{SIGNIN_REASON.get(last.get('code'), 'exit ' + str(last.get('code')))} "
@@ -1076,7 +1160,13 @@ def run_pending_legs(run: dict, profiles: dict, legs: list[str] | None = None) -
                          {"exit_code": -1, "missing_code": "blocked_environment",
                           "detail": f"preflight: {problem}"})
             continue
-        droid_problem, ready = _preflight_android(run, profile)
+        # Before the emulator boots or the build is pulled: an expired Vault
+        # login is vault_expired, never a sign-in "unreachable".
+        vault = vault_problem(profile)
+        droid_problem = vault and {**vault, "detail": f"preflight: {vault['detail']}"}
+        ready = None
+        if not droid_problem:
+            droid_problem, ready = _preflight_android(run, profile)
         if droid_problem:
             console.print(f"  [red]{droid_problem['detail']}[/red]")
             view = _post(f"/uat-runs/{run['run_id']}/legs/{name}/finalize",

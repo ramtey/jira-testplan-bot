@@ -36,6 +36,9 @@ NOT_RUN_CODES = frozenset({
     # A backend effect that could not be checked (no log access, Grafana down,
     # no stream in the window): never a pass, never a failure (backend_check.py).
     "backend_unchecked",
+    # The leg's login reads Vault and the Vault login is expired or missing:
+    # a person signs in to Vault, then re-runs (uat_run_cmd.vault_problem).
+    "vault_expired",
 })
 
 

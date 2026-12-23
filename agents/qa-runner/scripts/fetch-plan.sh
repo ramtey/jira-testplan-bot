@@ -21,6 +21,12 @@ set -euo pipefail
 #      until <time>"; it is planned with that ticket, or alone at that time or
 #      when the ticket reaches testing). Wait and re-run. Never regenerate,
 #      never report "no plan".
+#
+# With a plan (exit 0 or 2), one more line on stderr says whether the bot has a
+# UAT run for the ticket (newest first; it never changes the exit code):
+#   UAT run: 275 approved — reviewed through pass-ticket (pass)
+#   UAT run: NO RUN (no bot run exists yet)
+#   UAT run: UNKNOWN (could not ask the bot: ...)   never read this as "no run"
 
 BOT_URL="${TEST_PLAN_BOT_URL:-http://localhost:8000}"
 KEY="${1:-}"
@@ -42,6 +48,23 @@ if [[ "$STATUS" != "200" ]] || ! printf '%s' "$BODY" | jq -e '.live_plans | type
   printf '%s\n' "$BODY" >&2
   exit 4
 fi
+
+# The ticket's newest bot UAT run, as one stderr line. A failed lookup is
+# UNKNOWN, never NO RUN: only a 200 with an empty list means no run exists.
+uat_run_line() {
+  local resp st body
+  resp=$(curl -sS --max-time 10 -w '\n%{http_code}' "$BOT_URL/tickets/$KEY/uat-runs" 2>&1) || {
+    echo "UAT run: UNKNOWN (could not ask the bot at $BOT_URL; this is not \"no run\")" >&2; return 0; }
+  st=$(printf '%s' "$resp" | tail -n1)
+  body=$(printf '%s' "$resp" | sed '$d')
+  if [[ "$st" != "200" ]] || ! printf '%s' "$body" | jq -e '.runs | type == "array"' >/dev/null 2>&1; then
+    echo "UAT run: UNKNOWN (GET /tickets/$KEY/uat-runs returned $st; this is not \"no run\")" >&2; return 0
+  fi
+  printf '%s' "$body" | jq -r '
+    if (.runs | length) == 0 then "UAT run: NO RUN (no bot run exists yet)"
+    else .runs[0] | "UAT run: \(.run_id) \(.status)\(if .dry_run then " (dry run)" else "" end)\(if .status_reason then " — \(.status_reason)" else "" end)"
+    end' >&2
+}
 
 COUNT=$(printf '%s' "$BODY" | jq '.live_plans | length')
 # A backend from before the counted-plan rule has no counted_plan_id.
@@ -77,6 +100,8 @@ else
       "also live, not counted: plan \(.plan_id) · v\(.version) · \(.role) · \(.ticket_keys | join("+")) · posted \(.posted_at)"
     end'
 fi
+
+uat_run_line
 
 if [[ "$HAS_RULE" == "true" ]]; then
   if [[ -z "$COUNTED" ]]; then

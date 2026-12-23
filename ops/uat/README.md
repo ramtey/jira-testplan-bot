@@ -113,7 +113,13 @@ after each), and clears the browsers again. While a browser or sign-in page is i
 front nothing reads the UI tree, screenshots or records (Android Chrome exposes
 typed passwords in its accessibility tree): the state comes from `dumpsys
 activity`, and the runner's `android_describe`/`screenshot`/`record` refuse too.
-One password submission per run, and none for an hour after a failure. Optional
+One password submission per run, and none for an hour after a failure (exit 6,
+credentials unavailable, reached no Okta, so it is not held). Before the emulator
+boots or the build is pulled, the leg checks the Vault token (`vault-safe.sh <env>
+check` at `QA_RUNNER_VAULT_SAFE`, else `vault token lookup`): an expired or missing
+login closes the leg `vault_expired` ("Vault npe login expired: run the Vault
+login, then re-run"); Vault unreachable stays `blocked_environment`, worded as
+Vault, not as a sign-in failure. Optional
 context: `android_home_markers` (texts the signed-in home shows),
 `android_signed_out_markers`, `android_main_activity`, `android_login_text`,
 `android_continue_text`. The runner settings must also deny `Bash(vault:*)` and

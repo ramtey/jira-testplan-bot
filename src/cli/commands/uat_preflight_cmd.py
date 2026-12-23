@@ -99,6 +99,7 @@ def uat_preflight(
     if udid:
         profile = {**profile, "context": {**(profile.get("context") or {}), "simulator_udid": udid}}
     problems: list[str] = []
+    close_code = "blocked_environment"
 
     def check(what: str, problem: str | None) -> None:
         _step(problem is None, what, problem or "")
@@ -124,6 +125,11 @@ def uat_preflight(
     logins = leg._logins(profile)
     android_logins = [x for x in logins if x["surface"] == "android"]
     logins = [x for x in logins if x["surface"] != "android"]
+    if android_logins and not problems:
+        vault = leg.vault_problem(profile)
+        check("vault token", vault and vault["detail"])
+        if vault:
+            close_code = vault["code"]
     if android_logins and not problems:
         if device:
             check(f"android logins {', '.join(x['label'] for x in android_logins)}",
@@ -168,6 +174,6 @@ def uat_preflight(
         _step(None, "prompt-only accounts", ", ".join(others))
 
     if problems:
-        console.print(f"\n[bold red]Not ready.[/bold red] A leg would close blocked_environment: preflight: {problems[0]}")
+        console.print(f"\n[bold red]Not ready.[/bold red] A leg would close {close_code}: preflight: {problems[0]}")
         raise typer.Exit(2)
     console.print("\n[bold green]Ready.[/bold green]")
