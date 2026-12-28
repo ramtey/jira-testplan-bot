@@ -48,7 +48,7 @@ from ..db.base import utcnow
 from ..db.models.case_result import CaseResult
 from ..repositories import bug_analysis_repository, plan_repository, uat_run_repository
 from . import progress_key as progress_key_service
-from .swarm_handoff import annotation_scan, pii_scan, scrub_accounts
+from .swarm_handoff import SECRET_KINDS, annotation_scan, pii_scan, scrub_accounts
 from .swarm_notes import strip_notes
 
 logger = logging.getLogger(__name__)
@@ -59,10 +59,74 @@ FOLDER = "swarm-fix-briefs"
 DIFF_FILES = 5
 DIFF_LINES = 24
 TEXT_CHARS = 700
-ASK = ("Please open a fix PR for a dev to review. Do not merge it, do not push to the default branch, "
-       "and do not touch Jira. Reply in this thread with the PR link, the root cause in one line, and how "
-       "you checked the fix (the repro steps above, on your branch). If you think the app is right and the "
-       "expected result is wrong, say so instead of changing code.")
+SCHEMA_VERSION = 2
+
+# ---------------------------------------------------------------------------
+# The fix contract: one set of limits for the ask Swarm reads and for the
+# guard that checks the PR it opens (swarm_fix_followup.guard_pr).
+# ---------------------------------------------------------------------------
+
+MAX_FILES = 5
+MAX_LOC = 150  # additions + deletions
+MAX_ATTEMPTS_PER_RUN = 1
+# Paths a Swarm fix PR may never touch. A pattern ending in "/" is a folder
+# anywhere in the path; any other is matched (case-insensitively) against the
+# file name, or against the whole path when it has a "/".
+FORBIDDEN_PATHS = (
+    "migrations/", "migration/", "migrate/",
+    "infra/", "infrastructure/", "terraform/", "*.tf", "*.tfvars", "helm/", "argo/", "argocd/",
+    "k8s/", "kubernetes/", "values*.yaml", "values*.yml",
+    ".env*", "*secret*", "*credential*", "*.pem", "*.key", "*.p12",
+    ".github/workflows/", ".circleci/", ".gitlab-ci.yml", "jenkinsfile", "azure-pipelines.yml",
+    "bitbucket-pipelines.yml", "codeowners",
+)
+
+
+def forbidden_path(path: str) -> str | None:
+    """The ``FORBIDDEN_PATHS`` pattern ``path`` hits, or None."""
+    from fnmatch import fnmatchcase
+
+    low = (path or "").strip().lower()
+    while low.startswith("./"):
+        low = low[2:]
+    low = low.lstrip("/")  # never lstrip("./"): it would eat the dot of .env / .github
+    if not low:
+        return None
+    parts = low.split("/")
+    for pat in FORBIDDEN_PATHS:
+        if pat.endswith("/"):
+            folder = pat.rstrip("/")
+            if "/" in folder:
+                if f"/{folder}/" in f"/{low}":
+                    return pat
+            elif folder in parts[:-1]:
+                return pat
+        elif fnmatchcase(low if "/" in pat else parts[-1], pat):
+            return pat
+    return None
+
+
+def constraints() -> dict:
+    return {"pr_mode": "draft_only", "max_files": MAX_FILES, "max_loc": MAX_LOC,
+            "max_attempts_per_run": MAX_ATTEMPTS_PER_RUN, "require_local_tests": True, "no_jira_writes": True,
+            "no_merge": True, "forbidden_paths": list(FORBIDDEN_PATHS)}
+
+
+def ask_text(key: str, case_id: str) -> str:
+    branch = f"swarm-fix/{key.lower()}-{case_id.replace(':', '-').replace('_', '-')}"
+    return (f"Open a DRAFT fix PR only, on a new branch {branch} from target.base_sha, for a dev to review. "
+            "Never merge it, never mark it ready, never push to the default branch, and never touch Jira. "
+            f"Diff budget: at most {MAX_FILES} changed files and {MAX_LOC} changed lines (additions + deletions); "
+            "if the fix needs more, do not open a PR: reply with the plan instead. "
+            "Never change these paths: " + ", ".join(FORBIDDEN_PATHS) + ". "
+            "Before opening the PR, run repro_cmd (or the repro steps when it is null) and the repo's own local "
+            "unit tests and lint on your branch; reply with each command and its pass/fail result. "
+            f"One attempt for this failing run: no retries. Reply in this thread with the PR link, the root cause "
+            "in one line, and the test results. If you think the app is right and the expected result is wrong, "
+            "say so instead of changing code.")
+
+
+ASK = ask_text("<ticket>", "<case>")
 
 
 class BriefRefused(Exception):
@@ -311,6 +375,62 @@ def _builds(run, result: CaseResult, prs: list[dict]) -> list[str]:
     return lines
 
 
+_SHA = re.compile(r"^[0-9a-f]{7,40}$")
+
+
+def _target(run, prs: list[dict], near: list[dict]) -> dict:
+    """The repo a fix lands in and the commit to branch from: the build the
+    runner tested (deployed commit) when recorded, else the newest merge commit
+    of the ticket's own merged PR. ``base_sha`` None when neither is known."""
+    rows = near or prs
+    repo = rows[0].get("repository") if rows else None
+    mine = [p for p in prs if p.get("repository") == repo]
+    base_sha, source = None, "not recorded: branch from the default branch's head"
+    for b in (run.builds if run else []) or []:
+        sha = str(b.get("deployed_commit") or "").lower()
+        if short_name(b.get("repo") or "") == short_name(repo or "") and _SHA.match(sha):
+            base_sha, source = sha, f"the build tested on {b.get('env') or 'the test env'} (deployed commit)"
+            break
+    if base_sha is None:
+        merged = sorted((p for p in mine if p.get("merge_commit_sha")), key=lambda p: str(p.get("merged_at") or ""))
+        if merged:
+            base_sha = str(merged[-1]["merge_commit_sha"]).lower()
+            source = f"merge commit of own PR #{merged[-1].get('number')}"
+    return {"repo": repo, "base_branch": next((p.get("base_branch") for p in mine if p.get("base_branch")), None),
+            "base_sha": base_sha, "base_sha_source": source,
+            "own_prs": [p.get("number") for p in mine if p.get("number") is not None]}
+
+
+def _test_cmd(path: str) -> str | None:
+    """One deterministic command that runs one test file, by its kind."""
+    name = path.rsplit("/", 1)[-1]
+    if re.search(r"\.(?:test|spec)\.[cm]?[jt]sx?$", name):
+        return f"npm test -- {path}"
+    if re.search(r"^test_\w+\.py$|_test\.py$", name):
+        return f"python -m pytest {path} -q"
+    if name.endswith("_test.go"):
+        return f"go test ./{path.rsplit('/', 1)[0]}/..." if "/" in path else "go test ./..."
+    m = re.search(r"^(\w+Tests?)\.cs$", name)
+    if m:
+        return f"dotnet test --filter FullyQualifiedName~{m.group(1)}"
+    m = re.search(r"^(\w+Tests?)\.swift$", name)
+    if m:
+        return f"swift test --filter {m.group(1)}"
+    return None
+
+
+def repro_cmd(changes: list[dict]) -> tuple[str | None, str]:
+    """``(cmd, source)``: the one-line command for the test file nearest the
+    failure among the own PRs' changed files (in ``rank_files`` order), or
+    None when the PRs changed no test file a command can run."""
+    for c in changes:
+        for f in c.get("files") or []:
+            cmd = _test_cmd(f.get("file") or "")
+            if cmd:
+                return cmd, f"nearest test file in own PR #{c.get('pr')} ({f['file']})"
+    return None, "no runnable test file in the own PRs' nearest files: follow the repro steps"
+
+
 def build(*, key: str, summary: str | None, plan_id: int, plan_version: int | None, case: dict,
           result: CaseResult, run=None, source: str, body: dict, pr_files: dict[str, dict] | None,
           bug_draft: dict | None, likely_cause: str | None, backend_hint: dict | None,
@@ -358,10 +478,13 @@ def build(*, key: str, summary: str | None, plan_id: int, plan_version: int | No
     if bug_draft:
         bug = {"state": bug_draft.get("state"), "jira_key": bug_draft.get("jira_key"),
                "title": clean(bug_draft.get("title"))}
+    cmd, cmd_source = repro_cmd(changes)
     out: dict[str, Any] = {
-        "kind": "swarm_fix_brief", "dry_run": True, "state": STATE,
+        "kind": "swarm_fix_brief", "schema_version": SCHEMA_VERSION, "dry_run": True, "state": STATE,
         "ticket": key, "summary": clean(summary) or None,
-        "source": source, "plan_id": plan_id, "plan_version": plan_version,
+        "source": source, "run_id": run.id if run else None, "plan_id": plan_id, "plan_version": plan_version,
+        "target": _target(run, prs, near),
+        "repro_cmd": cmd, "repro_cmd_source": cmd_source,
         "case": {"id": result.case_id, "title": title, "surface": item.get("surface"),
                  "priority": item.get("priority")},
         "repro": {"shared_preconditions": shared, "preconditions": pre or None, "steps": steps,
@@ -381,13 +504,17 @@ def build(*, key: str, summary: str | None, plan_id: int, plan_version: int | No
         "same_ticket": bool(same_ticket),
         "recorded_by": {"source": result.source, "leg": result.leg,
                         "at": result.created_at.isoformat() if result.created_at else None},
-        "ask": ASK,
+        "constraints": constraints(),
+        "ask": ask_text(key, result.case_id),
     }
     file_name = f"{key}-{result.case_id.replace(':', '_')}-fix-brief.json"
     dm = dm_text(out, file_name)
     md = markdown(out)
     hits = pii_scan(out, dm + "\n" + md)
     notes = annotation_scan(out, dm)
+    secret = sum(1 for h in hits if h["kind"] in SECRET_KINDS)
+    out["redaction"] = {"account_labels_only": True, "pii_hits": len(hits) - secret, "secret_hits": secret,
+                        "internal_notes": len(notes)}
     before = []
     if not (bug and bug.get("jira_key")) and not same_ticket:
         before.append("no bug ticket filed yet: file it first (one ticket per bug; Kyle's Friday routine "
@@ -414,12 +541,23 @@ def dm_text(b: dict, file_name: str) -> str:
              f"• *Where:* {b['environment']}",
              f"• *Repo:* {repos}. The repro steps, expected vs actual, evidence and the ticket's own PRs are in "
              "the brief below.",
+             f"• *Branch from:* {_target_words(b)}",
+             f"• *Repro command:* " + (f"`{b['repro_cmd']}`" if b.get("repro_cmd")
+                                       else f"none ({b.get('repro_cmd_source') or 'follow the repro steps'})"),
              f"• *Ask:* {b['ask']}"]
     if b.get("same_ticket"):
         lines.insert(4, f"• *Same-ticket regression:* the fix belongs to {b['ticket']} (no separate bug ticket); "
                         f"name {b['ticket']} in the PR title.")
     lines.append(f"The full brief is in the attached {file_name}.")
     return "\n".join(lines)
+
+
+def _target_words(b: dict) -> str:
+    t = b.get("target") or {}
+    sha = t.get("base_sha")
+    where = short_name(t["repo"]) if t.get("repo") else "the app repo"
+    return (f"{where} @ {sha}" + (f" on {t['base_branch']}" if t.get("base_branch") else "")
+            + f" ({t.get('base_sha_source')})" if sha else f"{where}: {t.get('base_sha_source') or 'no base recorded'}")
 
 
 def target_repos(b: dict) -> list[str]:
@@ -438,7 +576,11 @@ def markdown(b: dict) -> str:
           + (f" v{b['plan_version']}" if b.get("plan_version") else "")
           + f", recorded by {b['recorded_by']['source']}"
           + (f" ({b['recorded_by']['leg']})" if b['recorded_by'].get('leg') else "")
-          + (f" at {b['recorded_by']['at']}" if b['recorded_by'].get('at') else ""), ""]
+          + (f" at {b['recorded_by']['at']}" if b['recorded_by'].get('at') else ""),
+          f"**Run:** {b['run_id'] if b.get('run_id') is not None else 'none (plan marks)'} · "
+          f"**Branch from:** {_target_words(b)}",
+          "**Repro command:** " + (f"`{b['repro_cmd']}` ({b.get('repro_cmd_source')})" if b.get("repro_cmd")
+                                   else f"none: {b.get('repro_cmd_source')}"), ""]
     r = b["repro"]
     L += ["## Repro", ""]
     for s in r["shared_preconditions"]:
@@ -499,6 +641,12 @@ def markdown(b: dict) -> str:
                                 else f"{bug['jira_key']} ({bug['state']}): {bug['title']}" if bug and bug.get("jira_key")
                                 else f"Draft only ({bug['state']}): {bug['title']}" if bug
                                 else "None drafted or filed for this failure."), ""]
+    c = b.get("constraints") or {}
+    if c:
+        L += ["## Constraints", "",
+              f"- {c['pr_mode']}; at most {c['max_files']} files / {c['max_loc']} changed lines; "
+              f"{c['max_attempts_per_run']} attempt per failing run; local tests required; no merge; no Jira",
+              "- Forbidden paths: " + ", ".join(f"`{x}`" for x in c.get("forbidden_paths") or []), ""]
     L += ["## Ask", "", b["ask"], ""]
     return "\n".join(L)
 
@@ -602,6 +750,7 @@ async def save(db, brief: dict, *, evidence_dir: str | None, out: str | None = N
     try:
         await db[COLLECTION].update_one({"_id": doc_id, "state": {"$in": [None, STATE]}}, {"$set": {
             "ticket_key": b["ticket"], "case_id": b["case"]["id"], "plan_id": b["plan_id"], "source": b["source"],
+            "run_id": b.get("run_id"),
             "state": STATE, "dry_run": True, "same_ticket": bool(b.get("same_ticket")), "json": b,
             "dm_text": brief["dm_text"], "file_name": brief["file_name"],
             "before_send": brief["before_send"], "pii_hits": brief["pii_hits"],

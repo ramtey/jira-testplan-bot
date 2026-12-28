@@ -626,6 +626,16 @@ class Settings(BaseSettings):
     # is not listed. Drafts and --dry-run-send work on any repo. Empty (the
     # default): no live fix-brief send at all.
     swarm_fix_repos: str = ""
+    # c5 PR guard: when Swarm replies with a fix PR, one read-only GitHub read
+    # checks it (draft, <=5 files, <=150 changed lines, no forbidden path). It
+    # is skipped (verdict "unverified") while the shared GitHub token has fewer
+    # core calls left than this.
+    swarm_fix_pr_guard_min_github_remaining: int = 300
+    # A fix PR that fails the guard, or cannot be read, raises a decision card
+    # through this script, called as `<script> --if-away --ticket KEY --option
+    # ... "<question>"` (the n53 notify-decision.sh shape). Empty: no card, the
+    # watch-log line only.
+    swarm_fix_pr_alert_script: str = "~/.agents/scripts/notify-decision.sh"
     # Time zone shown beside UTC in the handoff's build line, e.g.
     # "America/Los_Angeles". Unset: UTC only.
     swarm_local_tz: str = ""

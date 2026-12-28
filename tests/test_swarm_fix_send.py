@@ -36,6 +36,8 @@ from tests.test_uat_runs import db  # noqa: F401
 ROOT = Path(__file__).resolve().parents[1]
 CH = "D0FIXTEST"
 FIX_PR = "https://github.com/acme/mobile-app/pull/99"
+# A read of Swarm's DM with no open ⏳ (the swarm_marker gate).
+CLEAR = {"ok": True, "self_user_id": "URAM", "messages": []}
 
 
 @pytest.fixture
@@ -75,6 +77,12 @@ def boom(*a, **k):
     raise AssertionError("reached a send path")
 
 
+async def GOOD_PR(url):  # noqa: N802 — a fake read_fix_pr: a draft PR inside the budget
+    return {"ok": True, "draft": True, "state": "open", "merged": False, "changed_files": 2, "additions": 20,
+            "deletions": 4, "files": ["App/OrderScreen.swift", "Tests/OrderScreenTests.swift"],
+            "files_complete": True}
+
+
 async def _ready(db, monkeypatch, *, bug: bool = True, same_ticket: bool = False, github=None, **kw):  # noqa: F811
     run = await _failed(db, monkeypatch, **kw)
     if bug:
@@ -103,7 +111,7 @@ async def test_dry_run_send_prints_the_exact_messages_and_posts_nothing(db, monk
     monkeypatch.setattr(swarm_autosend, "run_headless", boom)
     monkeypatch.setattr(swarm_handoff, "claim_send", boom)
     b, saved = await _ready(db, monkeypatch)
-    prep = await swarm_fix_send.prepare(db, b, row_id=saved["id"])
+    prep = await swarm_fix_send.prepare(db, b, slack_read=CLEAR, row_id=saved["id"])
     assert prep["sendable"] is True, prep["gates"]
     text = swarm_fix_send.render(prep)
     assert "nothing claimed, nothing posted" in text and "a live --send would SEND." in text
@@ -133,7 +141,7 @@ async def test_an_empty_allowlist_refuses_every_live_send(db, monkeypatch, env):
     monkeypatch.setattr(settings, "swarm_fix_repos", "")
     runner = Runner()
     b, saved = await _ready(db, monkeypatch)
-    prep = await swarm_fix_send.prepare(db, b, row_id=saved["id"])
+    prep = await swarm_fix_send.prepare(db, b, slack_read=CLEAR, row_id=saved["id"])
     gate = next(g for g in prep["gates"] if g["gate"] == "repo_allowlist")
     assert gate["ok"] is False and "SWARM_FIX_REPOS is empty" in gate["detail"] and "plan item d3" in gate["detail"]
     assert prep["messages"]  # the dry run still shows them
@@ -148,7 +156,7 @@ async def test_a_repo_not_in_the_allowlist_is_refused_and_a_listed_one_sends(db,
     monkeypatch.setattr(settings, "swarm_fix_repos", "web-app, forms-api")
     runner = Runner()
     b, saved = await _ready(db, monkeypatch)
-    prep = await swarm_fix_send.prepare(db, b, row_id=saved["id"])
+    prep = await swarm_fix_send.prepare(db, b, slack_read=CLEAR, row_id=saved["id"])
     assert _gates(prep)["repo_allowlist"] is False
     assert "mobile-app not in SWARM_FIX_REPOS" in swarm_fix_send.render(prep)
     # A prep whose gates were forged to pass is still refused on the repo.
@@ -158,7 +166,7 @@ async def test_a_repo_not_in_the_allowlist_is_refused_and_a_listed_one_sends(db,
     assert e.value.code == "repo_not_allowlisted" and runner.cmds == []
 
     monkeypatch.setattr(settings, "swarm_fix_repos", "acme/mobile-app")  # owner/name form works too
-    prep = await swarm_fix_send.prepare(db, b, row_id=saved["id"])
+    prep = await swarm_fix_send.prepare(db, b, slack_read=CLEAR, row_id=saved["id"])
     assert prep["sendable"] is True
     out = await swarm_fix_send.send_live(db, prep, cwd=".", runner=runner)
     assert out["sent"] is True and len(runner.sends()) == 1
@@ -178,7 +186,7 @@ async def test_a_repo_not_in_the_allowlist_is_refused_and_a_listed_one_sends(db,
 async def test_claim_send_dedupes_two_sends_of_one_brief(db, monkeypatch, env):  # noqa: F811
     runner = Runner(delay=0.05)
     b, saved = await _ready(db, monkeypatch)
-    prep = await swarm_fix_send.prepare(db, b, row_id=saved["id"])
+    prep = await swarm_fix_send.prepare(db, b, slack_read=CLEAR, row_id=saved["id"])
     one, two = await asyncio.gather(swarm_fix_send.send_live(db, prep, cwd=".", runner=runner),
                                     swarm_fix_send.send_live(db, prep, cwd=".", runner=runner))
     assert sorted([one["sent"], two["sent"]]) == [False, True]
@@ -194,14 +202,14 @@ async def test_claim_send_dedupes_two_sends_of_one_brief(db, monkeypatch, env): 
     res = await swarm_fix_brief.save(db, b2, evidence_dir=b2["evidence_dir"])
     assert res["locked"] == "sent"
     assert await db[swarm_fix_brief.COLLECTION].find_one({"_id": saved["id"]}) == before
-    prep2 = await swarm_fix_send.prepare(db, b2, row_id=saved["id"])
+    prep2 = await swarm_fix_send.prepare(db, b2, slack_read=CLEAR, row_id=saved["id"])
     assert _gates(prep2)["row_state"] is False
 
 
 @pytest.mark.asyncio
 async def test_a_failed_post_returns_the_brief_to_draft_and_a_partial_one_needs_a_person(db, monkeypatch, env):  # noqa: F811
     b, saved = await _ready(db, monkeypatch)
-    prep = await swarm_fix_send.prepare(db, b, row_id=saved["id"])
+    prep = await swarm_fix_send.prepare(db, b, slack_read=CLEAR, row_id=saved["id"])
     out = await swarm_fix_send.send_live(db, prep, cwd=".", runner=Runner(posted=0))
     assert out["sent"] is False
     row = await db[swarm_fix_brief.COLLECTION].find_one({"_id": saved["id"]})
@@ -220,7 +228,7 @@ async def test_a_failed_post_returns_the_brief_to_draft_and_a_partial_one_needs_
 async def test_same_ticket_satisfies_the_bug_ticket_hold_and_is_recorded(db, monkeypatch, env):  # noqa: F811
     b, saved = await _ready(db, monkeypatch, bug=False)
     assert any("no bug ticket filed" in why for why in b["before_send"])
-    prep = await swarm_fix_send.prepare(db, b, row_id=saved["id"])
+    prep = await swarm_fix_send.prepare(db, b, slack_read=CLEAR, row_id=saved["id"])
     assert prep["sendable"] is False and _gates(prep)["hold"] is False
 
     [b] = await swarm_fix_brief.briefs(db, "SK-1", github=FakeGitHub(), same_ticket=True)
@@ -229,7 +237,7 @@ async def test_same_ticket_satisfies_the_bug_ticket_hold_and_is_recorded(db, mon
     assert "Same-ticket regression" in b["dm_text"] and "--same-ticket" in b["markdown"]
     row = await db[swarm_fix_brief.COLLECTION].find_one({"_id": saved["id"]})
     assert row["same_ticket"] is True and row["json"]["same_ticket"] is True
-    prep = await swarm_fix_send.prepare(db, b, row_id=saved["id"], same_ticket=True, read_status=_in_testing)
+    prep = await swarm_fix_send.prepare(db, b, slack_read=CLEAR, row_id=saved["id"], same_ticket=True, read_status=_in_testing)
     assert prep["sendable"] is True and _gates(prep)["same_ticket_status"] is True
 
     async def done(key):
@@ -237,9 +245,9 @@ async def test_same_ticket_satisfies_the_bug_ticket_hold_and_is_recorded(db, mon
 
     async def offline(key):
         raise ConnectionError("vpn")
-    prep = await swarm_fix_send.prepare(db, b, row_id=saved["id"], same_ticket=True, read_status=done)
+    prep = await swarm_fix_send.prepare(db, b, slack_read=CLEAR, row_id=saved["id"], same_ticket=True, read_status=done)
     assert _gates(prep)["same_ticket_status"] is False and prep["sendable"] is False
-    prep = await swarm_fix_send.prepare(db, b, row_id=saved["id"], same_ticket=True, read_status=offline)
+    prep = await swarm_fix_send.prepare(db, b, slack_read=CLEAR, row_id=saved["id"], same_ticket=True, read_status=offline)
     assert _gates(prep)["same_ticket_status"] is None and prep["sendable"] is False
 
 
@@ -266,7 +274,7 @@ async def test_pii_or_internal_notes_refuse_the_send(db, monkeypatch, env, line,
     runner = Runner()
     b, saved = await _ready(db, monkeypatch, github=LeakyGitHub(line))
     assert any(why.startswith(hold) for why in b["before_send"]), b["before_send"]
-    prep = await swarm_fix_send.prepare(db, b, row_id=saved["id"])
+    prep = await swarm_fix_send.prepare(db, b, slack_read=CLEAR, row_id=saved["id"])
     assert prep["sendable"] is False and _gates(prep)["hold"] is False
     with pytest.raises(swarm_fix_send.SendRefused) as e:
         await swarm_fix_send.send_live(db, prep, cwd=".", runner=runner)
@@ -294,6 +302,7 @@ def test_cli_dry_run_send_prints_and_send_refuses_without_the_d3_opt_in(db, monk
     monkeypatch.setattr(swarm_handoff, "claim_send", boom)
     asyncio.run(_ready(db, monkeypatch))
     app = _cli(monkeypatch)
+    monkeypatch.setattr(sys.modules["src.cli.commands.swarm_fix_brief_cmd"], "_read_dm", lambda: CLEAR)
     res = CliRunner().invoke(app, ["SK-1", "--case", "happy_path:0", "--no-diff", "--dry-run-send"])
     assert res.exit_code == 0, res.output
     assert "Swarm fix-brief send DRY RUN" in res.output and "REFUSE (repo_allowlist)" in res.output
@@ -413,7 +422,7 @@ def test_no_reply_or_only_our_messages_is_nothing_yet():
 
 async def _sent_row(db, monkeypatch):  # noqa: F811
     b, saved = await _ready(db, monkeypatch)
-    prep = await swarm_fix_send.prepare(db, b, row_id=saved["id"])
+    prep = await swarm_fix_send.prepare(db, b, slack_read=CLEAR, row_id=saved["id"])
     await swarm_fix_send.send_live(db, prep, cwd=".", runner=Runner())
     return saved["id"]
 
@@ -422,7 +431,7 @@ async def _sent_row(db, monkeypatch):  # noqa: F811
 async def test_the_tracker_records_a_fix_pr_and_a_notification_read_only(db, monkeypatch, env):  # noqa: F811
     row_id = await _sent_row(db, monkeypatch)
     runner = Runner(read=_read(f"Fix PR: {FIX_PR} — root cause: order id dropped on save."))
-    lines = await swarm_fix_followup.sweep(db, cwd=".", runner=runner)
+    lines = await swarm_fix_followup.sweep(db, cwd=".", runner=runner, read_pr=GOOD_PR, notify=boom)
     assert len(lines) == 1 and "pr_opened" in lines[0]
     [cmd] = runner.cmds
     assert cmd[cmd.index("--allowedTools") + 1] == swarm_fix_followup.THREAD_TOOL
@@ -432,7 +441,9 @@ async def test_the_tracker_records_a_fix_pr_and_a_notification_read_only(db, mon
     assert row["root_cause"] == "order id dropped on save."
     note = row["notification"]
     assert note["kind"] == "swarm_fix_reply" and note["fix_pr_url"] == FIX_PR and "Ram's review" in note["text"]
-    assert await swarm_fix_followup.sweep(db, cwd=".", runner=runner) == [] and len(runner.cmds) == 1
+    assert row["pr_guard"]["verdict"] == "pass" and note["pr_guard"] == "pass" and "PR guard pass" in lines[0]
+    assert await swarm_fix_followup.sweep(db, cwd=".", runner=runner, read_pr=boom, notify=boom) == []
+    assert len(runner.cmds) == 1
 
 
 @pytest.mark.asyncio
@@ -503,6 +514,7 @@ async def test_a_watcher_sweep_with_drafts_and_sent_briefs_never_sends(db, monke
     await db[swarm_fix_brief.COLLECTION].insert_one(draft)
     monkeypatch.setattr(swarm_fix_send, "send_live", boom)
     monkeypatch.setattr(swarm_handoff, "claim_send", boom)
+    monkeypatch.setattr(swarm_fix_followup, "read_fix_pr", GOOD_PR)
     runner = Runner(read=_read(f"PR: {FIX_PR}"))
     lines = await swarm_followup.sweep(db, cwd=".", runner=runner)
     assert any("pr_opened" in line for line in lines)

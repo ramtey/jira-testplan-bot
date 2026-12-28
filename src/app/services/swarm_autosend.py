@@ -403,23 +403,24 @@ async def send(db, prep: dict, *, cwd: str, runner=run_headless) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def find_post_prompt(channel: str, ticket_key: str, oldest: float) -> str:
+def find_post_prompt(channel: str, ticket_key: str, oldest: float, what: str = "a Swarm handoff") -> str:
     return (
         f"Call {READ_TOOL} once with channel_id {channel!r}, oldest \"{oldest:.6f}\", limit 50, response_format "
         "\"concise\". Do not call any other tool and never send, react or write anything. Look for a top-level "
-        f"message whose text starts with \"{PREFIX}\" and names {ticket_key} as a Swarm handoff. Reply with ONLY "
+        f"message whose text starts with \"{PREFIX}\" and names {ticket_key} as {what}. Reply with ONLY "
         'one JSON object, no prose and no code fence: {"ok": true|false, "error": string|null, "ts": "<that '
         'message\'s ts, or null if there is none>", "permalink": string|null}'
     )
 
 
-def find_post(channel: str, ticket_key: str, since, *, cwd: str, runner=run_headless) -> dict:
+def find_post(channel: str, ticket_key: str, since, *, cwd: str, runner=run_headless,
+              what: str = "a Swarm handoff") -> dict:
     """Whether ``ticket_key``'s handoff was posted in the DM since ``since``
     (the send lease's start). Read-only; a failed read says so, never "no post"."""
     from .qa_router import _utc
 
     oldest = _utc(since).timestamp() - 60
-    out = runner(_claude_cmd(find_post_prompt(channel, ticket_key, oldest), READ_TOOL, WRITE_TOOLS), cwd=cwd)
+    out = runner(_claude_cmd(find_post_prompt(channel, ticket_key, oldest, what), READ_TOOL, WRITE_TOOLS), cwd=cwd)
     if out.get("ok") and out.get("ts") and not _is_ts(out["ts"]):
         return {"ok": False, "error": f"unreadable ts {out['ts']!r}"}
     return out

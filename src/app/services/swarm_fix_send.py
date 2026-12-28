@@ -18,7 +18,13 @@ Checks, all required for a live send (``prepare``):
   limited;
 * the row is still a ``draft`` (a sent brief is never sent again);
 * ``SWARM_SLACK_CHANNEL`` is set, every message fits Slack and starts with
-  ``[agent] ``.
+  ``[agent] ``;
+* Swarm's one slot is free (``qa_router.swarm_busy``: no handoff and no
+  other fix brief in flight) and its DM shows no open ⏳
+  (``swarm_autosend.slack_marker_busy``; an unread DM is not a pass);
+* one fix attempt per failing run: no other brief of the same UAT run
+  (``run_id``) was ever claimed (``MAX_ATTEMPTS_PER_RUN``), re-checked under
+  the send mutex at claim time.
 
 The send claims the row under the n16 send lock (``swarm_handoff.claim_send``:
 ``draft`` -> ``sending`` with a lease, only while Swarm's slot is free), so a
@@ -39,7 +45,7 @@ from fastapi import HTTPException
 from ..build_targets import short_name
 from ..config import settings
 from ..db.base import utcnow
-from . import swarm_autosend, swarm_fix_brief, swarm_handoff
+from . import qa_router, swarm_autosend, swarm_fix_brief, swarm_handoff
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +56,10 @@ BY = "agent:swarm-fix-send"
 # still being built or tested, so the fix lands on it.
 SAME_TICKET_WORDS = ("progress", "testing", "ready to test", "in test")
 D3 = "a dev opt-in for that repo (plan item d3) is required before a live send"
+
+
+# A brief in any of these states used the run's one fix attempt.
+ATTEMPT_STATES = ("sending", "sent", "needs_check", "pr_opened", "declined", "needs_human")
 
 
 class SendRefused(Exception):
@@ -142,9 +152,26 @@ async def same_ticket_gate(key: str, *, read_status=None) -> dict:
                                               "file a bug ticket instead of --same-ticket")
 
 
-async def prepare(db, brief: dict, *, row_id: str, same_ticket: bool = False, read_status=None) -> dict:
+async def run_attempt(db, run_id: int | None, *, row_id: str) -> dict | None:
+    """Another brief of failing run ``run_id`` that already used the run's one
+    fix attempt, or None. Briefs from plan marks (no run) are capped per row."""
+    if run_id is None:
+        return None
+    return await db[COLLECTION].find_one({"_id": {"$ne": row_id}, "state": {"$in": list(ATTEMPT_STATES)},
+                                          "$or": [{"run_id": run_id}, {"json.run_id": run_id}]})
+
+
+def _attempt_words(other: dict, run_id) -> str:
+    return (f"UAT run {run_id} already had its {swarm_fix_brief.MAX_ATTEMPTS_PER_RUN} fix attempt "
+            f"({other.get('case_id')}, {other.get('state')}): one attempt per failing run, no retries")
+
+
+async def prepare(db, brief: dict, *, row_id: str, same_ticket: bool = False, read_status=None,
+                  slack_read: dict | None = None) -> dict:
     """Every pre-send check on a freshly built and saved brief, and the exact
-    messages. Reads only (plus one Jira status read with ``same_ticket``)."""
+    messages. Reads only (plus one Jira status read with ``same_ticket``).
+    ``slack_read``: a read of Swarm's DM (``swarm_autosend.read_dm``) for the ⏳
+    marker; None leaves that gate unchecked, so nothing is sendable."""
     b = brief["json"]
     gates = [_gate("hold", False, why) for why in brief.get("before_send") or []]
     if not gates:
@@ -159,6 +186,16 @@ async def prepare(db, brief: dict, *, row_id: str, same_ticket: bool = False, re
     gates.append(_gate("row_state", state == swarm_fix_brief.STATE,
                        f"brief row is {state or 'missing'}" + ("" if state in (None, swarm_fix_brief.STATE)
                                                                 else ": already claimed or sent, never sent twice")))
+    other = await run_attempt(db, b.get("run_id"), row_id=row_id)
+    gates.append(_gate("run_attempt", other is None,
+                       _attempt_words(other, b.get("run_id")) if other else
+                       (f"first fix attempt for UAT run {b['run_id']}" if b.get("run_id") is not None
+                        else "no UAT run (plan marks): one attempt per brief")))
+    busy = await qa_router.swarm_busy(db, except_brief=row_id)
+    gates.append(_gate("swarm_slot", busy is None,
+                       f"Swarm is busy with {busy['ticket_key']} ({busy['state_words']})" if busy
+                       else "no handoff or other fix brief holds Swarm's slot"))
+    gates.append(swarm_autosend.slack_marker_busy(slack_read))
     msgs, problem = messages(row or {"json": b, "dm_text": brief["dm_text"], "file_name": brief["file_name"]})
     gates.append(_gate("fits_slack", problem is None,
                        problem or f"{len(msgs)} message(s), each at most {swarm_autosend.SLACK_TEXT_LIMIT} characters"))
@@ -167,8 +204,16 @@ async def prepare(db, brief: dict, *, row_id: str, same_ticket: bool = False, re
     channel = settings.swarm_slack_channel
     gates.append(_gate("channel", bool(channel), channel or "SWARM_SLACK_CHANNEL is not set"))
     return {"ticket_key": b["ticket"], "case_id": b["case"]["id"], "row_id": row_id, "repos": repos,
+            "run_id": b.get("run_id"), "packet": packet(b),
             "same_ticket": bool(same_ticket), "channel": channel, "gates": gates, "messages": msgs,
             "sendable": all(g["ok"] is True for g in gates)}
+
+
+def packet(b: dict) -> dict:
+    """The contract fields a dry run shows on top: run, target, repro command, limits."""
+    return {"schema_version": b.get("schema_version"), "run_id": b.get("run_id"), "target": b.get("target"),
+            "repro_cmd": b.get("repro_cmd"), "repro_cmd_source": b.get("repro_cmd_source"),
+            "constraints": b.get("constraints"), "redaction": b.get("redaction")}
 
 
 def render(prep: dict) -> str:
@@ -177,6 +222,20 @@ def render(prep: dict) -> str:
              f"{prep['case_id']} -> {prep.get('channel') or '<no channel>'}",
              f"Target repo(s): {', '.join(prep['repos']) or 'none'}"
              + (" · same-ticket regression" if prep.get("same_ticket") else "")]
+    pk = prep.get("packet") or {}
+    if pk:
+        t = pk.get("target") or {}
+        c = pk.get("constraints") or {}
+        r = pk.get("redaction") or {}
+        lines += [f"Packet v{pk.get('schema_version')}: run_id {pk.get('run_id')} · target {t.get('repo') or '-'} "
+                  f"base_sha {t.get('base_sha') or 'none'} ({t.get('base_sha_source')})"
+                  + (f" base_branch {t['base_branch']}" if t.get("base_branch") else ""),
+                  f"  repro_cmd: {pk.get('repro_cmd') or 'none'} ({pk.get('repro_cmd_source')})",
+                  f"  constraints: {c.get('pr_mode')}, <= {c.get('max_files')} files / <= {c.get('max_loc')} "
+                  f"changed lines, {c.get('max_attempts_per_run')} attempt per run, local tests required, "
+                  f"{len(c.get('forbidden_paths') or [])} forbidden path patterns",
+                  f"  redaction: pii_hits {r.get('pii_hits')}, secret_hits {r.get('secret_hits')}, "
+                  f"internal_notes {r.get('internal_notes')}"]
     for g in prep["gates"]:
         mark = {True: "PASS", False: "FAIL", None: "UNCHECKED"}[g["ok"]]
         lines.append(f"  [{mark:9}] {g['gate']}: {g['detail']}")
@@ -227,8 +286,14 @@ async def send_live(db, prep: dict, *, cwd: str, runner=None, by: str = BY) -> d
     if row is None:
         raise SendRefused("no_row", f"no saved brief {prep['row_id']}")
     kw = {"collection": COLLECTION, "field": ""}
+    run_id = (row.get("json") or {}).get("run_id")
+
+    async def one_attempt_per_run():
+        other = await run_attempt(db, run_id, row_id=prep["row_id"])
+        return _attempt_words(other, run_id) if other else None
     try:
-        row = await swarm_handoff.claim_send(db, row, owner=OWNER, by=by, expect=(swarm_fix_brief.STATE,), **kw)
+        row = await swarm_handoff.claim_send(db, row, owner=OWNER, by=by, expect=(swarm_fix_brief.STATE,),
+                                             guard=one_attempt_per_run, **kw)
     except HTTPException as e:
         detail = e.detail if isinstance(e.detail, dict) else {"message": str(e.detail)}
         return {"sent": False, "ok": False, "claimed": False, "error": detail.get("message")}

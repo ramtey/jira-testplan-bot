@@ -94,7 +94,7 @@ async def test_a_failed_case_becomes_a_complete_brief(db, monkeypatch):
     assert {"kind": "screenshot", "file": "fail.png", "text": j["evidence"][0]["text"]} == j["evidence"][0]
     assert j["evidence"][1]["at_s"] == 42
     assert any("fix commit" in line or "deploy" in line for line in j["build_tested"])
-    assert "do not merge" in j["ask"].lower() or "Do not merge" in j["ask"]
+    assert "never merge" in j["ask"].lower() and "draft fix pr only" in j["ask"].lower()
     # Own-PRs rule: SK-9's PR is set aside and never read or shown.
     assert gh.calls == [OWN]
     [change] = j["likely_change"]

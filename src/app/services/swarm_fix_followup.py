@@ -16,7 +16,18 @@ Slack read tool only; every write tool denied) and moves the row:
 * ``sent`` -> ``needs_human``: Swarm asked us a question.
 
 Each move stores a ``notification`` payload on the row (who should look and
-why) and returns a watch-log line. It never answers Swarm, never posts to
+why) and returns a watch-log line.
+
+On ``pr_opened`` the PR guard (``guard_pr``) reads the fix PR once, read-only
+(``/rate_limit`` first, under ``SWARM_FIX_PR_GUARD_MIN_GITHUB_REMAINING``),
+and checks it against the brief's contract (``swarm_fix_brief``: draft,
+``MAX_FILES`` files, ``MAX_LOC`` changed lines, no ``FORBIDDEN_PATHS``). The
+verdict (``pass`` | ``fail`` | ``unverified``) is stored as ``pr_guard`` on the
+row and in the notification. A PR that cannot be read is ``unverified``,
+never a pass. Anything but ``pass`` raises one decision card for Ram through
+``SWARM_FIX_PR_ALERT_SCRIPT --if-away`` (``notify_decision``; skipped when he
+is at his Mac, the watch-log line stays). The card is the one write here: it
+goes to Ram, never to Swarm, Slack channels, Jira or GitHub. It never answers Swarm, never posts to
 Slack, never writes Jira, never merges: a fix PR waits for a dev's review and
 Ram's. Parsing is in code (``parse_replies``); the model only copies the
 thread's text. A thread that cannot be read is said as such, never as "no
@@ -36,6 +47,7 @@ from typing import Any
 
 from ..config import settings
 from ..db.base import utcnow
+from . import swarm_fix_brief
 from .swarm_autosend import PREFIX, WRITE_TOOLS, _claude_cmd, run_headless
 from .swarm_fix_brief import COLLECTION
 
@@ -244,6 +256,161 @@ def notification(row: dict, parsed: dict) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# The PR guard (read-only GitHub) and Ram's alert
+# ---------------------------------------------------------------------------
+
+GITHUB_API = "https://api.github.com"
+FILES_PAGES = 3  # 300 files: far past the budget, enough to name every forbidden path
+
+
+async def read_fix_pr(url: str) -> dict:
+    """The fix PR as the guard needs it, read-only: ``{"ok": True, "draft",
+    "state", "merged", "changed_files", "additions", "deletions", "files",
+    "files_complete"}`` or ``{"ok": False, "error"}``. Checks the shared
+    token's quota first and reads nothing under the floor."""
+    import httpx
+
+    m = _PR_URL.match(url or "")
+    if not m:
+        return {"ok": False, "error": "not a GitHub PR link"}
+    owner, repo, number = m.group(1), m.group(2), int(m.group(3))
+    token = settings.github_token
+    if not token:
+        return {"ok": False, "error": "no GitHub token configured"}
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
+    floor = settings.swarm_fix_pr_guard_min_github_remaining
+    try:
+        async with httpx.AsyncClient(timeout=20, follow_redirects=True) as c:
+            rl = await c.get(f"{GITHUB_API}/rate_limit", headers=headers)
+            if rl.status_code != 200:
+                return {"ok": False, "error": f"GitHub /rate_limit answered {rl.status_code}"}
+            left = int(((rl.json().get("resources") or {}).get("core") or {}).get("remaining", 0))
+            if left < floor:
+                return {"ok": False, "error": f"shared GitHub quota is low ({left} core calls left, floor {floor}); "
+                                              "not read"}
+            r = await c.get(f"{GITHUB_API}/repos/{owner}/{repo}/pulls/{number}", headers=headers)
+            if r.status_code != 200:
+                return {"ok": False, "error": f"GitHub answered {r.status_code} for the PR"}
+            pr = r.json()
+            files: list[str] = []
+            total = int(pr.get("changed_files") or 0)
+            for page in range(1, FILES_PAGES + 1):
+                f = await c.get(f"{GITHUB_API}/repos/{owner}/{repo}/pulls/{number}/files", headers=headers,
+                                params={"per_page": 100, "page": page})
+                if f.status_code != 200:
+                    return {"ok": False, "error": f"GitHub answered {f.status_code} for the PR's files"}
+                batch = f.json() or []
+                files += [x.get("filename") or "" for x in batch]
+                if len(batch) < 100 or len(files) >= total:
+                    break
+    except Exception as e:  # noqa: BLE001 — said as unread, never a pass
+        return {"ok": False, "error": f"{type(e).__name__}: {e}"[:200]}
+    return {"ok": True, "draft": pr.get("draft"), "state": pr.get("state"), "merged": bool(pr.get("merged")),
+            "changed_files": total, "additions": int(pr.get("additions") or 0),
+            "deletions": int(pr.get("deletions") or 0), "files": files, "files_complete": len(files) >= total}
+
+
+def guard_verdict(pr: dict) -> dict:
+    """``{"verdict", "checks", "failed", "error"}`` for a ``read_fix_pr``
+    answer. Pure. Every check must be ``True`` for ``pass``; any ``False`` is
+    ``fail``; otherwise (an unread PR, a file list cut short) ``unverified``."""
+    max_files, max_loc = swarm_fix_brief.MAX_FILES, swarm_fix_brief.MAX_LOC
+    if not pr.get("ok"):
+        why = pr.get("error") or "the PR was not read"
+        checks = [{"check": c, "ok": None, "detail": f"not checked: {why}"}
+                  for c in ("draft", "files", "loc", "forbidden_paths")]
+        return {"verdict": "unverified", "checks": checks, "failed": [], "error": why}
+    checks = []
+    draft = pr.get("draft")
+    checks.append({"check": "draft", "ok": draft is True and not pr.get("merged"),
+                   "detail": "draft PR" if draft is True and not pr.get("merged")
+                   else ("merged" if pr.get("merged") else "not a draft: ready for review")})
+    n = int(pr.get("changed_files") or 0)
+    checks.append({"check": "files", "ok": n <= max_files, "detail": f"{n} changed file(s), budget {max_files}"})
+    loc = int(pr.get("additions") or 0) + int(pr.get("deletions") or 0)
+    checks.append({"check": "loc", "ok": loc <= max_loc,
+                   "detail": f"+{pr.get('additions')}/-{pr.get('deletions')} = {loc} changed lines, budget {max_loc}"})
+    hits = [(f, p) for f in pr.get("files") or [] if (p := swarm_fix_brief.forbidden_path(f))]
+    if hits:
+        checks.append({"check": "forbidden_paths", "ok": False,
+                       "detail": "; ".join(f"{f} ({p})" for f, p in hits[:8])})
+    elif not pr.get("files_complete"):
+        checks.append({"check": "forbidden_paths", "ok": None,
+                       "detail": f"only {len(pr.get('files') or [])} of {n} file names read"})
+    else:
+        checks.append({"check": "forbidden_paths", "ok": True, "detail": "no forbidden path"})
+    failed = [c["check"] for c in checks if c["ok"] is False]
+    verdict = "fail" if failed else ("pass" if all(c["ok"] is True for c in checks) else "unverified")
+    return {"verdict": verdict, "checks": checks, "failed": failed, "error": None}
+
+
+def notify_decision(args: list[str]) -> dict:
+    """Raise Ram's decision card: ``SWARM_FIX_PR_ALERT_SCRIPT --if-away
+    <args>``. ``{"ok", "skipped"?, "output"?, "error"?}``; never raises."""
+    import subprocess
+    from pathlib import Path
+
+    raw = (settings.swarm_fix_pr_alert_script or "").strip()
+    if not raw:
+        return {"ok": False, "skipped": "SWARM_FIX_PR_ALERT_SCRIPT is empty: watch-log line only"}
+    script = Path(raw).expanduser()
+    if not script.is_file():
+        return {"ok": False, "error": f"alert script not found: {script.name}"}
+    try:
+        proc = subprocess.run([str(script), "--if-away", *args], capture_output=True, text=True, timeout=60,
+                              stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return {"ok": False, "error": f"{type(e).__name__}: {e}"[:200]}
+    out = (proc.stdout + proc.stderr).strip()[-300:]
+    if proc.returncode != 0:
+        return {"ok": False, "error": f"exit {proc.returncode}: {out}"[:300]}
+    return {"ok": True, "output": out, **({"skipped": "Ram is at his Mac"} if out.startswith("skip") else {})}
+
+
+def alert_args(row: dict, url: str, guard: dict) -> list[str]:
+    key, case = row.get("ticket_key"), row.get("case_id")
+    why = (", ".join(guard["failed"]) if guard["verdict"] == "fail"
+           else f"not verified ({guard.get('error') or 'a check could not run'})")
+    question = _one_line(f"Swarm's fix PR for {key} {case} {'FAILED the guard' if guard['verdict'] == 'fail' else 'is unverified'}: "
+                         f"{why}. {url} — hold it from the dev until you look?", 400)
+    return ["--ticket", str(key), "--option", f"Hold|hold swarm fix PR {key} {case}",
+            "--option", f"Fine as is|swarm fix PR {key} {case} ok", question]
+
+
+async def guard_pr(db, row: dict, url: str, *, read_pr=None, notify=None) -> dict:
+    """Check the fix PR, store ``pr_guard`` on the row, alert on anything but
+    ``pass``. ``read_pr`` / ``notify`` default to `read_fix_pr` /
+    `notify_decision` (looked up at call time, so tests stub them)."""
+    read_pr = read_pr or read_fix_pr
+    notify = notify or notify_decision
+    try:
+        pr = await read_pr(url)
+    except Exception as e:  # noqa: BLE001 — an unread PR is unverified, never a pass
+        pr = {"ok": False, "error": f"{type(e).__name__}: {e}"[:200]}
+    guard = {**guard_verdict(pr), "pr_url": url, "checked_at": utcnow(),
+             "pr": {k: pr.get(k) for k in ("draft", "changed_files", "additions", "deletions")} if pr.get("ok") else None}
+    if guard["verdict"] != "pass":
+        try:
+            guard["alert"] = await asyncio.to_thread(notify, alert_args(row, url, guard))
+        except Exception as e:  # noqa: BLE001
+            guard["alert"] = {"ok": False, "error": f"{type(e).__name__}: {e}"[:200]}
+    await db[COLLECTION].update_one({"_id": row["_id"]}, {"$set": {"pr_guard": guard,
+                                                                   "notification.pr_guard": guard["verdict"]}})
+    return guard
+
+
+def _guard_words(guard: dict) -> str:
+    if guard["verdict"] == "pass":
+        return "PR guard pass (draft, within budget, no forbidden path)"
+    what = (f"PR guard FAIL: {', '.join(guard['failed'])}" if guard["verdict"] == "fail"
+            else f"PR guard UNVERIFIED: {guard.get('error') or 'a check could not run'}")
+    alert = guard.get("alert") or {}
+    said = ("alert skipped: " + alert["skipped"] if alert.get("skipped") else
+            "Ram alerted" if alert.get("ok") else f"alert FAILED ({alert.get('error')})")
+    return f"{what}; {said}"
+
+
+# ---------------------------------------------------------------------------
 # One row, and the sweep
 # ---------------------------------------------------------------------------
 
@@ -253,7 +420,8 @@ def _own_prs(row: dict) -> set[str]:
             if c.get("url")}
 
 
-async def track_one(db, row: dict, *, cwd: str, runner=run_headless, dry_run: bool = False) -> dict:
+async def track_one(db, row: dict, *, cwd: str, runner=run_headless, dry_run: bool = False,
+                    read_pr=None, notify=None) -> dict:
     """Read one sent brief's thread and record what it says. Returns
     ``{"line", "notification", "parsed"}``; ``line`` None when nothing changed."""
     sent = row.get("sent") or {}
@@ -288,11 +456,18 @@ async def track_one(db, row: dict, *, cwd: str, runner=run_headless, dry_run: bo
             "$push": {"history": {"state": parsed["state"], "at": now, "by": "agent:swarm-fix-followup"}}})
         if res.modified_count != 1:
             return {"line": None, "parsed": parsed, "notification": None}
-    return {"line": f"swarm fix {row['ticket_key']} {row['case_id']}: {parsed['state']}: {note['text']}"[:400],
-            "parsed": parsed, "notification": note}
+    guard = None
+    if parsed["state"] == "pr_opened" and not dry_run:
+        guard = await guard_pr(db, row, parsed["fix_pr_url"], read_pr=read_pr, notify=notify)
+        note = {**note, "pr_guard": guard["verdict"]}
+    line = f"swarm fix {row['ticket_key']} {row['case_id']}: {parsed['state']}: {note['text']}"
+    if guard is not None:
+        line = f"{line} [{_guard_words(guard)}]"
+    return {"line": line[:600], "parsed": parsed, "notification": note, "pr_guard": guard}
 
 
-async def sweep(db, *, cwd: str, runner=run_headless, dry_run: bool = False) -> list[str]:
+async def sweep(db, *, cwd: str, runner=run_headless, dry_run: bool = False, read_pr=None,
+                notify=None) -> list[str]:
     """Every ``sent`` brief (sent in the last ``FOLLOW_DAYS``), at most every
     ``SWARM_FOLLOWUP_POLL_MINUTES``. Read-only toward Slack and Jira."""
     now = utcnow()
@@ -304,7 +479,7 @@ async def sweep(db, *, cwd: str, runner=run_headless, dry_run: bool = False) -> 
         if checked is not None and _utc(checked) > now - poll:
             continue
         try:
-            out = await track_one(db, row, cwd=cwd, runner=runner, dry_run=dry_run)
+            out = await track_one(db, row, cwd=cwd, runner=runner, dry_run=dry_run, read_pr=read_pr, notify=notify)
         except Exception as e:  # noqa: BLE001 — one row's trouble never stops the rest
             logger.exception("swarm fix follow-up of %s raised", row.get("_id"))
             lines.append(f"swarm fix {row.get('_id')}: raised {type(e).__name__}: {e}"[:300])

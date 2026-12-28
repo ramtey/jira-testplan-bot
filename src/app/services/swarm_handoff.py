@@ -70,6 +70,8 @@ def _clean(text: Any, label: str) -> Any:
 # PII scan
 # ---------------------------------------------------------------------------
 
+_OCTET = r"25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d"
+
 PII_PATTERNS = [
     ("email", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")),
     ("username", re.compile(r"(?<![\w/@.])[A-Za-z0-9._%+-]{3,}@(?=[\s)'\",;:]|$)")),
@@ -79,7 +81,32 @@ PII_PATTERNS = [
     ("token", re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/-]{16,}")),
     ("token", re.compile(r"(?i)\b(?:api[_-]?key|secret|token|client[_-]?secret)\b\s*[:=]\s*['\"]?[A-Za-z0-9._~+/-]{12,}")),
     ("phone", re.compile(r"(?<![\d-])(?:\+?1[\s.-]?)?\(?\d{3}\)?[\s.-]\d{3}[\s.-]\d{4}(?![\d-])")),
+    # c5 zero-secret scan. Each kind below is a secret, not personal data.
+    ("private_key", re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----")),
+    # A Vault secret path (KV v2 data/metadata form, or a mount with two more
+    # segments), or a vault CLI read/write of any path. Not a repo path: the
+    # mount must start the path (nothing like "src/" before it).
+    ("vault_path", re.compile(
+        r"(?<![\w./-])(?:secret|kv|kv-v2|fnf)/(?:data|metadata)/[\w.-]+"
+        r"|(?<![\w./-])(?:secret|kv|kv-v2|fnf)/[\w.-]+/[\w.-]+"
+        r"|\bvault\s+(?:kv\s+)?(?:get|read|write|put|list|patch)\s+(?:-\S+\s+)*\S+")),
+    # macOS Keychain: the security CLI reading or writing an item, a named
+    # keychain item or service, or a keychain file.
+    ("keychain", re.compile(
+        r"\bsecurity\s+(?:find|add|delete)-(?:generic|internet)-password\b[^\n]*"
+        r"|(?i:\bkeychain[ _-]?(?:item|service|entry|account)\s*[:=]\s*['\"]?[\w.@-]{3,})"
+        r"|[\w.-]+\.keychain(?:-db)?\b")),
+    # A Cookie / Set-Cookie header with a value (name=value), whole line.
+    ("cookie", re.compile(r"(?i)(?<![\w-])(?:set-)?cookie['\"]?\s*:\s*['\"]?[^\s=;:'\"]+=[^\n]*")),
+    # RFC1918 private IPv4 (10/8, 172.16/12, 192.168/16), full dotted quad only:
+    # never a version like 10.4.1, never a public address like 192.169.1.1.
+    ("private_ip", re.compile(
+        r"(?<![\w.])(?:10\.(?:" + _OCTET + r")|172\.(?:1[6-9]|2\d|3[01])|192\.168)"
+        r"(?:\.(?:" + _OCTET + r")){2}(?![\w]|\.\d)")),
+    # A local home path names the account (and the Mac) it came from.
+    ("home_path", re.compile(r"(?<![\w/])/(?:Users|home)/[A-Za-z0-9._-]+/")),
 ]
+SECRET_KINDS = frozenset({"password", "token", "private_key", "vault_path", "keychain", "cookie", "private_ip"})
 
 
 def _strings(value: Any, path: str = ""):
@@ -551,7 +578,8 @@ async def _drop_mutex(db, token: str) -> None:
 
 
 async def claim_send(db, doc: dict, *, owner: str, by: str | None, collection: str | None = None,
-                     field: str = "handoff", expect: tuple[str, ...] = ("pending_approval",)) -> dict:
+                     field: str = "handoff", expect: tuple[str, ...] = ("pending_approval",),
+                     guard=None) -> dict:
     """Claim ``doc``'s handoff for one sender: ``pending_approval`` -> ``sending``
     with a lease (owner, token, expiry), atomically, and only while no other
     handoff holds Swarm's slot. Exactly one of any number of concurrent callers
@@ -562,7 +590,13 @@ async def claim_send(db, doc: dict, *, owner: str, by: str | None, collection: s
     ``collection`` / ``field`` / ``expect`` let another send record use the
     same lock: a c5 fix brief (``swarm_fix_send``) is its own row in
     ``swarm_fix_briefs`` with a top-level ``state`` (``field=""``) claimed
-    from ``draft``."""
+    from ``draft``. A fix brief asks the slot of every other send, its own
+    ticket's included (``except_brief``: only its own row stands aside).
+
+    ``guard``: an async callable run under the mutex after the slot check;
+    a reason it returns refuses the claim (409 ``claim_refused``). The c5
+    one-attempt-per-failing-run cap uses it, so two briefs of one run can
+    never both be claimed."""
     import uuid
     from datetime import timedelta
 
@@ -573,9 +607,14 @@ async def claim_send(db, doc: dict, *, owner: str, by: str | None, collection: s
         # Only a route handoff's own unsent build time lets a later pending
         # handoff stand aside; any other record waits behind every one.
         own = h.get("built_at") if field == "handoff" else None
-        busy = await qa_router.swarm_busy(db, except_key=doc["ticket_key"], own_built_at=own)
+        if field:
+            busy = await qa_router.swarm_busy(db, except_key=doc["ticket_key"], own_built_at=own)
+        else:
+            busy = await qa_router.swarm_busy(db, except_brief=doc["_id"])
         if busy:
             raise _err(409, "swarm_busy", f"Swarm is busy with {busy['ticket_key']} ({busy['state_words']})")
+        if guard is not None and (why := await guard()):
+            raise _err(409, "claim_refused", why)
         now = utcnow()
         lease = {"owner": owner, "token": token, "at": now,
                  "expires_at": now + timedelta(minutes=settings.swarm_send_lease_minutes)}
@@ -661,6 +700,51 @@ async def settle_expired_sends(db, *, find_post) -> list[dict]:
             "$push": {"handoff.history": {"state": to, "at": now, "by": by}}})
         if res.modified_count == 1:
             out.append({"ticket_key": doc["ticket_key"], "to": to, "detail": detail})
+    out += await _settle_expired_fix_briefs(db, find_post=find_post, now=now)
+    return out
+
+
+async def _settle_expired_fix_briefs(db, *, find_post, now) -> list[dict]:
+    """`settle_expired_sends` for c5 fix briefs (``swarm_fix_briefs``): a
+    ``sending`` brief whose lease ran out is settled from a DM read, never
+    re-sent: the post is there -> ``sent`` (the reply tracker follows it);
+    no post -> back to ``draft`` (sendable again only by a person's --send);
+    the read failed -> ``needs_check``. ``find_post`` gets ``what`` naming
+    the brief, so a handoff post for the same ticket is not taken for it."""
+    out = []
+    by = "agent:swarm-lease-expiry"
+    async for row in db[qa_router.FIX_BRIEFS].find({"state": "sending"}):
+        lease = row.get("send_lease") or {}
+        exp = lease.get("expires_at")
+        if exp is not None and lease_live(row, now):
+            continue
+        if exp is None and qa_router._utc(row["state_at"]) > now - _lease_delta():
+            continue
+        since = lease.get("at") or row.get("state_at")
+        found = await find_post(row["ticket_key"], since, what=f"a Swarm fix brief for case {row.get('case_id')}")
+        match = {"_id": row["_id"], "state": "sending", "state_at": row["state_at"]}
+        if found.get("ok") and found.get("ts"):
+            to, extra = "sent", {"sent": {"at": now, "by": {"kind": "agent", "name": "swarm-lease-expiry"},
+                                          "channel": settings.swarm_slack_channel, "ts": found["ts"],
+                                          "permalink": found.get("permalink"),
+                                          "note": "found in the DM after the send lease ran out"},
+                                 "dry_run": False}
+            detail = f"fix brief {row.get('case_id')}: the post was in the DM ({found['ts']}): marked sent"
+        elif found.get("ok"):
+            to, extra = "draft", {"last_send_error": (
+                "the send lease ran out and no post was found in the DM; not sent, safe to send again")}
+            detail = f"fix brief {row.get('case_id')}: no post in the DM: back to draft"
+        else:
+            to, extra = "needs_check", {"last_send_error": (
+                "the send lease ran out and the DM could not be read: check the DM before anything else "
+                f"({found.get('error')})")[:300]}
+            detail = f"fix brief {row.get('case_id')}: DM unreadable ({found.get('error')}): needs a person"
+        res = await db[qa_router.FIX_BRIEFS].update_one(match, {
+            "$set": {"state": to, "state_at": now, "send_lease": None, **extra},
+            "$push": {"history": {"state": to, "at": now, "by": by}}})
+        if res.modified_count == 1:
+            out.append({"ticket_key": row["ticket_key"], "to": to, "detail": detail, "kind": "fix_brief",
+                        "brief_id": row["_id"]})
     return out
 
 

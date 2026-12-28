@@ -36,6 +36,21 @@ def _repo_root() -> str:
     return os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 
+def _read_dm() -> dict:
+    """One read-only read of Swarm's DM (the ⏳ marker gate). A failed read is
+    returned as such: the gate is then UNCHECKED and nothing is sendable."""
+    from ...app.config import settings
+    from ...app.services import swarm_autosend
+
+    channel = settings.swarm_slack_channel
+    if not channel:
+        return {"ok": False, "error": "SWARM_SLACK_CHANNEL is not set"}
+    try:
+        return swarm_autosend.read_dm(channel, cwd=_repo_root(), runner=swarm_autosend.run_headless)
+    except Exception as e:  # noqa: BLE001 — said as an unread DM, never a pass
+        return {"ok": False, "error": f"{type(e).__name__}: {e}"[:200]}
+
+
 def swarm_fix_brief_cmd(
     ticket_key: Annotated[str, typer.Argument(help="Ticket key, e.g. SK-3415")],
     run_id: Annotated[Optional[int], typer.Option("--run", help="A UAT run id; default: the newest failures.")] = None,
@@ -79,7 +94,9 @@ def swarm_fix_brief_cmd(
         if send or dry_run_send:
             from ...app.services import swarm_fix_send
 
-            preps = [await swarm_fix_send.prepare(db, b, row_id=s["id"], same_ticket=same_ticket)
+            slack_read = await asyncio.to_thread(_read_dm)
+            preps = [await swarm_fix_send.prepare(db, b, row_id=s["id"], same_ticket=same_ticket,
+                                                  slack_read=slack_read)
                      for b, s in zip(built, saved)]
         sent = None
         if send and len(preps) == 1:

@@ -414,15 +414,51 @@ def _slot_start(h: dict) -> datetime:
     return _utc(at or h["state_at"])
 
 
+FIX_BRIEFS = "swarm_fix_briefs"  # swarm_fix_brief.COLLECTION (c5); named here to keep imports one-way
+FIX_BRIEF_WORDS = {"sending": "fix brief being sent", "needs_check": "fix brief send not confirmed, needs a check",
+                   "sent": "fix brief sent, awaiting Swarm's PR"}
+
+
+async def _fix_brief_hold(db: AsyncIOMotorDatabase, now: datetime, windows: dict[str, float], *,
+                          except_key: str | None, except_brief: str | None):
+    """The c5 fix brief holding Swarm's slot longest, as ``(until, since, row)``,
+    or None. A fix brief is a send to the same one Swarm, so it holds the slot
+    under the same windows as a handoff in that state: ``sending`` for its
+    lease, ``needs_check`` like an unapproved handoff, ``sent`` until Swarm
+    replies (the reply tracker moves it on) or the result wait runs out. A
+    ``draft`` was never approved and never holds it."""
+    query: dict[str, Any] = {"state": {"$in": list(FIX_BRIEF_WORDS)},
+                             "state_at": {"$gte": now - timedelta(hours=max(windows.values()))}}
+    if except_key:
+        query["ticket_key"] = {"$ne": except_key.upper()}
+    best = None
+    async for row in db[FIX_BRIEFS].find(query):
+        if except_brief is not None and row["_id"] == except_brief:
+            continue
+        since = _utc(row["state_at"])
+        until = since + timedelta(hours=windows[row["state"]])
+        if row["state"] == "sending":
+            exp = (row.get("send_lease") or {}).get("expires_at")
+            until = _utc(exp) if exp is not None else until
+        if until <= now:
+            continue
+        if best is None or until > best[0]:
+            best = (until, since, row)
+    return best
+
+
 async def swarm_busy(db: AsyncIOMotorDatabase, *, except_key: str | None = None,
-                     own_built_at: datetime | None = None) -> dict | None:
+                     own_built_at: datetime | None = None, except_brief: str | None = None) -> dict | None:
     """The other ticket holding Swarm's one slot under `slot_windows`, or None.
 
     ``own_built_at``: when the asking ticket's own unsent handoff was built (the
     Send button and auto-send pass it). Another unsent handoff built later does
     not hold the slot against it: the earlier one wins, so two unsent handoffs
     never block each other. A pending handoff the annotation guard blocks can
-    never be sent, so like ``blocked`` it holds nothing."""
+    never be sent, so like ``blocked`` it holds nothing.
+
+    c5 fix briefs (``swarm_fix_briefs``) in flight hold the slot too
+    (`_fix_brief_hold`); ``except_brief`` is the asking brief's own row id."""
     from .swarm_handoff import annotation_block_reason
 
     now = utcnow()
@@ -443,13 +479,20 @@ async def swarm_busy(db: AsyncIOMotorDatabase, *, except_key: str | None = None,
             continue
         if best is None or until > best[0]:
             best = (until, since, doc)
+    brief = await _fix_brief_hold(db, now, windows, except_key=except_key, except_brief=except_brief)
+    if brief is not None and (best is None or brief[0] > best[0]):
+        until, since, row = brief
+        return {"ticket_key": row["ticket_key"], "state": row["state"], "until": until, "kind": "fix_brief",
+                "brief_id": row["_id"],
+                "state_words": f"{FIX_BRIEF_WORDS[row['state']]} ({row.get('case_id')}) since "
+                               f"{since:%Y-%m-%d %H:%M} UTC; holds the slot until {until:%Y-%m-%d %H:%M} UTC"}
     if best is None:
         return None
     until, since, doc = best
     state = doc["handoff"]["state"]
     words = {"pending_approval": "awaiting Ram's approval", "sending": "being sent",
              "needs_check": "send not confirmed, needs a check", "sent": "sent, awaiting results"}[state]
-    return {"ticket_key": doc["ticket_key"], "state": state, "until": until,
+    return {"ticket_key": doc["ticket_key"], "state": state, "until": until, "kind": "handoff",
             "state_words": f"{words} since {since:%Y-%m-%d %H:%M} UTC; holds the slot until {until:%Y-%m-%d %H:%M} UTC"}
 
 

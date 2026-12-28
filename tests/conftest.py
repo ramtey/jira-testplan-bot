@@ -519,3 +519,23 @@ def no_auto_rebuild_unless_asked(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(settings, "uat_auto_rebuild_enabled", False)
     # Retest on re-entry (p3) reads runs and Jira the same way.
     monkeypatch.setattr(settings, "uat_retest_reentry_enabled", False)
+
+
+@pytest.fixture(autouse=True)
+def no_real_swarm_fix_pr_guard(monkeypatch: pytest.MonkeyPatch):
+    """The c5 PR guard reads GitHub and raises a decision card in Ram's DM
+    (notify-decision.sh). No test may reach either: both fail the test
+    loudly (``pytest.fail`` is not swallowed by the guard's own error
+    handling). Tests of the guard pass their own fakes."""
+    from src.app.config import settings
+    from src.app.services import swarm_fix_followup
+
+    async def _no_github(url):
+        pytest.fail(f"a test reached the real fix-PR read ({url}); pass read_pr= or patch read_fix_pr")
+
+    def _no_notify(args):
+        pytest.fail("a test reached the real decision-card notifier; pass notify= or patch notify_decision")
+
+    monkeypatch.setattr(swarm_fix_followup, "read_fix_pr", _no_github)
+    monkeypatch.setattr(swarm_fix_followup, "notify_decision", _no_notify)
+    monkeypatch.setattr(settings, "swarm_fix_pr_alert_script", "")

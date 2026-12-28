@@ -471,8 +471,9 @@ async def sweep(db, *, cwd: str, runner=run_headless, dry_run: bool = False) -> 
     lines: list[str] = []
 
     # 1. Sends whose lease ran out: settled from a DM read, never re-sent.
-    async def find(ticket_key, since):
-        return await asyncio.to_thread(swarm_autosend.find_post, channel, ticket_key, since, cwd=cwd, runner=runner)
+    async def find(ticket_key, since, what="a Swarm handoff"):
+        return await asyncio.to_thread(swarm_autosend.find_post, channel, ticket_key, since, cwd=cwd, runner=runner,
+                                       what=what)
     if not dry_run:
         try:
             for s in await swarm_handoff.settle_expired_sends(db, find_post=find):
