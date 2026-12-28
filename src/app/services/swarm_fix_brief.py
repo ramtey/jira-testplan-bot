@@ -113,7 +113,8 @@ def constraints() -> dict:
 
 
 def ask_text(key: str, case_id: str) -> str:
-    branch = f"swarm-fix/{key.lower()}-{case_id.replace(':', '-').replace('_', '-')}"
+    # The key stays upper-case: "sk-3488-happy-path-1" reads as an sk- API token to the PII scan.
+    branch = f"swarm-fix/{key.upper()}-{case_id.replace(':', '-')}"
     return (f"Open a DRAFT fix PR only, on a new branch {branch} from target.base_sha, for a dev to review. "
             "Never merge it, never mark it ready, never push to the default branch, and never touch Jira. "
             f"Diff budget: at most {MAX_FILES} changed files and {MAX_LOC} changed lines (additions + deletions); "

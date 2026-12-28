@@ -67,7 +67,7 @@ async def test_the_packet_carries_run_id_target_base_sha_repro_cmd_and_constrain
                                 "forbidden_paths": list(swarm_fix_brief.FORBIDDEN_PATHS)}
     assert j["redaction"] == {"account_labels_only": True, "pii_hits": 0, "secret_hits": 0, "internal_notes": 0}
     ask = j["ask"]
-    for must in ("DRAFT fix PR only", "swarm-fix/sk-1-happy-path-0", "target.base_sha", "Never merge",
+    for must in ("DRAFT fix PR only", "swarm-fix/SK-1-happy_path-0", "target.base_sha", "Never merge",
                  "never touch Jira", "at most 5 changed files and 150 changed lines", "repro_cmd",
                  "local unit tests and lint", "pass/fail result", "One attempt for this failing run"):
         assert must in ask, must
@@ -92,6 +92,15 @@ def test_base_sha_prefers_the_tested_build_then_the_own_merge_commit():
     assert t["base_sha"] == "bbb2222" and t["base_sha_source"] == "merge commit of own PR #9"
     t = swarm_fix_brief._target(None, [], [])
     assert t["repo"] is None and t["base_sha"] is None and "not recorded" in t["base_sha_source"]
+
+
+@pytest.mark.parametrize("key, case", [("SK-3488", "happy_path:1"), ("SK-12345", "edge_cases:12"),
+                                       ("AP-77", "regression_checklist:3")])
+def test_the_ask_itself_never_trips_the_pii_scan(key, case):
+    # SK-3488 dry run 2026-12-28: "swarm-fix/sk-3488-happy-path-1" read as an sk- token (3 hits, send held).
+    ask = swarm_fix_brief.ask_text(key, case)
+    assert swarm_handoff.pii_scan({"ask": ask}, ask) == []
+    assert f"swarm-fix/{key}-" in ask
 
 
 @pytest.mark.parametrize("path, cmd", [
