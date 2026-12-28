@@ -30,6 +30,7 @@ from pymongo import MongoClient
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.app.config import settings  # noqa: E402
+from src.app.jira_auth import require_authenticated_sync  # noqa: E402
 from src.app.db.mongo import _resolve_db_name, _resolve_mongo_uri, _uses_tls  # noqa: E402
 
 PLAN_RUN_TYPES = ["test_plan", "test_plan_multi"]
@@ -48,6 +49,9 @@ def _jql_keys(client: httpx.Client, jql: str) -> list[str]:
         if token:
             body["nextPageToken"] = token
         r = client.post("/rest/api/3/search/jql", json=body)
+        # A refused token gets 200 + no issues from Jira, which would publish
+        # zeros to the impact dashboard as if nothing happened that week.
+        require_authenticated_sync(client, r)
         r.raise_for_status()
         data = r.json()
         keys.update(i["key"] for i in data.get("issues", []))

@@ -348,12 +348,21 @@ async def test_an_unreadable_queue_is_reported_not_swallowed():
     async def _boom(_self, project_key, status_name):
         raise JiraAuthError("token expired", status_code=401)
 
-    with patch.object(queue_watcher.JiraClient, "search_project_issues", _boom):
+    alerted = []
+
+    async def _alert():
+        alerted.append(True)
+
+    with patch.object(queue_watcher.JiraClient, "search_project_issues", _boom), \
+            patch.object(queue_watcher, "_alert_jira_refused", _alert):
         result = await queue_watcher.sweep_once(projects=["SK"])
 
     assert result.queue_error is not None
     assert "token expired" in result.queue_error
     assert result.outcomes == []
+    # A refused token runs the token check now, so the desktop alert says
+    # "token expired" within this sweep, not at the next six-hourly slot.
+    assert alerted == [True]
 
 
 @pytest.mark.asyncio

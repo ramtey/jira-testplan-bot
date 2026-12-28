@@ -428,18 +428,26 @@ async def sweep_once(
     result = SweepResult()
 
     jira = JiraClient()
+    jira_refused = False
     queue: list[str] = list(keys or [])
     for project_key in ([] if keys else projects):
         try:
             queue.extend(await _find_queue(project_key, status_name, jira=jira))
-        except (JiraAuthError, JiraConnectionError) as e:
+        except JiraAuthError as e:
             # Can't read the board — say so rather than reporting an empty
             # queue as "nothing to do".
+            result.queue_error = f"{type(e).__name__}: {e}"
+            logger.error("watcher: could not read %s queue: %s", project_key, e)
+            jira_refused = True
+        except JiraConnectionError as e:
             result.queue_error = f"{type(e).__name__}: {e}"
             logger.error("watcher: could not read %s queue: %s", project_key, e)
         except Exception as e:
             result.queue_error = f"{type(e).__name__}: {e}"
             logger.exception("watcher: unexpected error reading %s queue", project_key)
+
+    if jira_refused:
+        await _alert_jira_refused()
 
     queue = list(dict.fromkeys(key.upper() for key in queue))
     result.scanned = len(queue)
@@ -1456,6 +1464,20 @@ async def check_tokens_if_due(*, force: bool = False) -> list:
     return await check_tokens_once()
 
 
+async def _alert_jira_refused() -> None:
+    """The sweep was refused by Jira: run the token check now, not at the
+    next six-hourly slot, so the desktop alert says "token expired" within
+    one sweep. Once per outage — the check records Jira as broken, and a
+    Jira already recorded broken is not re-checked from here every sweep.
+    Never raises."""
+    try:
+        if (_read_token_state().get("health") or {}).get("Jira") is False:
+            return
+        await check_tokens_if_due(force=True)
+    except Exception:
+        logger.exception("watcher: token check after a Jira refusal raised")
+
+
 def _is_token_problem(status) -> bool:
     """Is this a fact about the token, or a fact about the network?
 
@@ -1527,11 +1549,21 @@ async def check_tokens_once() -> list:
 
     if problems:
         names = ", ".join(st.service_name for st in problems)
-        notify(
-            "Test Plan Bot: token problem",
-            f"{names} not usable. Plans are being generated without it. "
-            f"{problems[0].error_message or ''}".strip(),
-        )
+        jira = next((st for st in problems if st.service_name == "Jira"), None)
+        if jira is not None:
+            # Without Jira nothing is generated at all; "plans are being
+            # generated without it" would be false, and "Jira down" wrong too.
+            notify(
+                "Test Plan Bot: Jira token problem",
+                f"{jira.error_message or 'Jira token not usable.'} "
+                "The watcher reads no tickets until it is fixed.",
+            )
+        else:
+            notify(
+                "Test Plan Bot: token problem",
+                f"{names} not usable. Plans are being generated without it. "
+                f"{problems[0].error_message or ''}".strip(),
+            )
     elif statuses and not unreachable:
         logger.info("watcher: all %d tokens healthy", len(statuses))
         if previous and not all(previous.get(st.service_name, True) for st in statuses):

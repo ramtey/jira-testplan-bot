@@ -78,6 +78,8 @@ class JiraReader:
                     body["nextPageToken"] = token
                 r = await client.post(f"{self.base}/rest/api/3/search/jql", headers=self._headers(), json=body)
                 r.raise_for_status()
+                # An anonymous answer is 200 with no issues: "0 escaped bugs".
+                await self.jira._ensure_authenticated(r)
                 data = r.json()
                 out += data.get("issues") or []
                 token = data.get("nextPageToken")

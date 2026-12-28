@@ -80,6 +80,30 @@ def block_real_database(request: pytest.FixtureRequest, monkeypatch: pytest.Monk
     monkeypatch.setattr(db_mongo, "_client", None)
 
 
+@pytest.fixture(autouse=True)
+def jira_token_already_confirmed(monkeypatch: pytest.MonkeyPatch):
+    """Start every test with the Jira token vouched for.
+
+    ``JiraClient._ensure_authenticated`` asks /myself when a search answer
+    lacks Jira's ``x-aaccountid`` header (an anonymous answer, 2026-12-28).
+    Hand-built stubs do not carry that header, and a confirm call would hit
+    whatever the stub serves. Tests of the guard itself undo this with
+    ``monkeypatch.setattr(jira_auth, "auth_recently_confirmed", lambda: False)``.
+    """
+    from src.app import jira_auth
+    from src.app.config import settings
+
+    monkeypatch.setattr(jira_auth, "auth_recently_confirmed", lambda: True)
+    # CI has no .env. JiraClient refuses to send a request with no
+    # credentials (it would run anonymously), so stubbed tests get
+    # placeholders; the .invalid host can never resolve to a real Jira.
+    for name, value in (("jira_url", "https://jira.example.invalid"),
+                        ("jira_username", "qa-bot@example.invalid"),
+                        ("jira_api_token", "placeholder-not-a-token")):
+        if not getattr(settings, name, None):
+            monkeypatch.setattr(settings, name, value)
+
+
 class RealJiraAttachmentAccess(RuntimeError):
     """Raised when a test reaches a real Jira attachment endpoint."""
 
@@ -142,6 +166,10 @@ def isolated_no_pr_alert_state(monkeypatch: pytest.MonkeyPatch, tmp_path):
     from src.app.services import queue_watcher
 
     monkeypatch.setattr(queue_watcher, "NO_PR_ALERT_STATE_PATH", tmp_path / "no-pr-alerts.json")
+    # Same for the token-health state: the live watcher reads it to decide
+    # "working again" banners and whether a Jira refusal re-checks tokens, and
+    # tests used to leave fake Jira/Claude failures in the real file.
+    monkeypatch.setattr(queue_watcher, "TOKEN_STATE_PATH", tmp_path / "token-health.json")
 
 
 @pytest.fixture(autouse=True)

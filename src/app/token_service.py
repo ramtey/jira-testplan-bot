@@ -24,6 +24,7 @@ from pathlib import Path
 
 import httpx
 
+from . import jira_auth
 from .config import settings
 from .model_capabilities import TOKEN_VALIDATION_MODEL
 
@@ -321,8 +322,8 @@ class TokenHealthService:
                 is_valid=False,
                 is_required=True,
                 error_type=TokenErrorType.MISSING,
-                error_message="Jira credentials not configured. Please set JIRA_URL, JIRA_USERNAME, and JIRA_API_TOKEN in .env",
-                help_url="https://support.atlassian.com/atlassian-account/docs/manage-api-tokens-for-your-atlassian-account/",
+                error_message=jira_auth.JIRA_MISSING_MESSAGE,
+                help_url=jira_auth.JIRA_TOKEN_HELP_URL,
                 last_checked=last_checked,
             )
 
@@ -341,8 +342,43 @@ class TokenHealthService:
                     },
                 )
 
+                # Status first, body second: a 401 from Atlassian's edge can
+                # have an empty body, and .json() on it used to fall into the
+                # catch-all and report an expired token as "service
+                # unavailable" (2026-12-28), which the watcher never alerts on.
+                if response.status_code in (401, 403):
+                    code = response.status_code
+                    kind = jira_auth.auth_failure_kind(code, response)
+                    return TokenStatus(
+                        service_name=service_name,
+                        is_valid=False,
+                        is_required=True,
+                        error_type=TokenErrorType(kind),
+                        error_message=jira_auth.auth_failure_message(code),
+                        help_url=jira_auth.JIRA_TOKEN_HELP_URL,
+                        last_checked=last_checked,
+                        details={
+                            "status_code": code,
+                            "error": "; ".join(jira_auth.safe_error_messages(response))[:200],
+                        },
+                    )
                 if response.status_code == 200:
-                    user_data = response.json()
+                    try:
+                        user_data = response.json()
+                    except ValueError:
+                        user_data = None
+                    if not isinstance(user_data, dict):
+                        # A 200 that is not a user record (a login page from a
+                        # proxy, an empty body) proves nothing about the token.
+                        return TokenStatus(
+                            service_name=service_name,
+                            is_valid=False,
+                            is_required=True,
+                            error_type=TokenErrorType.SERVICE_UNAVAILABLE,
+                            error_message="Jira /myself answered 200 without a user record; could not confirm the token.",
+                            last_checked=last_checked,
+                            details={"status_code": 200},
+                        )
                     return TokenStatus(
                         service_name=service_name,
                         is_valid=True,
@@ -354,53 +390,15 @@ class TokenHealthService:
                             "user_name": user_data.get("displayName"),
                         },
                     )
-                elif response.status_code == 401:
-                    error_data = response.json() if response.text else {}
-                    error_msg = error_data.get("errorMessages", [""])[0] if error_data.get("errorMessages") else ""
-
-                    # Try to detect if token is expired vs invalid
-                    if "expired" in error_msg.lower():
-                        return TokenStatus(
-                            service_name=service_name,
-                            is_valid=False,
-                            is_required=True,
-                            error_type=TokenErrorType.EXPIRED,
-                            error_message="Jira API token has expired. Please generate a new token.",
-                            help_url="https://support.atlassian.com/atlassian-account/docs/manage-api-tokens-for-your-atlassian-account/",
-                            last_checked=last_checked,
-                        )
-                    else:
-                        return TokenStatus(
-                            service_name=service_name,
-                            is_valid=False,
-                            is_required=True,
-                            error_type=TokenErrorType.INVALID,
-                            error_message="Jira authentication failed. Check your email and API token.",
-                            help_url="https://support.atlassian.com/atlassian-account/docs/manage-api-tokens-for-your-atlassian-account/",
-                            last_checked=last_checked,
-                            details={"status_code": 401, "error": error_msg},
-                        )
-                elif response.status_code == 403:
-                    return TokenStatus(
-                        service_name=service_name,
-                        is_valid=False,
-                        is_required=True,
-                        error_type=TokenErrorType.INSUFFICIENT_PERMISSIONS,
-                        error_message="Jira API token lacks required permissions.",
-                        help_url="https://support.atlassian.com/atlassian-account/docs/manage-api-tokens-for-your-atlassian-account/",
-                        last_checked=last_checked,
-                        details={"status_code": 403},
-                    )
-                else:
-                    return TokenStatus(
-                        service_name=service_name,
-                        is_valid=False,
-                        is_required=True,
-                        error_type=TokenErrorType.SERVICE_UNAVAILABLE,
-                        error_message=f"Jira API returned unexpected status: {response.status_code}",
-                        last_checked=last_checked,
-                        details={"status_code": response.status_code},
-                    )
+                return TokenStatus(
+                    service_name=service_name,
+                    is_valid=False,
+                    is_required=True,
+                    error_type=TokenErrorType.SERVICE_UNAVAILABLE,
+                    error_message=f"Jira API returned unexpected status: {response.status_code}",
+                    last_checked=last_checked,
+                    details={"status_code": response.status_code},
+                )
 
         except httpx.ConnectError as e:
             return TokenStatus(

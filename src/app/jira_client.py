@@ -12,6 +12,7 @@ import httpx
 
 from src.app.http_retry import retrying_client
 
+from . import jira_auth
 from .adf_parser import extract_text_from_adf
 from .attachment_types import attachment_icon, has_inline_preview
 from .config import settings
@@ -1889,21 +1890,8 @@ def _extract_bounce_history(
     return events
 
 
-class JiraAuthError(Exception):
-    """Raised when Jira returns 401 or 403."""
-
-    def __init__(self, message: str, status_code: int, error_type: str = "invalid") -> None:
-        """
-        Initialize JiraAuthError.
-
-        Args:
-            message: Error message
-            status_code: HTTP status code (401 or 403)
-            error_type: Type of error - "invalid", "expired", "insufficient_permissions"
-        """
-        super().__init__(message)
-        self.status_code = status_code
-        self.error_type = error_type
+# Defined beside the shared auth helpers so scripts can raise it too.
+JiraAuthError = jira_auth.JiraAuthError
 
 
 class JiraNotFoundError(Exception):
@@ -1971,31 +1959,77 @@ class JiraClient:
         Returns:
             Tuple of (error_message, error_type)
         """
-        error_msg = ""
-        try:
-            error_data = response.json()
-            if error_data.get("errorMessages"):
-                error_msg = error_data["errorMessages"][0]
-        except Exception:
-            pass
-
-        # Detect if token is expired vs invalid
-        if "expired" in error_msg.lower():
-            return (
-                "Jira API token has expired. Please generate a new token at https://id.atlassian.com/manage-profile/security/api-tokens",
-                "expired"
-            )
-        else:
-            return (
-                "Jira authentication failed. Your API token or email may be invalid. Check JIRA_USERNAME and JIRA_API_TOKEN in .env",
-                "invalid"
-            )
+        kind = jira_auth.auth_failure_kind(401, response)
+        return jira_auth.JIRA_401_MESSAGE, kind
 
     def _headers(self) -> dict[str, str]:
+        # No credentials means every call runs as an anonymous user, and an
+        # anonymous JQL search answers 200 with no issues: an empty queue,
+        # not an error. Refuse before any request is made.
+        if not jira_auth.credentials_configured(self.base_url, self.email, self.token):
+            raise JiraAuthError(jira_auth.JIRA_MISSING_MESSAGE, status_code=401,
+                                error_type="missing")
         return {
             "Accept": "application/json",
             "Authorization": f"Basic {self._auth_header}",
         }
+
+    async def _ensure_authenticated(self, response: httpx.Response) -> None:
+        """Raise JiraAuthError when a search was answered to nobody.
+
+        Jira Cloud does not 401 a bad Basic login on /search/jql or
+        /project/search: it runs them anonymously and returns 200 with no
+        issues (2026-12-28, expired JIRA_API_TOKEN: /myself 401, every sweep
+        "0 tickets"). Call this on every list-returning search before its
+        result is trusted.
+
+        Cost: nothing on the normal path. An authenticated answer carries
+        ``x-aaccountid``; only an answer without it pays one /myself, and a
+        good /myself is trusted for ``jira_auth.AUTH_CONFIRM_TTL_S`` so a proxy that
+        strips the header costs one call per few minutes, not one per search.
+        """
+        code = response.status_code
+        if code in (401, 403):
+            raise JiraAuthError(
+                jira_auth.auth_failure_message(code), status_code=code,
+                error_type=jira_auth.auth_failure_kind(code, response))
+        # A 404 is checked too: an anonymous caller cannot see a private
+        # issue, so a refused token also reads as "issue not found".
+        if code >= 300 and code != 404:
+            return
+        if jira_auth.looks_authenticated(response):
+            jira_auth.mark_auth_confirmed()
+            return
+        if jira_auth.login_failed_header(response):
+            raise JiraAuthError(jira_auth.JIRA_ANONYMOUS_MESSAGE, status_code=401,
+                                error_type="invalid")
+        if jira_auth.auth_recently_confirmed():
+            return
+        await self._confirm_auth_via_myself()
+
+    async def _confirm_auth_via_myself(self) -> None:
+        """One /myself read; raises JiraAuthError if Jira refuses the token.
+
+        A network failure or 5xx here says nothing about the token, so it is
+        logged and the search result stands.
+        """
+        try:
+            async with retrying_client(timeout=10) as client:
+                r = await client.get(f"{self.base_url}/rest/api/3/myself",
+                                     headers=self._headers())
+        except (httpx.ConnectError, httpx.TimeoutException) as exc:
+            logger.warning("Jira auth confirm via /myself failed to connect: %s", exc)
+            return
+        if r.status_code in (401, 403):
+            jira_auth.clear_auth_confirmed()
+            message = (jira_auth.JIRA_ANONYMOUS_MESSAGE if r.status_code == 401
+                       else jira_auth.JIRA_403_MESSAGE)
+            raise JiraAuthError(message, status_code=r.status_code,
+                                error_type=jira_auth.auth_failure_kind(r.status_code, r))
+        if r.status_code == 200:
+            jira_auth.mark_auth_confirmed()
+        else:
+            logger.warning("Jira auth confirm via /myself returned %d", r.status_code)
 
     async def search_open_bug_candidates(self, ticket_key: str, phrases: list[str]) -> list[dict]:
         if not re.fullmatch(r"[A-Z][A-Z0-9_]*-\d+", ticket_key):
@@ -2014,6 +2048,7 @@ class JiraClient:
                 f"{self.base_url}/rest/api/3/search/jql", headers=self._headers(),
                 json={"jql": jql, "fields": ["summary"], "maxResults": 20})
             response.raise_for_status()
+            await self._ensure_authenticated(response)
         return [{"key": issue["key"], "summary": issue["fields"]["summary"]}
                 for issue in response.json()["issues"] if issue["key"].rsplit("-", 1)[0] in project_keys]
 
@@ -2890,6 +2925,7 @@ class JiraClient:
                 },
             )
             r.raise_for_status()
+            await self._ensure_authenticated(r)
             issues = (r.json() or {}).get("issues") or []
         out: list[dict] = []
         for i in issues:
@@ -2930,6 +2966,7 @@ class JiraClient:
         except (httpx.ConnectError, httpx.TimeoutException) as exc:
             raise JiraConnectionError(f"Failed to reach Jira: {exc}") from exc
         if r.status_code == 404:
+            await self._ensure_authenticated(r)
             raise JiraNotFoundError(f"Issue not found: {issue_key}")
         if r.status_code == 401:
             error_message, error_type = self._parse_auth_error(r)
@@ -2952,6 +2989,7 @@ class JiraClient:
         except (httpx.ConnectError, httpx.TimeoutException) as exc:
             raise JiraConnectionError(f"Failed to reach Jira: {exc}") from exc
         if r.status_code == 404:
+            await self._ensure_authenticated(r)
             raise JiraNotFoundError(f"Issue not found: {issue_key}")
         if r.status_code == 401:
             error_message, error_type = self._parse_auth_error(r)
@@ -2985,6 +3023,7 @@ class JiraClient:
         except (httpx.ConnectError, httpx.TimeoutException) as exc:
             raise JiraConnectionError(f"Failed to reach Jira: {exc}") from exc
         if r.status_code == 404:
+            await self._ensure_authenticated(r)
             raise JiraNotFoundError(f"Issue not found: {issue_key}")
         if r.status_code == 401:
             error_message, error_type = self._parse_auth_error(r)
@@ -3168,6 +3207,7 @@ class JiraClient:
                 error_type="insufficient_permissions",
             )
         r.raise_for_status()
+        await self._ensure_authenticated(r)
 
         data = r.json()
         issues = data.get("issues") or []
@@ -3218,6 +3258,7 @@ class JiraClient:
                 error_type="insufficient_permissions",
             )
         r.raise_for_status()
+        await self._ensure_authenticated(r)
 
         values = r.json().get("values") or []
         projects: list[dict] = []
@@ -3275,6 +3316,7 @@ class JiraClient:
                             error_type="insufficient_permissions",
                         )
                     r.raise_for_status()
+                    await self._ensure_authenticated(r)
                     data = r.json() or {}
                     issues = data.get("issues") or []
                     for issue in issues:
@@ -3315,6 +3357,7 @@ class JiraClient:
             raise JiraConnectionError(f"Failed to reach Jira: {exc}") from exc
 
         if r.status_code == 404:
+            await self._ensure_authenticated(r)
             raise JiraNotFoundError(f"Project not found: {project_key}")
         if r.status_code == 401:
             error_message, error_type = self._parse_auth_error(r)
@@ -3615,6 +3658,7 @@ class JiraClient:
                 error_type="insufficient_permissions",
             )
         r.raise_for_status()
+        await self._ensure_authenticated(r)
 
         # Sprint mode is best-effort: a failed read means no muting, which
         # renders everything normally.
@@ -3724,6 +3768,7 @@ class JiraClient:
                 error_type="insufficient_permissions",
             )
         r.raise_for_status()
+        await self._ensure_authenticated(r)
         return [i.get("key", "") for i in (r.json().get("issues") or []) if i.get("key")]
 
     async def left_status_recently(
@@ -3763,6 +3808,7 @@ class JiraClient:
                 error_type="insufficient_permissions",
             )
         r.raise_for_status()
+        await self._ensure_authenticated(r)
         return any(i.get("key") for i in (r.json().get("issues") or []))
 
     async def _fetch_issue_base_data(self, issue_key: str) -> tuple[dict, str]:
@@ -3785,6 +3831,7 @@ class JiraClient:
             raise JiraConnectionError(f"Failed to reach Jira: {exc}") from exc
 
         if r.status_code == 404:
+            await self._ensure_authenticated(r)
             raise JiraNotFoundError(f"Issue not found: {issue_key}")
         if r.status_code == 401:
             error_message, error_type = self._parse_auth_error(r)
@@ -4161,6 +4208,7 @@ class JiraClient:
             raise JiraConnectionError(f"Failed to reach Jira: {exc}") from exc
 
         if r.status_code == 404:
+            await self._ensure_authenticated(r)
             raise JiraNotFoundError(f"Issue not found: {issue_key}")
         if r.status_code == 401:
             error_message, error_type = self._parse_auth_error(r)
@@ -4426,6 +4474,7 @@ class JiraClient:
             raise JiraConnectionError(f"Failed to reach Jira: {exc}") from exc
 
         if r.status_code == 404:
+            await self._ensure_authenticated(r)
             raise JiraNotFoundError(f"Issue not found: {issue_key}")
         if r.status_code == 401:
             error_message, error_type = self._parse_auth_error(r)
@@ -4567,6 +4616,7 @@ class JiraClient:
             raise JiraConnectionError(f"Failed to reach Jira: {exc}") from exc
 
         if r.status_code == 404:
+            await self._ensure_authenticated(r)
             raise JiraNotFoundError(f"Issue not found: {issue_key}")
         if r.status_code == 401:
             error_message, error_type = self._parse_auth_error(r)
@@ -4617,6 +4667,7 @@ class JiraClient:
             raise JiraConnectionError(f"Failed to reach Jira: {exc}") from exc
 
         if r.status_code == 404:
+            await self._ensure_authenticated(r)
             raise JiraNotFoundError(f"Issue not found: {issue_key}")
         if r.status_code == 401:
             error_message, error_type = self._parse_auth_error(r)
@@ -4663,6 +4714,7 @@ class JiraClient:
             raise JiraConnectionError(f"Failed to reach Jira: {exc}") from exc
 
         if r.status_code == 404:
+            await self._ensure_authenticated(r)
             raise JiraNotFoundError(f"Issue not found: {issue_key}")
         if r.status_code == 401:
             error_message, error_type = self._parse_auth_error(r)
@@ -4700,6 +4752,7 @@ class JiraClient:
             raise JiraConnectionError(f"Failed to reach Jira: {exc}") from exc
 
         if r.status_code == 404:
+            await self._ensure_authenticated(r)
             raise JiraNotFoundError(f"Issue not found: {issue_key}")
         if r.status_code == 401:
             error_message, error_type = self._parse_auth_error(r)
@@ -4756,6 +4809,7 @@ class JiraClient:
             raise JiraConnectionError(f"Failed to reach Jira: {exc}") from exc
 
         if r.status_code == 404:
+            await self._ensure_authenticated(r)
             raise JiraNotFoundError(f"Comment not found: {comment_id} on issue {issue_key}")
         if r.status_code == 401:
             error_message, error_type = self._parse_auth_error(r)
@@ -4790,6 +4844,7 @@ class JiraClient:
         except (httpx.ConnectError, httpx.TimeoutException) as exc:
             raise JiraConnectionError(f"Failed to reach Jira: {exc}") from exc
         if r.status_code == 404:
+            await self._ensure_authenticated(r)
             raise JiraNotFoundError(f"Issue not found: {issue_key}")
         r.raise_for_status()
         latest = None
@@ -4818,6 +4873,7 @@ class JiraClient:
         except (httpx.ConnectError, httpx.TimeoutException) as exc:
             raise JiraConnectionError(f"Failed to reach Jira: {exc}") from exc
         if r.status_code == 404:
+            await self._ensure_authenticated(r)
             raise JiraNotFoundError(f"Issue not found: {issue_key}")
         r.raise_for_status()
         data = r.json()
@@ -4856,6 +4912,7 @@ class JiraClient:
         except (httpx.ConnectError, httpx.TimeoutException) as exc:
             raise JiraConnectionError(f"Failed to reach Jira: {exc}") from exc
         if r.status_code == 404:
+            await self._ensure_authenticated(r)
             raise JiraNotFoundError(f"Issue not found: {issue_key}")
         if r.status_code == 401:
             error_message, error_type = self._parse_auth_error(r)
@@ -4923,6 +4980,7 @@ class JiraClient:
         except (httpx.ConnectError, httpx.TimeoutException) as exc:
             raise JiraConnectionError(f"Failed to reach Jira: {exc}") from exc
         if r.status_code == 404:
+            await self._ensure_authenticated(r)
             raise JiraNotFoundError(f"Issue not found: {issue_key}")
         r.raise_for_status()
         return (r.json().get("fields") or {}).get("attachment") or []
@@ -4936,6 +4994,7 @@ class JiraClient:
         except (httpx.ConnectError, httpx.TimeoutException) as exc:
             raise JiraConnectionError(f"Failed to reach Jira: {exc}") from exc
         if r.status_code == 404:
+            await self._ensure_authenticated(r)
             return
         r.raise_for_status()
 
@@ -4948,6 +5007,7 @@ class JiraClient:
         except (httpx.ConnectError, httpx.TimeoutException) as exc:
             raise JiraConnectionError(f"Failed to reach Jira: {exc}") from exc
         if r.status_code == 404:
+            await self._ensure_authenticated(r)
             raise JiraNotFoundError(f"Attachment not found: {attachment_id}")
         r.raise_for_status()
         return r.content.decode("utf-8")
@@ -4986,6 +5046,7 @@ class JiraClient:
             raise JiraConnectionError(f"Failed to reach Jira: {exc}") from exc
 
         if r.status_code == 404:
+            await self._ensure_authenticated(r)
             return
         if r.status_code == 401:
             error_message, error_type = self._parse_auth_error(r)
@@ -5040,6 +5101,7 @@ class JiraClient:
             raise JiraConnectionError(f"Failed to reach Jira: {exc}") from exc
 
         if r.status_code == 404:
+            await self._ensure_authenticated(r)
             raise JiraNotFoundError(f"Issue not found: {issue_key}")
         if r.status_code == 401:
             error_message, error_type = self._parse_auth_error(r)
@@ -5093,6 +5155,7 @@ class JiraClient:
             raise JiraConnectionError(f"Failed to reach Jira: {exc}") from exc
 
         if r.status_code == 404:
+            await self._ensure_authenticated(r)
             raise JiraNotFoundError(f"Issue not found: {issue_key}")
         if r.status_code == 401:
             error_message, error_type = self._parse_auth_error(r)
@@ -5129,6 +5192,7 @@ class JiraClient:
             raise JiraConnectionError(f"Failed to reach Jira: {exc}") from exc
 
         if r.status_code == 404:
+            await self._ensure_authenticated(r)
             raise JiraNotFoundError(f"Issue not found: {issue_key}")
         if r.status_code == 401:
             error_message, error_type = self._parse_auth_error(r)
@@ -5147,6 +5211,7 @@ class JiraClient:
             raise JiraConnectionError(f"Failed to reach Jira: {exc}") from exc
 
         if r.status_code == 404:
+            await self._ensure_authenticated(r)
             raise JiraNotFoundError(f"Issue not found: {issue_key}")
         if r.status_code == 401:
             error_message, error_type = self._parse_auth_error(r)
@@ -5166,6 +5231,7 @@ class JiraClient:
             raise JiraConnectionError(f"Failed to reach Jira: {exc}") from exc
 
         if r.status_code == 404:
+            await self._ensure_authenticated(r)
             raise JiraNotFoundError(f"Issue not found: {issue_key}")
         if r.status_code == 401:
             error_message, error_type = self._parse_auth_error(r)
@@ -5202,6 +5268,7 @@ class JiraClient:
             raise JiraConnectionError(f"Failed to reach Jira: {exc}") from exc
 
         if r.status_code == 404:
+            await self._ensure_authenticated(r)
             raise JiraNotFoundError(f"Issue not found: {issue_key}")
         if r.status_code == 401:
             error_message, error_type = self._parse_auth_error(r)
@@ -5238,6 +5305,7 @@ class JiraClient:
             raise JiraConnectionError(f"Failed to reach Jira: {exc}") from exc
 
         if r.status_code == 404:
+            await self._ensure_authenticated(r)
             raise JiraNotFoundError(f"Issue not found: {issue_key}")
         if r.status_code == 401:
             error_message, error_type = self._parse_auth_error(r)
@@ -5278,6 +5346,7 @@ class JiraClient:
             raise JiraConnectionError(f"Failed to reach Jira: {exc}") from exc
 
         if r.status_code == 404:
+            await self._ensure_authenticated(r)
             raise JiraNotFoundError(f"Issue not found: {issue_key}")
         if r.status_code == 401:
             error_message, error_type = self._parse_auth_error(r)

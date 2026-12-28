@@ -211,7 +211,7 @@ async def test_auth_error():
         response = client.get("/issue/TEST-123")
 
         assert response.status_code == 401
-        assert "authentication" in response.json()["detail"].lower()
+        assert "expired or invalid" in response.json()["detail"].lower()
         print("✓ 401 error handling works!")
 
 
