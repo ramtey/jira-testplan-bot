@@ -671,6 +671,13 @@ class Settings(BaseSettings):
     ]
     escaped_bug_exclude_keys: list[str] = []
 
+    # Monthly quality scorecard (n69, `testplan quality-scorecard`): smoke
+    # workflows whose GitHub Actions runs it counts, as a JSON list of
+    # "owner/repo:workflow.yml" with an optional "|note" (e.g. "dispatch only;
+    # the suite runs elsewhere"). Team-specific, so empty by default;
+    # --workflow on the command line overrides it.
+    quality_scorecard_workflows: list[str] = []
+
     # Database (MongoDB)
     # Connection string for the QA bot's Mongo database. Point this at the NPE
     # Atlas cluster — never the prod one; this app writes on every ticket fetch.

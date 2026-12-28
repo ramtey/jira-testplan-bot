@@ -243,6 +243,37 @@ The same data is served at `GET /escaped-bugs/runs`, `/escaped-bugs/runs/latest`
 `/escaped-bugs/runs/{id}/report.md` and `/escaped-bugs/tickets/{key}`;
 `POST /escaped-bugs/runs` starts a run in the background.
 
+## Monthly quality scorecard
+
+`testplan quality-scorecard` writes one report with four sections, each
+bucketed by Pacific calendar month so trends show:
+
+1. **Escaped defects**: from the newest saved `escaped-bugs` run (same handoff
+   exclusions), plus bugs filed and resolved per month (read-only JQL).
+2. **QA bounce / fail-back**: tickets entering testing vs bounced back (JQL),
+   repeat bouncers (changelog), sign-offs recorded on UAT runs, run outcomes,
+   top repos.
+3. **UAT automation and shared-env friction**: plans, runs, case pass vs Not
+   Run, the share of Not Run caused by shared env / test data (the SK-3503
+   classifier), hands-off runs, and run cycle time.
+4. **CI / smoke stability**: GitHub Actions runs of the configured smoke
+   workflows (pass rate, failures, passed on re-run).
+
+```bash
+testplan quality-scorecard                                  # last 3 months, Markdown on stdout
+testplan quality-scorecard --since 2026-10-01 --until 2026-12-28 --format json --out card.json
+testplan quality-scorecard --no-jira --no-github            # local Mongo only
+testplan quality-scorecard --workflow "acme/web:smoke.yml" --workflow "acme/app:daily.yml|dispatch only"
+```
+
+Every number comes from stored or queried records. A percentage shows its
+numerator and denominator, a zero denominator prints `n/a (0/0)`, and a month
+the source cannot speak for (before its first record, after the saved run,
+source skipped or unreachable) prints `n/a` with a footnote. GitHub is read
+only when the shared token has at least `--min-github-remaining` core calls
+left (default 500); a run costs about one call per workflow per 100 runs.
+Set default workflows with `QUALITY_SCORECARD_WORKFLOWS` (JSON list).
+
 ## Continuous integration
 
 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) runs on every push to
