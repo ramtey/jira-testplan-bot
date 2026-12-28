@@ -423,3 +423,16 @@ class TestBotCommentNeverBecomesBounceReason:
         assert len(events) == 1
         # "we don't know why" is honest; the bot's own plan is a false answer.
         assert events[0].reason is None
+
+
+def test_extract_bounce_history_counts_a_send_back_to_backlog():
+    """n64: Backlog is live on SK (2026-12-22) and a "not now" rejection out
+    of testing lands there. That is a bounce; Kelly's later Backlog → To Do
+    triage is not a second one."""
+    histories = [
+        _history("2026-12-22T10:00:00.000Z", [_status_item("Ready To Test", "In Testing")]),
+        _history("2026-12-22T12:00:00.000Z", [_status_item("In Testing", "Backlog")], author="Ram"),
+        _history("2026-12-23T09:00:00.000Z", [_status_item("Backlog", "To Do")], author="Kelly"),
+    ]
+    events = _extract_bounce_history(histories, [])
+    assert [(e.from_status, e.to_status) for e in events] == [("In Testing", "Backlog")]

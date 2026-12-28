@@ -39,6 +39,10 @@ AUTO_TRIGGERS = ("sweep", "auto_rebuild", "retest_reentry")
 # Hand marks beside a run: qa-runner's mark-passed.sh writes these with no run_id.
 HAND_MARK_SOURCE = "runner_mark"
 HAND_MARK_LEAD = timedelta(hours=2)
+# Statuses a QA/UAT send-back lands in. Backlog joined when Skunks turned the
+# Backlog status on (2026-12-22, n64); a "not now" rejection goes there.
+DEFAULT_BOUNCE_FROM = ("In Testing", "Ready for UAT")
+DEFAULT_BOUNCE_TO = ("In Progress", "To Do", "Backlog")
 # A GitHub run that ended in one of these counts against the pass rate.
 CI_FAILED = ("failure", "timed_out", "startup_failure")
 CI_NEUTRAL = ("cancelled", "skipped", "neutral", "stale", "action_required")

@@ -7,6 +7,7 @@ import { useEffect, useRef, useState } from 'react'
 import { API_BASE_URL, useJiraTicketUrl } from '../config'
 import Icon from './Icon'
 import { ErrNote, TypeMark } from './ui'
+import { badgeStatusNames } from '../utils/statusBadges'
 
 const CATEGORY_ORDER = ['new', 'indeterminate', 'done']
 const CATEGORY_LABEL = {
@@ -362,13 +363,9 @@ function JiraBrowser({ onSelectIssue, onSelectMultiple, selectedIssueKey, railCo
       setStatuses(list)
       // Fire-and-forget count fetch — the sidebar renders immediately with
       // the status list, then badges pop in a moment later. A failure just
-      // means no badges; not worth surfacing. Backlog statuses ('new') are
-      // excluded — a backlog can be huge and the number isn't actionable
-      // the way active/done counts are.
-      fetchStatusCounts(
-        projectKey,
-        list.filter((s) => s.status_category !== 'new').map((s) => s.name),
-      )
+      // means no badges; not worth surfacing. Backlog statuses ('new') get
+      // no badge (badgeStatusNames).
+      fetchStatusCounts(projectKey, badgeStatusNames(list))
     } catch (e) {
       setStatusesError(e.message)
     } finally {

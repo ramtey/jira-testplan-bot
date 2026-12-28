@@ -424,3 +424,27 @@ def test_auto_post_can_be_switched_off(stub_auto_post, monkeypatch):
 
     assert response.json()["auto_post"] is None
     stub_auto_post.assert_not_awaited()
+
+
+def test_fail_to_todo_on_skunks_kanban_lands_in_to_do_not_backlog():
+    """n64: on SK every status offers every transition (Backlog `2` first,
+    To Do `11`, live 2026-12-22). A QA fail-back is committed work, so it must
+    land in To Do, a board-1622 column, never in Backlog."""
+    assert workflow_routes.WORKFLOW_ACTIONS["fail-to-todo"] == "To Do"
+    assert "Backlog" not in workflow_routes.WORKFLOW_ACTIONS.values()
+    jira = _jira_stub(list_transitions=AsyncMock(return_value=[
+        {"id": "2", "to": {"name": "Backlog"}},
+        {"id": "11", "to": {"name": "To Do"}},
+        {"id": "21", "to": {"name": "In Progress"}},
+        {"id": "51", "to": {"name": "In Testing"}},
+        {"id": "61", "to": {"name": "Ready for UAT"}},
+    ]))
+    with patch("src.app.workflow_routes.JiraClient", return_value=jira):
+        response = client.post(
+            "/issue/SK-42/workflow/fail-to-todo",
+            data={"payload": '{"reason": "Save button does nothing."}'},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["target_status"] == "To Do"
+    jira.transition_issue.assert_awaited_once_with("SK-42", "11")

@@ -24,6 +24,8 @@ import typer
 from rich.console import Console
 from typing_extensions import Annotated
 
+from ...app.quality_scorecard import DEFAULT_BOUNCE_FROM, DEFAULT_BOUNCE_TO
+
 console = Console(stderr=True)
 
 
@@ -49,8 +51,8 @@ def quality_scorecard(
         "--workflow", help='Smoke workflow "owner/repo:file.yml[|note]" (repeatable). '
                            "Default: settings.quality_scorecard_workflows")] = None,
     testing_status: Annotated[str, typer.Option("--testing-status")] = "In Testing",
-    bounce_from: Annotated[str, typer.Option("--bounce-from", help="Comma-separated")] = "In Testing,Ready for UAT",
-    bounce_to: Annotated[str, typer.Option("--bounce-to", help="Comma-separated")] = "In Progress,To Do",
+    bounce_from: Annotated[str, typer.Option("--bounce-from", help="Comma-separated")] = ",".join(DEFAULT_BOUNCE_FROM),
+    bounce_to: Annotated[str, typer.Option("--bounce-to", help="Comma-separated")] = ",".join(DEFAULT_BOUNCE_TO),
     min_github_remaining: Annotated[int, typer.Option(
         "--min-github-remaining", help="Skip GitHub when the shared token has fewer core calls left")] = 500,
     max_github_pages: Annotated[int, typer.Option("--max-github-pages", help="Per workflow, 100 runs a page")] = 5,

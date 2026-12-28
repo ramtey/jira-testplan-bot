@@ -189,7 +189,13 @@ def notes(path: str, weeks: list[str], today: dt.date) -> str:
     return _csv(rows, ["week_start", "note"])
 
 
-def main() -> int:
+# Statuses a QA/UAT send-back lands in. Backlog joined To Do and In Progress
+# when Skunks turned the Backlog status on (2026-12-22, n64): a "not now"
+# rejection goes there, and leaving it out undercounted bounces.
+DEFAULT_BOUNCE_TO = "In Progress,To Do,Backlog"
+
+
+def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--out", required=True, help="folder to write the files into")
     p.add_argument("--project", default=(settings.workflow_project_prefixes or [None])[0])
@@ -201,8 +207,12 @@ def main() -> int:
     p.add_argument("--ready-status", default="Ready To Test")
     p.add_argument("--testing-status", default="In Testing")
     p.add_argument("--bounce-from", default="In Testing,Ready for UAT", type=lambda s: s.split(","))
-    p.add_argument("--bounce-to", default="In Progress,To Do", type=lambda s: s.split(","))
-    args = p.parse_args()
+    p.add_argument("--bounce-to", default=DEFAULT_BOUNCE_TO, type=lambda s: s.split(","))
+    return p
+
+
+def main() -> int:
+    args = build_parser().parse_args()
     if not args.project:
         sys.exit("No project: pass --project or set WORKFLOW_PROJECT_PREFIXES in .env")
 

@@ -405,3 +405,47 @@ def test_cli_offline_json_and_markdown(db, tmp_path):
     assert r.exit_code != 0
     r = CliRunner().invoke(app, ["quality-scorecard", "--format", "csv", "--no-jira", "--no-github"])
     assert r.exit_code != 0
+
+
+# --- n64: Backlog is a send-back target -------------------------------------------
+
+
+def test_send_back_to_backlog_counts_as_a_bounce():
+    """Skunks turned the Backlog status on 2026-12-22; a "not now" rejection
+    out of testing lands there and must count, by default, like To Do."""
+    assert qs.DEFAULT_BOUNCE_TO == ("In Progress", "To Do", "Backlog")
+
+    class FakeCounts:
+        def __init__(self):
+            self.jqls = []
+
+        def time_zone(self):
+            return "America/Los_Angeles"
+
+        def issues(self, jql, fields=()):
+            return []
+
+        def keys(self, jql):
+            self.jqls.append(jql)
+            return ["SK-5"] if 'TO "Backlog"' in jql else []
+
+        def status_moves(self, key):
+            return [(utc(2026, 11, 10, 18), "In Testing", "Backlog"),
+                    (utc(2026, 11, 11, 18), "Backlog", "To Do")]
+
+    jc = FakeCounts()
+    _, bounce = svc.read_jira(jc, WINDOW, project="SK", testing_status="In Testing",
+                              bounce_from=list(qs.DEFAULT_BOUNCE_FROM),
+                              bounce_to=list(qs.DEFAULT_BOUNCE_TO), bug_types=["Bug"], max_changelogs=10)
+    assert any('status CHANGED FROM "In Testing" TO "Backlog"' in j for j in jc.jqls)
+    assert bounce["bounced"]["2026-11"] == 1
+    assert len(bounce["bounces"]["SK-5"]) == 1, "the later Backlog → To Do triage is not a bounce"
+
+
+def test_cli_bounce_defaults_include_backlog():
+    import inspect
+
+    from src.cli.commands.quality_scorecard_cmd import quality_scorecard
+    params = inspect.signature(quality_scorecard).parameters
+    assert params["bounce_to"].default == "In Progress,To Do,Backlog"
+    assert params["bounce_from"].default == "In Testing,Ready for UAT"

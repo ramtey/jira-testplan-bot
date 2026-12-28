@@ -251,8 +251,8 @@ async def build(*, db, window: qs.Window, project: str, use_jira: bool = True, u
                 jira_factory: Callable[[], httpx.Client] | None = None,
                 github_factory: Callable[[], httpx.Client] | None = None,
                 now: datetime | None = None) -> dict:
-    bounce_from = bounce_from or ["In Testing", "Ready for UAT"]
-    bounce_to = bounce_to or ["In Progress", "To Do"]
+    bounce_from = bounce_from or list(qs.DEFAULT_BOUNCE_FROM)
+    bounce_to = bounce_to or list(qs.DEFAULT_BOUNCE_TO)
     workflows = workflows if workflows is not None else [qs.parse_workflow(s) for s in
                                                          settings.quality_scorecard_workflows]
     notes = qs.Notes()
