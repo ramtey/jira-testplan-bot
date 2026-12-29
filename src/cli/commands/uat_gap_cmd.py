@@ -45,6 +45,8 @@ def uat_gap_cmd(
 
     Each open case is labelled with what a runner needs beyond a browser and
     the APIs: needs-sim, needs-card-host, needs-vault-caps, needs-sentry.
+    A needs-sentry case shows the read-only `testplan sentry-check` command
+    for it, or who must get a Sentry token into Vault first.
 
     Exit codes: 0 the run awaits review and has cases a worker can test;
     3 nothing for a worker (no gap, or only cases a worker cannot clear);
@@ -87,6 +89,15 @@ def uat_gap_cmd(
         raise typer.Exit(6)
     if preflight:
         out["preflight"] = preflight_mod.run(out, vault_paths=list(vault_path or []))
+        pf_sentry = out["preflight"].get("sentry") or {}
+        from ...app import sentry_check
+
+        if pf_sentry.get("token_state") in sentry_check.OWNER_STATES:
+            # Vault itself said there is no token (or no grant): every
+            # needs-sentry case names who fixes it, so nobody waits silently.
+            for g in out["gap"]:
+                if g.get("sentry"):
+                    g["sentry"] = {**g["sentry"], "ready": False, "note": pf_sentry["text"]}
     if as_json:
         print(json.dumps(out, indent=2, default=str))
     else:
@@ -110,6 +121,11 @@ def uat_gap_cmd(
                 why = f"with a build containing {want} (record with mark-gap.sh --build <sha>)"
             labels = f" [{', '.join(g['capabilities'])}]" if g.get("capabilities") else ""
             print(f"  {tag}[{g['id']}]{labels} {g['title']} — {g['code']}: {why}")
+            hint = g.get("sentry")
+            if hint and g["worker_can_try"]:
+                print(f"        {hint['note']}" if hint.get("note") else f"        sentry: {hint['command']}")
+                if hint.get("note"):
+                    print(f"        (once it is set: {hint['command']})")
         if out.get("preflight"):
             print(out["preflight"]["line"])
     if not out["open"]:
@@ -167,3 +183,49 @@ def uat_signoff_cmd(
     if not out["closed"]:
         typer.echo(f"NO RUN AWAITING REVIEW on {out['ticket_key']}; nothing closed", err=True)
         raise typer.Exit(3)
+
+
+def sentry_check_cmd(
+    query: Annotated[Optional[str], typer.Option("--query", "-q", help="A Sentry issue search, e.g. a message: 'Age verification eligibility check timed out'. Sent as given (no default is:unresolved).")] = None,
+    issue: Annotated[Optional[str], typer.Option("--issue", help="Count one issue's events instead (numeric id or short id, e.g. IOS-1A2).")] = None,
+    project: Annotated[Optional[str], typer.Option("--project", "-p", help="Sentry project slug. Unset: all projects in SENTRY_ORG.")] = None,
+    since: Annotated[str, typer.Option("--since", help="Window start: 2h, 90m, 7d, or an ISO time (no offset = this machine's local time).")] = "24h",
+    until: Annotated[Optional[str], typer.Option("--until", help="Window end (same forms). Default: now.")] = None,
+    environment: Annotated[Optional[str], typer.Option("--environment", "-e", help="Sentry environment, e.g. integ.")] = None,
+    new_only: Annotated[bool, typer.Option("--new", help="Only issues first seen in the window (\"no new Sentry issue after X\").")] = False,
+    as_json: Annotated[bool, typer.Option("--json", help="Print the result as JSON.")] = False,
+):
+    """
+    Answer a test case's Sentry question. Read-only: GET requests only.
+
+    The Sentry token is read from Vault (SENTRY_VAULT_PATH via the
+    UAT_PREFLIGHT_VAULT_SCRIPT wrapper, never a login), held in memory and
+    sent only in a header; it is never printed or stored.
+
+    Exit codes: 0 answered (found, or none found by a query that succeeded);
+    4 unknown, not checked (Vault token expired or missing, no token at the
+    path, Sentry 401/403/404/429/5xx, timeout): never read that as "none";
+    2 bad arguments.
+
+    Examples:
+        testplan sentry-check --project ios-app --query 'Age verification eligibility check timed out' --since 2026-12-29T14:05
+        testplan sentry-check --project ios-app --query 'is:unresolved' --new --since 2h
+        testplan sentry-check --issue IOS-1A2 --since 2026-12-29T09:00-08:00
+    """
+    from ...app import sentry_check
+
+    try:
+        out = sentry_check.check(query=query, issue=issue, project=project, since=since, until=until,
+                                 environment=environment, new_only=new_only)
+    except ValueError as e:
+        typer.echo(str(e), err=True)
+        raise typer.Exit(2)
+    if as_json:
+        print(json.dumps(out, indent=2, default=str))
+    else:
+        print(out["line"])
+        for i in out.get("issues") or []:
+            print(f"  {i.get('short_id') or i.get('id')} · {i.get('title')} · first seen {i.get('first_seen')} "
+                  f"· last seen {i.get('last_seen')} · {i.get('count')} event(s) · {i.get('permalink') or ''}".rstrip(" ·"))
+    if out["state"] == sentry_check.UNKNOWN:
+        raise typer.Exit(4)

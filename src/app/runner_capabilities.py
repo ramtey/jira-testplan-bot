@@ -19,7 +19,8 @@ browser and the APIs, read only from the stored plan and the run:
 * ``needs-vault-caps``: the case's own text, or a shared precondition it
   cites (``S4``), needs a Vault secret (SK-3023's restricted Places key).
 * ``needs-sentry``: the case's own text, or a shared precondition it cites,
-  reads Sentry (SK-3033 ``happy_path:0``).
+  reads Sentry (SK-3033 ``happy_path:0``). The label carries the read-only
+  ``testplan sentry-check`` command for it (n77, ``sentry_check.case_hint``).
 
 Only the case's own fields are read (title, preconditions, steps, expected,
 how to verify, test data, credentials, environment, setup), never code
@@ -213,6 +214,13 @@ def labels_for(case: dict, *, shared: dict[str, str] | None = None) -> list[dict
         paths = vault_paths(full)
         if paths:
             vault["vault_paths"] = paths
+    sentry = next((o for o in out if o["label"] == NEEDS_SENTRY), None)
+    if sentry is not None:
+        # n77: the read-only command a runner uses, or who must get a token
+        # into Vault first (config only, no I/O).
+        from . import sentry_check
+
+        sentry["sentry"] = sentry_check.case_hint(full, case.get("repos") or [])
     return out
 
 

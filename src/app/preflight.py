@@ -12,6 +12,10 @@ One line before a worker starts, so it knows what it can do:
   open cases name (``runner_capabilities.vault_paths``) or ``--vault-path``,
   only once the token checked out. A prod path is named, not checked.
 * **sim / card host / sentry**: counted from the gap's capability labels.
+  With needs-sentry cases, ``sentry_check.probe`` reads the Sentry token from
+  Vault and makes one GET (n77): "read ok", "unknown, not checked: <why>", or
+  "needs-sentry (<owner>): no Sentry token in Vault ..." when a person has to
+  add one.
 
 Unknown is never failure (the repo's recurring bug class: a transient failure
 stated as a fact). Vault unreachable, a timeout, an unparsed answer: the line
@@ -135,8 +139,12 @@ def valid_vault_path(path: str) -> bool:
     return bool(_PATH_OK.match(path or "")) and ".." not in path
 
 
-def run(gap: dict, *, vault_paths: list[str] | None = None, runner: Runner | None = None) -> dict:
-    """The preflight for one gap payload: token, caps, capability counts, and ``line``."""
+def run(gap: dict, *, vault_paths: list[str] | None = None, runner: Runner | None = None,
+        sentry_probe: Callable[[], dict] | None = None) -> dict:
+    """The preflight for one gap payload: token, caps, capability counts, and ``line``.
+
+    When open cases need Sentry, ``sentry_check.probe`` (or ``sentry_probe``)
+    says whether a read is possible right now; ``sentry`` holds its answer."""
     token = check_token(runner=runner)
     checks = []
     for vp in _paths(gap, vault_paths or [])[:MAX_CAPS_PATHS]:
@@ -156,10 +164,19 @@ def run(gap: dict, *, vault_paths: list[str] | None = None, runner: Runner | Non
                      "(pass --vault-path <mount>/<path>)")
     n_sim = len(buckets.get(caps_mod.NEEDS_SIM) or [])
     parts.append(f"sim: needed ({n_sim})" if n_sim else "sim: not needed")
-    for label, name in ((caps_mod.NEEDS_CARD_HOST, "card host"), (caps_mod.NEEDS_SENTRY, "sentry")):
-        n = len(buckets.get(label) or [])
-        if n:
-            parts.append(f"{name}: needed ({n})")
-    return {"vault_token": token, "vault_caps": checks,
+    n_card = len(buckets.get(caps_mod.NEEDS_CARD_HOST) or [])
+    if n_card:
+        parts.append(f"card host: needed ({n_card})")
+    sentry = None
+    n_sentry = len(buckets.get(caps_mod.NEEDS_SENTRY) or [])
+    if n_sentry:
+        if sentry_probe is None:
+            from . import sentry_check
+
+            sentry = sentry_check.probe()
+        else:
+            sentry = sentry_probe()
+        parts.append(f"sentry: needed ({n_sentry}), {sentry['text']}")
+    return {"vault_token": token, "vault_caps": checks, "sentry": sentry,
             "needs": {k: len(v) for k, v in buckets.items()},
             "line": "preflight: " + " · ".join(parts)}

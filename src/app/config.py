@@ -463,6 +463,26 @@ class Settings(BaseSettings):
     uat_preflight_vault_script: str = ""
     # Seconds each wrapper call may take before preflight calls it unknown.
     uat_preflight_vault_timeout_seconds: int = 25
+    # n77 `testplan sentry-check`: read-only Sentry lookups for needs-sentry
+    # cases. The auth token is read from Vault through the same wrapper
+    # (UAT_PREFLIGHT_VAULT_SCRIPT `<env> exec`), held in memory only and sent
+    # in one header; it is never printed, logged or stored. Only GET requests.
+    # Unset org or path: the helper says "unknown, not checked" and the gap
+    # names who owns Sentry access.
+    sentry_base_url: str = "https://sentry.io"
+    sentry_org: str = ""
+    # The Vault KV path <mount>/<path> holding the token, and its field.
+    sentry_vault_path: str = ""
+    sentry_vault_field: str = "SENTRY_AUTH_TOKEN"
+    sentry_vault_env: str = "npe"
+    # Repo (owner/name) -> Sentry project slug, so a gap case's command names
+    # the project. JSON, e.g. {"acme/ios-app": "ios-app"}.
+    sentry_projects: dict[str, str] = {}
+    # Who gets a Sentry token into Vault when there is none ("Ram"). Shown in
+    # "needs-sentry (<owner>): no Sentry token in Vault ...".
+    sentry_access_owner: str = ""
+    # Seconds each Sentry request may take before the answer is unknown.
+    sentry_timeout_seconds: int = 20
     # Who a tick in the browser is recorded as. The app has no login, so a
     # person's results name whoever this email belongs to (a `users` row).
     # Unset: results are still recorded as human, with no identity.

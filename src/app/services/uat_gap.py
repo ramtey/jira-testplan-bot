@@ -133,6 +133,9 @@ def _gap_entry(case: dict, shared: dict[str, str] | None = None) -> dict | None:
         "capabilities": [lb["label"] for lb in labels],
         "capability_why": {lb["label"]: lb["why"] for lb in labels},
         "vault_paths": next((lb.get("vault_paths") for lb in labels if lb.get("vault_paths")), None),
+        # n77: for a needs-sentry case, {command, ready, owner, note}: the
+        # `testplan sentry-check` command, or who must get a token into Vault.
+        "sentry": next((lb.get("sentry") for lb in labels if lb.get("sentry")), None),
         "dispatcher_leg": case.get("leg"),
         "code": code or "no_result",
         "detail": (not_run or {}).get("detail") or (

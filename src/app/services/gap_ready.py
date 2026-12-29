@@ -107,6 +107,8 @@ GUIDANCE = (
     "- Start a worker only while the 1-minute load (`sysctl -n vm.loadavg`, first "
     "number) is below 38.\n"
     "- Only 1 MCP-leg worker at a time (the MCP limit is 20 calls/min).\n"
+    "- needs-sentry cases: run the `testplan sentry-check` command uat-gap prints (read-only); "
+    "\"unknown, not checked\" is never a pass or \"none found\".\n"
     "- No Jira or Slack writes.\n"
     "- Never pass a ticket automatically; sign-off stays with Ram."
 )
