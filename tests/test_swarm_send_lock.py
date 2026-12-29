@@ -240,7 +240,7 @@ def test_find_post_reads_only_and_never_trusts_a_malformed_ts():
     out = swarm_autosend.find_post("D0TEST", KEY, utcnow(), cwd="/tmp", runner=runner)
     assert out["ok"] is False
     cmd = seen["cmd"]
-    assert cmd[cmd.index("--allowedTools") + 1] == swarm_autosend.READ_TOOL
+    assert cmd[cmd.index("--allowedTools") + 1] == swarm_autosend.READ_ALLOWLIST
     assert swarm_autosend.SEND_TOOL in cmd[cmd.index("--disallowedTools") + 1]
 
 
@@ -254,7 +254,7 @@ class SweepRunner:
     def __call__(self, cmd, *, cwd, timeout=300):
         tools = cmd[cmd.index("--allowedTools") + 1]
         self.tools.append(tools)
-        if tools == swarm_autosend.READ_TOOL:
+        if tools == swarm_autosend.READ_ALLOWLIST:
             return CLEAR
         return {"ok": True, "ts": "1797300000.000009", "posted": 3, "permalink": "https://x/p1797300000000009"}
 
@@ -270,7 +270,7 @@ async def test_the_sweep_auto_sends_a_passing_handoff_once(db, on, monkeypatch):
     runner = SweepRunner()
     lines = await swarm_followup.autosend_pending(db, cwd="/tmp", runner=runner)
     assert any("SENT ts 1797300000.000009" in x for x in lines)
-    assert runner.tools == [swarm_autosend.READ_TOOL, swarm_autosend.SEND_TOOL]
+    assert runner.tools == [swarm_autosend.READ_ALLOWLIST, swarm_autosend.SEND_TOOL]
     assert (await _state(db))["state"] == "sent"
     # The next sweep finds nothing pending: nothing more is posted.
     assert await swarm_followup.autosend_pending(db, cwd="/tmp", runner=runner) == []

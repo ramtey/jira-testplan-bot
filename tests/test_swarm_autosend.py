@@ -232,7 +232,7 @@ def test_the_dm_read_allows_only_the_read_tool_and_denies_writes():
         return {"ok": True, "messages": []}
     swarm_autosend.read_dm(CH, cwd="/tmp", runner=runner)
     cmd = seen["cmd"]
-    assert cmd[cmd.index("--allowedTools") + 1] == swarm_autosend.READ_TOOL
+    assert cmd[cmd.index("--allowedTools") + 1] == swarm_autosend.READ_ALLOWLIST
     assert swarm_autosend.SEND_TOOL in cmd[cmd.index("--disallowedTools") + 1]
     assert cmd[cmd.index("--permission-mode") + 1] == "dontAsk"
     assert CH in cmd[2]
@@ -318,3 +318,143 @@ async def test_a_failed_send_returns_the_handoff_to_pending(db, env, fresh_confi
     assert out["sent"] is False
     h = (await qa_router.latest_for_ticket(db, KEY))["handoff"]
     assert h["state"] == "pending_approval" and "not_authed" in h["last_send_error"]
+
+
+# --- the DM read through a real (stubbed) claude -p stream ------------------
+# 2026-12-28: the claude.ai Slack connector was still connecting when the read
+# started, the model loaded the plugin's slack_read_channel instead, dontAsk
+# denied it, and every send refused on an UNCHECKED marker.
+
+
+def _stream(*, tool: str | None, tool_error: bool = False, answer: dict, denials=()) -> str:
+    """claude -p stream-json lines: init, (one tool call + its result), the answer, the result event."""
+    lines = [{"type": "system", "subtype": "init"}]
+    if tool:
+        lines.append({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "tu1", "name": tool, "input": {"channel_id": CH}}]}})
+        lines.append({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "tu1", "is_error": tool_error,
+             "content": "Permission denied" if tool_error else "messages..."}]}})
+    lines.append({"type": "assistant", "message": {"content": [{"type": "text", "text": json.dumps(answer)}]}})
+    lines.append({"type": "result", "is_error": False, "result": json.dumps(answer), "total_cost_usd": 0.01,
+                  "permission_denials": [{"tool_name": d} for d in denials]})
+    return "\n".join(json.dumps(x) for x in lines)
+
+
+def _stream_runner(*streams):
+    """A runner that parses each canned stream the way run_headless does, and records every cmd."""
+    calls = []
+
+    def runner(cmd, *, cwd, timeout=300):
+        calls.append(cmd)
+        return swarm_autosend._result_json(streams[min(len(calls), len(streams)) - 1])
+    runner.calls = calls
+    return runner
+
+
+BUSY_ANSWER = {"ok": True, "error": None, "self_user_id": "URAM", "messages": [
+    {"ts": "1797300000.000002", "user_id": "USWARM", "reactions": ["hourglass_flowing_sand"],
+     "has_hourglass_text": False}]}
+CLEAR_ANSWER = {"ok": True, "error": None, "self_user_id": "URAM", "messages": [
+    {"ts": "1797300000.000001", "user_id": "USWARM", "reactions": ["white_check_mark"], "has_hourglass_text": False}]}
+
+
+def test_the_read_allowlist_holds_only_slack_read_tools_on_both_connectors():
+    allowed = swarm_autosend.READ_ALLOWLIST.split(",")
+    assert allowed == ["mcp__claude_ai_Slack__slack_read_channel", "mcp__plugin_engineering_slack__slack_read_channel"]
+    for tool in allowed:
+        assert tool.rsplit("__", 1)[-1].startswith("slack_read_")
+        assert tool not in swarm_autosend.WRITE_TOOLS
+    for word in ("send", "post", "react", "update", "create", "upload", "schedule", "add_"):
+        assert not any(word in t for t in allowed), word
+    # Every write is denied on both connectors.
+    for server in swarm_autosend.SLACK_SERVERS:
+        for suffix in ("slack_send_message", "slack_send_message_draft", "slack_add_reaction",
+                       "slack_schedule_message", "slack_update_canvas", "slack_complete_file_upload"):
+            assert server + suffix in swarm_autosend.WRITE_TOOLS
+    # A read allowlist can never be built around a write.
+    for bad in (swarm_autosend.SEND_TOOL, "mcp__claude_ai_Slack__slack_add_reaction", "Bash"):
+        with pytest.raises(ValueError):
+            swarm_autosend.read_allowlist(bad)
+
+
+def test_every_slack_read_in_the_bot_allows_reads_only():
+    """read_dm, find_post and both thread readers: allowlist all slack_read_*, writes denied."""
+    from src.app.services import swarm_fix_followup, swarm_followup
+
+    calls = []
+
+    def runner(cmd, *, cwd, timeout=300):  # answers with the first tool each read allows
+        calls.append(cmd)
+        tool = cmd[cmd.index("--allowedTools") + 1].split(",")[0]
+        return swarm_autosend._result_json(_stream(tool=tool, answer={"ok": True, "replies": []}))
+    runner.calls = calls
+    swarm_autosend.read_dm(CH, cwd="/tmp", runner=runner)
+    swarm_autosend.find_post(CH, KEY, utcnow(), cwd="/tmp", runner=runner)
+    swarm_followup.read_thread(CH, "1797300000.000001", cwd="/tmp", runner=runner)
+    swarm_fix_followup.read_thread(CH, "1797300000.000001", cwd="/tmp", runner=runner)
+    assert len(runner.calls) == 4
+    for cmd in runner.calls:
+        allowed = cmd[cmd.index("--allowedTools") + 1].split(",")
+        denied = cmd[cmd.index("--disallowedTools") + 1].split(",")
+        assert allowed and all(t.rsplit("__", 1)[-1].startswith("slack_read_") for t in allowed)
+        assert not set(allowed) & set(denied)
+        assert swarm_autosend.SEND_TOOL in denied
+        assert cmd[cmd.index("--permission-mode") + 1] == "dontAsk"
+
+
+@pytest.mark.parametrize("tool", ["mcp__claude_ai_Slack__slack_read_channel",
+                                  "mcp__plugin_engineering_slack__slack_read_channel"])
+def test_a_clear_dm_read_on_either_connector_passes_the_marker_gate(tool):
+    runner = _stream_runner(_stream(tool=tool, answer=CLEAR_ANSWER))
+    gate = swarm_autosend.slack_marker_busy(swarm_autosend.read_dm(CH, cwd="/tmp", runner=runner))
+    assert gate["ok"] is True and "no open ⏳" in gate["detail"]
+
+
+def test_a_busy_hourglass_reads_busy():
+    runner = _stream_runner(_stream(tool=swarm_autosend.READ_TOOL, answer=BUSY_ANSWER))
+    gate = swarm_autosend.slack_marker_busy(swarm_autosend.read_dm(CH, cwd="/tmp", runner=runner))
+    assert gate["ok"] is False and "⏳" in gate["detail"]
+
+
+def test_a_denied_read_is_unchecked_with_the_reason_after_one_retry():
+    plugin = "mcp__plugin_engineering_slack__slack_send_message"  # a tool the allowlist denies
+    # The model claims a clear DM, but the only tool it called was denied: never a pass.
+    denied = _stream(tool=plugin, tool_error=True, answer=CLEAR_ANSWER, denials=[plugin])
+    slept = []
+    runner = _stream_runner(denied)
+    read = swarm_autosend.read_dm(CH, cwd="/tmp", runner=runner, sleep=slept.append)
+    assert len(runner.calls) == 2 and slept == [swarm_autosend.READ_RETRY_DELAY_S]
+    gate = swarm_autosend.slack_marker_busy(read)
+    assert gate["ok"] is None
+    assert "no Slack read ran" in gate["detail"] and plugin in gate["detail"] and "retried once" in gate["detail"]
+
+
+def test_a_read_that_called_no_tool_is_unchecked_not_clear():
+    runner = _stream_runner(_stream(tool=None, answer={"ok": True, "self_user_id": "URAM", "messages": []}))
+    gate = swarm_autosend.slack_marker_busy(swarm_autosend.read_dm(CH, cwd="/tmp", runner=runner, sleep=lambda s: None))
+    assert gate["ok"] is None and "tools called: none" in gate["detail"]
+
+
+def test_a_connector_that_was_not_ready_is_read_on_the_retry():
+    first = _stream(tool="mcp__claude_ai_Slack__slack_read_channel", tool_error=True,
+                    answer={"ok": False, "error": "No such tool available"})
+    runner = _stream_runner(first, _stream(tool=swarm_autosend.READ_TOOL, answer=BUSY_ANSWER))
+    gate = swarm_autosend.slack_marker_busy(swarm_autosend.read_dm(CH, cwd="/tmp", runner=runner,
+                                                                    sleep=lambda s: None))
+    assert len(runner.calls) == 2 and gate["ok"] is False and "⏳" in gate["detail"]
+
+
+def test_a_failed_claude_run_is_unchecked_with_its_error():
+    def runner(cmd, *, cwd, timeout=300):
+        return {"ok": False, "error": "claude -p exited 1: boom"}
+    gate = swarm_autosend.slack_marker_busy(swarm_autosend.read_dm(CH, cwd="/tmp", runner=runner))
+    assert gate["ok"] is None and "claude -p exited 1: boom" in gate["detail"]
+
+
+def test_without_our_own_user_id_an_hourglass_in_the_newest_message_still_reads_busy():
+    read = {"ok": True, "self_user_id": None, "messages": [
+        {"ts": "1797300000.000003", "user_id": "USWARM", "reactions": [], "has_hourglass_text": True}]}
+    assert swarm_autosend.slack_marker_busy(read)["ok"] is False
+    read["messages"][0]["has_hourglass_text"] = False
+    assert swarm_autosend.slack_marker_busy(read)["ok"] is True

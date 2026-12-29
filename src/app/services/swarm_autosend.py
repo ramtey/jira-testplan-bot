@@ -128,7 +128,10 @@ def slack_marker_busy(read: dict | None) -> dict:
         return _gate("swarm_marker", False, f"the newest DM message ({newest.get('ts')}) has ⏳ and no ✅: "
                                             "Swarm is still on it")
     me = read.get("self_user_id")
-    theirs = next((m for m in msgs if me and m.get("user_id") and m.get("user_id") != me), None)
+    # Without our own user id (a connector that does not name it) the newest
+    # message stands in for Swarm's: a ⏳ in it reads busy, never skipped.
+    theirs = (next((m for m in msgs if m.get("user_id") and m.get("user_id") != me), None) if me
+              else newest)
     if theirs and theirs.get("has_hourglass_text"):
         return _gate("swarm_marker", False, f"Swarm's newest message ({theirs.get('ts')}) says ⏳")
     return _gate("swarm_marker", True, f"no open ⏳ on the newest DM message ({newest.get('ts')})")
@@ -242,18 +245,63 @@ def send_prompt(channel: str, messages: list[dict[str, Any]]) -> str:
 
 READ_TOOL = "mcp__claude_ai_Slack__slack_read_channel"
 SEND_TOOL = "mcp__claude_ai_Slack__slack_send_message"
-# Denied outright on the read, so a confused model cannot write even by mistake.
-WRITE_TOOLS = ("mcp__claude_ai_Slack__slack_send_message", "mcp__claude_ai_Slack__slack_send_message_draft",
-               "mcp__claude_ai_Slack__slack_add_reaction", "mcp__claude_ai_Slack__slack_schedule_message",
-               "mcp__claude_ai_Slack__slack_create_canvas", "mcp__claude_ai_Slack__slack_update_canvas",
-               # Not writes, but never needed: a read once wandered into `gh search` (denied by dontAsk).
-               "Bash", "WebFetch", "WebSearch", "Agent")
+# The same Slack workspace is reachable through two connectors: the claude.ai
+# Slack connector and the engineering plugin's Slack server. Either may still
+# be connecting when a headless run starts (both were seen alone on
+# 2026-12-28), and a model told to call one that has not loaded yet reached
+# for the other, which dontAsk then denied, so every DM read came back
+# UNCHECKED. A read therefore allows the same READ tool on both connectors.
+SLACK_SERVERS = ("mcp__claude_ai_Slack__", "mcp__plugin_engineering_slack__")
+# Every Slack tool that writes, posts, reacts, uploads or creates something.
+# Denied outright on every read, on both connectors, so a confused model
+# cannot write even by mistake.
+SLACK_WRITE_SUFFIXES = (
+    "slack_send_message", "slack_send_message_draft", "slack_schedule_message", "slack_add_reaction",
+    "slack_create_canvas", "slack_update_canvas", "slack_create_conversation", "slack_create_list",
+    "slack_update_list", "slack_add_list_record", "slack_update_list_record", "slack_add_list_comment",
+    "slack_update_list_comment", "slack_get_file_upload_url", "slack_complete_file_upload",
+)
+WRITE_TOOLS = tuple(server + suffix for server in SLACK_SERVERS for suffix in SLACK_WRITE_SUFFIXES) + (
+    # Not writes, but never needed: a read once wandered into `gh search` (denied by dontAsk).
+    "Bash", "WebFetch", "WebSearch", "Agent")
+# A delay before the one retry of a read the connector was not ready for.
+READ_RETRY_DELAY_S = 20
+
+
+def slack_read_tools(*tools: str) -> tuple[str, ...]:
+    """Each Slack READ tool on both connectors. Refuses anything that is not a
+    ``slack_read_*`` tool or is a known write, so a read allowlist can never
+    carry a write."""
+    out = []
+    for tool in tools:
+        suffix = tool.rsplit("__", 1)[-1]
+        if not suffix.startswith("slack_read_") or suffix in SLACK_WRITE_SUFFIXES:
+            raise ValueError(f"{tool} is not a Slack read tool")
+        out += [server + suffix for server in SLACK_SERVERS]
+    return tuple(out)
+
+
+def read_allowlist(*tools: str) -> str:
+    """The ``--allowedTools`` value for a Slack read."""
+    return ",".join(slack_read_tools(*tools))
+
+
+def load_note(*tools: str) -> str:
+    """The prompt line telling the model where the read tool may be."""
+    names = slack_read_tools(*tools)
+    return (f"If a tool is not loaded yet, load it with ToolSearch query \"select:{','.join(names)}\" "
+            "(the same read-only tool on two Slack connectors; either may still be connecting) and use "
+            "whichever loaded, preferring the claude_ai one. ")
+
+
+READ_ALLOWLIST = read_allowlist(READ_TOOL)
 HEADLESS_MODEL = "claude-haiku-5-5"
 
 
 def read_prompt(channel: str, limit: int = 10) -> str:
     return (
         f"Call {READ_TOOL} once with channel_id {channel!r}, limit {limit}, response_format \"detailed\". "
+        + load_note(READ_TOOL) +
         "Do not call any other tool and never send, react or write anything. Reply with ONLY one JSON "
         'object, no prose and no code fence: {"ok": true|false, "error": string|null, "self_user_id": '
         '"<the logged-in user id the Slack tools describe, or null>", "messages": [{"ts": string, '
@@ -328,6 +376,21 @@ def _result_json(stdout: str) -> dict:
         raise ValueError(f"no JSON object in the answer: {texts[0][:160]!r}")
     inner["_cost_usd"] = outer.get("total_cost_usd")
     inner["_permission_denials"] = outer.get("permission_denials") or []
+    if any(e.get("type") == "assistant" for e in events):
+        # The tool trace (stream-json only): which tools the model called and
+        # which of those calls came back without an error.
+        calls: dict[str, str] = {}
+        succeeded: list[str] = []
+        for e in events:
+            for block in (e.get("message") or {}).get("content") or []:
+                if not isinstance(block, dict):
+                    continue
+                if e.get("type") == "assistant" and block.get("type") == "tool_use":
+                    calls[block.get("id")] = block.get("name")
+                elif e.get("type") == "user" and block.get("type") == "tool_result" and not block.get("is_error"):
+                    succeeded.append(calls.get(block.get("tool_use_id")))
+        inner["_tools_used"] = list(calls.values())
+        inner["_tools_ok"] = [t for t in succeeded if t]
     return inner
 
 
@@ -349,9 +412,47 @@ def run_headless(cmd: list[str], *, cwd: str, timeout: int = 300) -> dict:
         return {"ok": False, "error": f"unreadable answer ({type(e).__name__}): {str(e)[:240]}"}
 
 
-def read_dm(channel: str, *, cwd: str, runner=run_headless) -> dict:
+def _read_checked(out: dict, read_tools: tuple[str, ...]) -> dict:
+    """``out`` unless it claims a read that never happened: an answer is only
+    trusted when the tool trace shows an allowed Slack read returning without
+    an error. Stubbed runners without a trace pass through unchanged."""
+    if "_tools_used" not in out:
+        return out
+    denied = [d.get("tool_name") for d in out.get("_permission_denials") or [] if isinstance(d, dict)]
+    if any(t in read_tools for t in out.get("_tools_ok") or []):
+        return out  # the read ran; a model's own ok:false (and its error) stands as it is
+    why = out.get("error") if not out.get("ok") else None
+    detail = (f"denied: {', '.join(filter(None, denied))}" if denied
+              else f"tools called: {', '.join(filter(None, out.get('_tools_used') or [])) or 'none'}")
+    return {**out, "ok": False, "_read_ran": False,
+            "error": f"no Slack read ran ({detail}){f': {why}' if why else ''}"[:300]}
+
+
+def run_read(cmd: list[str], read_tools: tuple[str, ...], *, cwd: str, runner=run_headless, timeout: int = 300,
+             sleep=None) -> dict:
+    """One headless Slack READ: fail-closed and retried once when no read ran.
+
+    A failed or denied read is ``{"ok": False, "error": <why>}``, never an
+    empty pass. When the trace shows no allowed read ran (a connector still
+    connecting, or the model reaching for a tool the allowlist denies) the
+    call is retried once after ``READ_RETRY_DELAY_S``; a second miss says why.
+    """
+    import time
+
+    out = _read_checked(runner(cmd, cwd=cwd, timeout=timeout), read_tools)
+    if out.get("_read_ran") is False:
+        (sleep or time.sleep)(READ_RETRY_DELAY_S)
+        first = out.get("error")
+        out = _read_checked(runner(cmd, cwd=cwd, timeout=timeout), read_tools)
+        if not out.get("ok"):
+            out["error"] = f"{out.get('error')} (retried once; first try: {first})"[:400]
+    return out
+
+
+def read_dm(channel: str, *, cwd: str, runner=run_headless, sleep=None) -> dict:
     """Swarm's DM, newest messages first, through the headless connector. Read-only."""
-    return runner(_claude_cmd(read_prompt(channel), READ_TOOL, WRITE_TOOLS), cwd=cwd)
+    cmd = _claude_cmd(read_prompt(channel), READ_ALLOWLIST, WRITE_TOOLS)
+    return run_read(cmd, slack_read_tools(READ_TOOL), cwd=cwd, runner=runner, sleep=sleep)
 
 
 async def send(db, prep: dict, *, cwd: str, runner=run_headless) -> dict:
@@ -406,21 +507,24 @@ async def send(db, prep: dict, *, cwd: str, runner=run_headless) -> dict:
 def find_post_prompt(channel: str, ticket_key: str, oldest: float, what: str = "a Swarm handoff") -> str:
     return (
         f"Call {READ_TOOL} once with channel_id {channel!r}, oldest \"{oldest:.6f}\", limit 50, response_format "
-        "\"concise\". Do not call any other tool and never send, react or write anything. Look for a top-level "
+        "\"concise\". " + load_note(READ_TOOL)
+        + "Do not call any other tool and never send, react or write anything. Look for a top-level "
         f"message whose text starts with \"{PREFIX}\" and names {ticket_key} as {what}. Reply with ONLY "
         'one JSON object, no prose and no code fence: {"ok": true|false, "error": string|null, "ts": "<that '
-        'message\'s ts, or null if there is none>", "permalink": string|null}'
+        'message\'s ts, or null if there is none>", "permalink": string|null}. ok is true whenever the read '
+        "worked, including when no such message is there (then ts is null); ok is false only when the read failed."
     )
 
 
 def find_post(channel: str, ticket_key: str, since, *, cwd: str, runner=run_headless,
-              what: str = "a Swarm handoff") -> dict:
+              what: str = "a Swarm handoff", sleep=None) -> dict:
     """Whether ``ticket_key``'s handoff was posted in the DM since ``since``
     (the send lease's start). Read-only; a failed read says so, never "no post"."""
     from .qa_router import _utc
 
     oldest = _utc(since).timestamp() - 60
-    out = runner(_claude_cmd(find_post_prompt(channel, ticket_key, oldest, what), READ_TOOL, WRITE_TOOLS), cwd=cwd)
+    cmd = _claude_cmd(find_post_prompt(channel, ticket_key, oldest, what), READ_ALLOWLIST, WRITE_TOOLS)
+    out = run_read(cmd, slack_read_tools(READ_TOOL), cwd=cwd, runner=runner, sleep=sleep)
     if out.get("ok") and out.get("ts") and not _is_ts(out["ts"]):
         return {"ok": False, "error": f"unreadable ts {out['ts']!r}"}
     return out

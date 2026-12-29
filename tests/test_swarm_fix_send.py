@@ -434,7 +434,7 @@ async def test_the_tracker_records_a_fix_pr_and_a_notification_read_only(db, mon
     lines = await swarm_fix_followup.sweep(db, cwd=".", runner=runner, read_pr=GOOD_PR, notify=boom)
     assert len(lines) == 1 and "pr_opened" in lines[0]
     [cmd] = runner.cmds
-    assert cmd[cmd.index("--allowedTools") + 1] == swarm_fix_followup.THREAD_TOOL
+    assert cmd[cmd.index("--allowedTools") + 1] == swarm_autosend.read_allowlist(swarm_fix_followup.THREAD_TOOL)
     assert swarm_autosend.SEND_TOOL in cmd[cmd.index("--disallowedTools") + 1]
     row = await db[swarm_fix_brief.COLLECTION].find_one({"_id": row_id})
     assert row["state"] == "pr_opened" and row["fix_pr_url"] == FIX_PR
