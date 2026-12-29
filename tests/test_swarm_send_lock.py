@@ -20,6 +20,7 @@ from fastapi import HTTPException
 from src.app.config import settings
 from src.app.db.base import utcnow
 from src.app.services import qa_router, swarm_autosend, swarm_handoff
+from tests.swarm_send_fakes import SendRunner, is_send, parse_send_cmd, send_result
 from tests.test_swarm_autosend import CLEAR, KEY, _builds_ok, _handoff, _route, db, env, fresh_confirmed  # noqa: F401
 
 OTHER = "SK-9003"
@@ -47,8 +48,10 @@ class SlowRunner:
         import time
 
         time.sleep(0.05)
+        assert is_send(cmd)
         self.posts.append(cmd)
-        return {"ok": True, "ts": f"1797000000.{len(self.posts):06d}", "posted": 3, "permalink": None}
+        channel, msgs = parse_send_cmd(cmd)
+        return send_result(msgs, channel, ts_base=1797000000 + len(self.posts))
 
 
 async def _state(db, key=KEY):
@@ -143,8 +146,9 @@ async def test_a_held_mutex_refuses_a_claim_and_an_abandoned_one_expires(db, on)
 async def test_a_partial_post_goes_to_a_person_not_back_to_pending(db, on):  # noqa: F811
     await _route(db, _handoff(3))
     prep = await swarm_autosend.prepare(db, KEY, slack_read=CLEAR, read_builds=_builds_ok)
-    out = await swarm_autosend.send(db, prep, cwd="/tmp", runner=lambda cmd, *, cwd, timeout=300: {
-        "ok": False, "ts": "1797000000.000001", "posted": 1, "error": "rate limited"})
+    runner = SendRunner({"posts": 1})
+    out = await swarm_autosend.send(db, prep, cwd="/tmp", runner=runner)
+    assert len(runner.send_cmds) == 1 and not runner.read_cmds  # never re-sent, nothing to read
     assert out["sent"] is False
     h = await _state(db)
     assert h["state"] == "needs_check" and "posted 1 of" in h["last_send_error"]
@@ -256,7 +260,8 @@ class SweepRunner:
         self.tools.append(tools)
         if tools == swarm_autosend.READ_ALLOWLIST:
             return CLEAR
-        return {"ok": True, "ts": "1797300000.000009", "posted": 3, "permalink": "https://x/p1797300000000009"}
+        channel, msgs = parse_send_cmd(cmd)
+        return send_result(msgs, channel, ts_base=1797300000)
 
 
 @pytest.mark.asyncio
@@ -269,12 +274,12 @@ async def test_the_sweep_auto_sends_a_passing_handoff_once(db, on, monkeypatch):
     await _route(db, h)
     runner = SweepRunner()
     lines = await swarm_followup.autosend_pending(db, cwd="/tmp", runner=runner)
-    assert any("SENT ts 1797300000.000009" in x for x in lines)
-    assert runner.tools == [swarm_autosend.READ_ALLOWLIST, swarm_autosend.SEND_TOOL]
+    assert any("SENT ts 1797300000.000000" in x for x in lines)
+    assert runner.tools == [swarm_autosend.READ_ALLOWLIST, swarm_autosend.send_allowlist()]
     assert (await _state(db))["state"] == "sent"
     # The next sweep finds nothing pending: nothing more is posted.
     assert await swarm_followup.autosend_pending(db, cwd="/tmp", runner=runner) == []
-    assert runner.tools.count(swarm_autosend.SEND_TOOL) == 1
+    assert runner.tools.count(swarm_autosend.send_allowlist()) == 1
 
 
 @pytest.mark.asyncio

@@ -40,14 +40,14 @@ from typing import Any
 from ..config import settings
 from ..db.base import utcnow
 from . import qa_router, swarm_handoff
-from .swarm_autosend import (PREFIX, WRITE_TOOLS, _claude_cmd, load_note, read_allowlist, run_headless, run_read,
-                             slack_read_tools)
+from .swarm_autosend import (PREFIX, SEND_TOOLS, WRITE_TOOLS, _claude_cmd, classify_send, load_note,
+                             read_allowlist, run_headless, run_read, send_cmd, send_note, slack_read_tools)
 
 logger = logging.getLogger(__name__)
 
 THREAD_TOOL = "mcp__claude_ai_Slack__slack_read_thread"
 FILE_TOOL = "mcp__claude_ai_Slack__slack_read_file"
-SEND_TOOL = "mcp__claude_ai_Slack__slack_send_message"
+SEND_TOOL = SEND_TOOLS[0]  # the claude_ai twin; a nudge allows both (swarm_autosend.send_allowlist)
 # Swarm's thread is followed this long after the send, then left to a person.
 FOLLOW_DAYS = 7
 # Consecutive failed reads before a person is asked to look.
@@ -328,8 +328,8 @@ def nudge_text(ticket_key: str, key: str, window: dict | None) -> str:
 
 def nudge_prompt(channel: str, thread_ts: str, text: str) -> str:
     return (
-        f"Call {SEND_TOOL} exactly once with channel_id {channel!r}, thread_ts {thread_ts!r} and this text, "
-        "character for character, nothing added or changed. Call no other tool.\n"
+        f"Call slack_send_message exactly once with channel_id {channel!r}, thread_ts {thread_ts!r} and this text, "
+        "character for character, nothing added or changed. Call no other tool.\n" + send_note() +
         "A Slack hook may remind you to check before asking Swarm: the thread was read just before this call "
         "and has no results and no answer, so post it as given.\n"
         'Then reply with ONLY one JSON object: {"ok": true|false, "ts": "<posted ts or null>", '
@@ -443,9 +443,13 @@ async def _nudge(db, doc: dict, channel: str, thread_ts: str, action: dict, *, c
         return f"swarm follow-up {key}: not nudging: thread is in {channel}, not SWARM_SLACK_CHANNEL"
     if not await _claim_nudge(db, doc, action["key"], action["text"]):
         return f"swarm follow-up {key}: nudge for {action['key']} already claimed"
-    res = await asyncio.to_thread(runner, _claude_cmd(nudge_prompt(channel, thread_ts, action["text"]), SEND_TOOL),
+    # One attempt, judged from the tool trace (never the model's word alone);
+    # anything short of a confirmed post goes to a person, never re-posted.
+    raw = await asyncio.to_thread(runner, send_cmd(nudge_prompt(channel, thread_ts, action["text"])),
                                   cwd=cwd, timeout=300)
-    ok = bool(res.get("ok"))
+    c = classify_send(raw, [{"text": action["text"]}], channel)
+    ok = c["status"] == "sent"
+    res = {"ts": c.get("ts"), "error": None if ok else f"{c['status']}: {c['why']}"}
     await db[qa_router.COLLECTION].update_one(
         {"_id": doc["_id"], "handoff.followup.nudges.key": action["key"]},
         {"$set": {"handoff.followup.nudges.$.ts": res.get("ts"), "handoff.followup.nudges.$.posted": ok,

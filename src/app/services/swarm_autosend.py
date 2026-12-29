@@ -31,6 +31,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 from typing import Any
 
 from fastapi import HTTPException
@@ -227,9 +228,10 @@ def send_prompt(channel: str, messages: list[dict[str, Any]]) -> str:
     payload = json.dumps(messages, ensure_ascii=False)
     return (
         "Post these Slack messages exactly as given, character for character, and nothing else.\n"
-        f"1. Call mcp__claude_ai_Slack__slack_send_message with channel_id {channel!r} and the first "
+        f"1. Call slack_send_message with channel_id {channel!r} and the first "
         "message's text. Note the ts of the posted message.\n"
         "2. Post every following message, in order, with thread_ts set to that ts.\n"
+        + send_note() +
         "Never edit, shorten or add to a message. If any call fails, stop at once.\n"
         "A Slack hook may remind you to check before asking a person or Swarm: this handoff passed every gate "
         "in code (deploy check, Swarm's slot, the DM read) and Ram approved auto-send, so post it as given.\n"
@@ -244,7 +246,8 @@ def send_prompt(channel: str, messages: list[dict[str, Any]]) -> str:
 # ---------------------------------------------------------------------------
 
 READ_TOOL = "mcp__claude_ai_Slack__slack_read_channel"
-SEND_TOOL = "mcp__claude_ai_Slack__slack_send_message"
+SEND_SUFFIX = "slack_send_message"
+SEND_TOOL = "mcp__claude_ai_Slack__" + SEND_SUFFIX
 # The same Slack workspace is reachable through two connectors: the claude.ai
 # Slack connector and the engineering plugin's Slack server. Either may still
 # be connecting when a headless run starts (both were seen alone on
@@ -266,6 +269,16 @@ WRITE_TOOLS = tuple(server + suffix for server in SLACK_SERVERS for suffix in SL
     "Bash", "WebFetch", "WebSearch", "Agent")
 # A delay before the one retry of a read the connector was not ready for.
 READ_RETRY_DELAY_S = 20
+
+# A SEND races the same way as a read (2026-12-29): it allows slack_send_message
+# on both connectors and nothing else, and denies every other Slack write on
+# both, plus the general tools.
+SEND_TOOLS = tuple(server + SEND_SUFFIX for server in SLACK_SERVERS)
+SEND_DENIED = tuple(t for t in WRITE_TOOLS if t not in SEND_TOOLS)
+# The one retry of a send that certainly posted nothing (its tool was denied,
+# not loaded, or never called), after the connector had time to come up.
+SEND_RETRY_DELAY_S = 20
+SEND_TIMEOUT_S = 600
 
 
 def slack_read_tools(*tools: str) -> tuple[str, ...]:
@@ -292,6 +305,52 @@ def load_note(*tools: str) -> str:
     return (f"If a tool is not loaded yet, load it with ToolSearch query \"select:{','.join(names)}\" "
             "(the same read-only tool on two Slack connectors; either may still be connecting) and use "
             "whichever loaded, preferring the claude_ai one. ")
+
+
+def slack_send_tools(*tools: str) -> tuple[str, ...]:
+    """``slack_send_message`` on both connectors. Refuses anything else (any
+    other write, any read, a third server), so a send allowlist can carry
+    exactly one kind of write: the message post."""
+    for tool in tools or SEND_TOOLS:
+        server, _, suffix = tool.rpartition("__")
+        if suffix != SEND_SUFFIX or server + "__" not in SLACK_SERVERS:
+            raise ValueError(f"{tool} is not a Slack send tool")
+    return SEND_TOOLS
+
+
+def send_allowlist(*tools: str) -> str:
+    """The ``--allowedTools`` value for a Slack send: both send twins, nothing else."""
+    return ",".join(slack_send_tools(*tools))
+
+
+def check_send_cmd(cmd: list[str]) -> None:
+    """Refuse (``ValueError``) a send command that allows anything but the two
+    send twins, or that does not deny every other Slack write and the general
+    tools. Run on every send before it starts."""
+    allowed = cmd[cmd.index("--allowedTools") + 1].split(",") if "--allowedTools" in cmd else []
+    denied = cmd[cmd.index("--disallowedTools") + 1].split(",") if "--disallowedTools" in cmd else []
+    if sorted(allowed) != sorted(SEND_TOOLS):
+        raise ValueError(f"a send may allow only {', '.join(SEND_TOOLS)}; got {', '.join(allowed) or 'nothing'}")
+    missing = [t for t in SEND_DENIED if t not in denied]
+    if missing:
+        raise ValueError(f"a send must deny {', '.join(missing)}")
+    if any(t in SEND_TOOLS for t in denied):
+        raise ValueError("a send denies its own send tool")
+
+
+def send_cmd(prompt: str) -> list[str]:
+    cmd = _claude_cmd(prompt, send_allowlist(), SEND_DENIED)
+    check_send_cmd(cmd)
+    return cmd
+
+
+def send_note() -> str:
+    """The prompt lines telling the model where the send tool may be."""
+    return (f"slack_send_message is on two Slack connectors (the same workspace, posting as the same user): "
+            f"{SEND_TOOLS[0]} and {SEND_TOOLS[1]}. Either may still be connecting. If neither is loaded, load "
+            f"them with ToolSearch query \"select:{','.join(SEND_TOOLS)}\" and use whichever loaded, preferring "
+            "the claude_ai one, and the same one for every message. Never post the same message twice, and call "
+            "no other Slack tool.\n")
 
 
 READ_ALLOWLIST = read_allowlist(READ_TOOL)
@@ -351,10 +410,48 @@ def _inner_json(text: str) -> dict | None:
     return inner if isinstance(inner, dict) and "ok" in inner else None
 
 
+def _block_text(content) -> str:
+    """A tool_result's content as text (a string, or a list of text blocks)."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(b.get("text") or "" for b in content if isinstance(b, dict))
+    return ""
+
+
+def _trace(events: list[dict]) -> list[dict] | None:
+    """Every tool call in a stream, in order: ``{"id", "name", "input",
+    "status": "ok"|"error"|"pending", "text"}`` (``pending``: no result came
+    back). None when the output carries no assistant messages (not stream-json)."""
+    if not any(e.get("type") == "assistant" for e in events):
+        return None
+    calls: dict[str, dict] = {}
+    order: list[dict] = []
+    for e in events:
+        for block in (e.get("message") or {}).get("content") or []:
+            if not isinstance(block, dict):
+                continue
+            if e.get("type") == "assistant" and block.get("type") == "tool_use":
+                c = {"id": block.get("id"), "name": block.get("name"), "input": block.get("input") or {},
+                     "status": "pending", "text": ""}
+                calls[block.get("id")] = c
+                order.append(c)
+            elif e.get("type") == "user" and block.get("type") == "tool_result":
+                c = calls.get(block.get("tool_use_id"))
+                if c is not None:
+                    c["status"] = "error" if block.get("is_error") else "ok"
+                    c["text"] = _block_text(block.get("content"))[:2000]
+    return order
+
+
 def _result_json(stdout: str) -> dict:
     """The agent's JSON answer from ``claude -p`` output (stream-json lines, or
     the single object of ``--output-format json``): the final message if it is
-    the answer, else the newest earlier assistant message that is."""
+    the answer, else the newest earlier assistant message that is.
+
+    With stream-json the tool trace rides along (``_tool_calls``,
+    ``_tools_used``, ``_tools_ok``), also when the run failed or the answer is
+    missing: a send is judged by what its tools did, not by what the model said."""
     stdout = stdout.strip()
     try:
         events = [json.loads(stdout)]
@@ -363,8 +460,16 @@ def _result_json(stdout: str) -> dict:
     outer = next((e for e in reversed(events) if e.get("type") == "result" or "is_error" in e), None)
     if outer is None:
         raise ValueError("no result event in the output")
+    trace = _trace(events)
+    extra: dict[str, Any] = {"_cost_usd": outer.get("total_cost_usd"),
+                             "_permission_denials": outer.get("permission_denials") or []}
+    if trace is not None:
+        extra["_tool_calls"] = trace
+        extra["_tools_used"] = [c["name"] for c in trace]
+        extra["_tools_ok"] = [c["name"] for c in trace if c["status"] == "ok" and c["name"]]
     if outer.get("is_error"):
-        return {"ok": False, "error": f"claude -p failed: {outer.get('subtype')}: {str(outer.get('result'))[:200]}"}
+        return {"ok": False, "error": f"claude -p failed: {outer.get('subtype')}: {str(outer.get('result'))[:200]}",
+                **extra}
     texts = [outer.get("result") or ""]
     for e in reversed(events):
         if e.get("type") == "assistant":
@@ -373,25 +478,11 @@ def _result_json(stdout: str) -> dict:
                     texts.append(block.get("text") or "")
     inner = next((x for x in map(_inner_json, texts) if x is not None), None)
     if inner is None:
-        raise ValueError(f"no JSON object in the answer: {texts[0][:160]!r}")
-    inner["_cost_usd"] = outer.get("total_cost_usd")
-    inner["_permission_denials"] = outer.get("permission_denials") or []
-    if any(e.get("type") == "assistant" for e in events):
-        # The tool trace (stream-json only): which tools the model called and
-        # which of those calls came back without an error.
-        calls: dict[str, str] = {}
-        succeeded: list[str] = []
-        for e in events:
-            for block in (e.get("message") or {}).get("content") or []:
-                if not isinstance(block, dict):
-                    continue
-                if e.get("type") == "assistant" and block.get("type") == "tool_use":
-                    calls[block.get("id")] = block.get("name")
-                elif e.get("type") == "user" and block.get("type") == "tool_result" and not block.get("is_error"):
-                    succeeded.append(calls.get(block.get("tool_use_id")))
-        inner["_tools_used"] = list(calls.values())
-        inner["_tools_ok"] = [t for t in succeeded if t]
-    return inner
+        if trace is None:
+            raise ValueError(f"no JSON object in the answer: {texts[0][:160]!r}")
+        return {"ok": False, "error": f"no JSON object in the answer: {texts[0][:160]!r}", "_no_answer": True,
+                **extra}
+    return {**inner, **extra}
 
 
 def run_headless(cmd: list[str], *, cwd: str, timeout: int = 300) -> dict:
@@ -402,7 +493,9 @@ def run_headless(cmd: list[str], *, cwd: str, timeout: int = 300) -> dict:
         with open("/dev/null") as devnull:  # without it claude -p waits on stdin
             proc = subprocess.run(cmd, cwd=cwd, stdin=devnull, capture_output=True, text=True,
                                   timeout=timeout, env=headless_env())
-    except (OSError, subprocess.TimeoutExpired) as e:
+    except OSError as e:  # claude could not be started: nothing ran
+        return {"ok": False, "error": f"{type(e).__name__}: {e}"[:300], "_not_started": True}
+    except subprocess.TimeoutExpired as e:
         return {"ok": False, "error": f"{type(e).__name__}: {e}"[:300]}
     if proc.returncode != 0:
         return {"ok": False, "error": f"claude -p exited {proc.returncode}: {proc.stderr[-300:]}"}
@@ -455,14 +548,156 @@ def read_dm(channel: str, *, cwd: str, runner=run_headless, sleep=None) -> dict:
     return run_read(cmd, slack_read_tools(READ_TOOL), cwd=cwd, runner=runner, sleep=sleep)
 
 
-async def send(db, prep: dict, *, cwd: str, runner=run_headless) -> dict:
+# ---------------------------------------------------------------------------
+# The send: judged from the tool trace, never retried blind
+# ---------------------------------------------------------------------------
+
+# A send call that never reached Slack: dontAsk denied it, or the tool was not
+# loaded. Anything else that errors after a call started may have posted.
+_NOT_RUN_TEXT = ("No such tool available", "haven't granted", "requested permissions to use",
+                 "Permission to use", "permission denied", "Permission denied")
+_TS_KEYED = re.compile(r"""["']?\b(?:message_)?ts["']?\s*[:=]\s*["']?(\d{9,11}\.\d{6})""")
+_TS_LINK = re.compile(r"/archives/[A-Z0-9]+/p(\d{10})(\d{6})")
+_PERMALINK = re.compile(r"https://[^\s\"'<>)\]]+/archives/[^\s\"'<>)\]]+")
+
+
+def _ts_of(text: str) -> str | None:
+    m = _TS_KEYED.search(text or "")
+    if m:
+        return m.group(1)
+    m = _TS_LINK.search(text or "")
+    return f"{m.group(1)}.{m.group(2)}" if m else None
+
+
+def classify_send(out: dict, messages: list[dict], channel: str) -> dict:
+    """What one headless send did, from its stream's tool trace alone:
+
+    * ``sent``: one allowed send call per message came back without an error,
+      all to ``channel`` (``ts`` from the first call's result, else the answer);
+    * ``not_sent``: certainly nothing posted: no send call ran (none made, or
+      each was denied / not loaded), or claude never started;
+    * ``partial``: some calls posted, the rest certainly did not;
+    * ``uncertain``: a send call errored after it started, never returned, went
+      to another channel, or there is no trace at all (timeout, crash,
+      garbled output): it may have posted.
+
+    The model's own ``ok`` / ``posted`` are never trusted on their own."""
+    n = len(messages)
+    calls = out.get("_tool_calls")
+    if calls is None:
+        if out.get("_not_started"):
+            return {"status": "not_sent", "confirmed": 0, "why": f"claude did not start: {out.get('error')}"}
+        return {"status": "uncertain", "confirmed": 0,
+                "why": f"no tool trace to judge the send by ({out.get('error') or 'no answer'})"}
+    denials = [d for d in out.get("_permission_denials") or [] if isinstance(d, dict)]
+    denied_ids = {d.get("tool_use_id") for d in denials if d.get("tool_use_id")}
+    denied_names = {d.get("tool_name") for d in denials}
+
+    def never_ran(c: dict) -> bool:
+        return c["status"] == "error" and (c["id"] in denied_ids or c["name"] in denied_names
+                                           or any(t in c["text"] for t in _NOT_RUN_TEXT))
+    ok, unsure, skipped = [], [], []
+    for c in calls:
+        suffix = (c["name"] or "").rpartition("__")[2]
+        if c["name"] in SEND_TOOLS:
+            if never_ran(c):
+                skipped.append(c)
+            elif c["status"] == "ok" and c["input"].get("channel_id") == channel:
+                ok.append(c)
+            else:
+                unsure.append(c)
+        elif suffix in SLACK_WRITE_SUFFIXES and not never_ran(c):
+            unsure.append(c)  # another Slack write that was not refused: never expected
+    ts = (_ts_of(ok[0]["text"]) if ok else None) or (out.get("ts") if ok and _is_ts(out.get("ts")) else None)
+    m = _PERMALINK.search(ok[0]["text"]) if ok else None
+    permalink = m.group(0) if m else (out.get("permalink") if ok else None)
+    base = {"confirmed": len(ok), "ts": ts, "permalink": permalink}
+    if unsure:
+        c = unsure[0]
+        what = {"pending": "never returned", "ok": f"went to {c['input'].get('channel_id')!r}, not {channel!r}",
+                "error": f"failed after it started: {c['text'][:160]}"}[c["status"]]
+        return {**base, "status": "uncertain", "why": f"{c['name']} {what}"}
+    if len(ok) == n:
+        return {**base, "status": "sent", "why": f"{n} send call(s) succeeded"}
+    if not ok:
+        detail = (f"denied: {', '.join(sorted(filter(None, denied_names)))}" if denied_names
+                  else f"tools called: {', '.join(filter(None, out.get('_tools_used') or [])) or 'none'}")
+        why = out.get("error") if not out.get("ok") else None
+        return {**base, "status": "not_sent", "why": f"no send ran ({detail}){f': {why}' if why else ''}"}
+    return {**base, "status": "partial", "why": f"posted {len(ok)} of {n} messages"}
+
+
+async def run_send(messages: list[dict], prompt: str, *, channel: str, ticket_key: str, since, what: str,
+                   cwd: str, runner=run_headless, renew, sleep=None, read_sleep=None) -> dict:
+    """Post ``messages`` once, under a send lease the caller already holds.
+
+    Returns ``{"to": "sent"|"not_sent"|"needs_check"|"lease_lost", "ts",
+    "permalink", "error", "attempts": [...], "resolved_by": "trace"|"find_post"}``.
+
+    * Only a trace showing every message posted is ``sent``.
+    * A certain miss (no send ran) retries once, after ``SEND_RETRY_DELAY_S``,
+      with both twins still allowed; a second miss is ``not_sent``.
+    * An uncertain outcome is never retried: the DM is read (``find_post``).
+      The post found -> ``sent``; no post or no read -> ``needs_check``.
+    * A partial post -> ``needs_check``.
+    * ``renew()`` (async, True while the lease is still ours) extends the lease
+      before each further step; once it is lost nothing more is done.
+    """
+    bad = [i for i, m in enumerate(messages) if not str(m.get("text") or "").startswith(PREFIX)]
+    if bad:
+        raise ValueError(f"message(s) {bad} do not start with {PREFIX!r}")
+    cmd = send_cmd(prompt)
+    attempts: list[dict] = []
+    lost = {"to": "lease_lost", "ts": None, "permalink": None, "attempts": attempts, "resolved_by": None,
+            "error": "the send lease was no longer ours; nothing more was done"}
+    for attempt in (1, 2):
+        out = await asyncio.to_thread(runner, cmd, cwd=cwd, timeout=SEND_TIMEOUT_S)
+        c = classify_send(out, messages, channel)
+        attempts.append({"attempt": attempt, "status": c["status"], "why": c["why"][:300],
+                         "confirmed": c["confirmed"], "cost_usd": out.get("_cost_usd")})
+        res = {"ts": c.get("ts"), "permalink": c.get("permalink"), "attempts": attempts, "resolved_by": "trace"}
+        if c["status"] == "sent":
+            return {**res, "to": "sent", "error": None}
+        if c["status"] == "partial":
+            return {**res, "to": "needs_check",
+                    "error": (f"posted {c['confirmed']} of {len(messages)} messages (top ts {c.get('ts')}): check "
+                              "the DM, then mark it sent or run it locally")}
+        if c["status"] == "uncertain":
+            if c["confirmed"]:
+                return {**res, "to": "needs_check",
+                        "error": (f"posted {c['confirmed']} of {len(messages)} messages for sure (top ts "
+                                  f"{c.get('ts')}); the rest is uncertain ({c['why']}): check the DM")[:300]}
+            if not await renew():
+                return lost
+            found = await asyncio.to_thread(find_post, channel, ticket_key, since, cwd=cwd, runner=runner,
+                                            what=what, sleep=read_sleep)
+            res["resolved_by"] = "find_post"
+            if found.get("ok") and found.get("ts"):
+                return {**res, "to": "sent", "ts": found["ts"], "permalink": found.get("permalink"), "error": None,
+                        "note": f"the send's result was uncertain ({c['why']}); its post was found in the DM"[:300]}
+            seen = "no post in the DM yet" if found.get("ok") else f"the DM could not be read ({found.get('error')})"
+            return {**res, "to": "needs_check",
+                    "error": (f"the send's result was uncertain ({c['why']}) and {seen}: check the DM, then "
+                              "mark it sent or run it locally; not re-sent")[:300]}
+        # not_sent: certain nothing posted
+        if attempt == 2:
+            first = attempts[0]["why"]
+            return {**res, "to": "not_sent", "error": f"{c['why']} (retried once; first try: {first})"[:300]}
+        await (sleep or asyncio.sleep)(SEND_RETRY_DELAY_S)
+        if not await renew():
+            return lost
+    raise AssertionError("unreachable")
+
+
+async def send(db, prep: dict, *, cwd: str, runner=run_headless, sleep=None, read_sleep=None) -> dict:
     """The real send. Refuses unless the flag is on and every gate passed.
 
     Claims the handoff under the send lock first (``swarm_handoff.claim_send``:
     ``pending_approval`` -> ``sending`` with a lease, only while Swarm's slot is
     free), so the Send button, mark-sent and any number of auto-send runs can
-    never both post. A post that failed before anything landed returns the
-    handoff to pending; a partial post goes to ``needs_check`` for a person.
+    never both post. Then `run_send`: a send that certainly posted nothing
+    returns the handoff to pending; a partial or uncertain one that the DM
+    read cannot settle goes to ``needs_check`` for a person; never re-sent.
     """
     if not settings.swarm_autosend_enabled:
         raise RuntimeError("SWARM_AUTOSEND_ENABLED is off: dry run only")
@@ -476,26 +711,30 @@ async def send(db, prep: dict, *, cwd: str, runner=run_headless) -> dict:
     except HTTPException as e:
         detail = e.detail if isinstance(e.detail, dict) else {"message": str(e.detail)}
         return {"sent": False, "ok": False, "claimed": False, "error": detail.get("message")}
-    out = await asyncio.to_thread(runner, _claude_cmd(send_prompt(prep["channel"], prep["messages"]), SEND_TOOL),
-                                  cwd=cwd, timeout=600)
-    if not out.get("ok") or out.get("posted") != len(prep["messages"]):
-        # A partial post is said, not retried: a person checks the DM first.
-        if not out.get("posted"):
-            await swarm_handoff.finish_send(db, doc, "pending_approval", by=by, extra={
-                "handoff.last_send_error": f"auto-send: {out.get('error')}"[:300]})
-        else:
-            await swarm_handoff.finish_send(db, doc, "needs_check", by=by, extra={
-                "handoff.last_send_error": (f"auto-send posted {out.get('posted')} of {len(prep['messages'])} "
-                                            f"messages (top ts {out.get('ts')}): check the DM, then mark it "
-                                            f"sent or run it locally. {out.get('error') or ''}")[:300]})
+    since = (doc["handoff"].get("send_lease") or {}).get("at") or doc["handoff"].get("state_at")
+    res = await run_send(prep["messages"], send_prompt(prep["channel"], prep["messages"]), channel=prep["channel"],
+                         ticket_key=doc["ticket_key"], since=since, what="a Swarm handoff", cwd=cwd, runner=runner,
+                         renew=lambda: swarm_handoff.renew_lease(db, doc), sleep=sleep, read_sleep=read_sleep)
+    out = {"ok": res["to"] == "sent", "ts": res.get("ts"), "permalink": res.get("permalink"),
+           "error": res.get("error"), "attempts": res["attempts"], "resolved_by": res.get("resolved_by")}
+    if res["to"] == "lease_lost":
+        return {"sent": False, "claimed": True, **out}
+    if res["to"] == "not_sent":
+        await swarm_handoff.finish_send(db, doc, "pending_approval", by=by, extra={
+            "handoff.last_send_error": f"auto-send: {res['error']}"[:300]})
+        return {"sent": False, **out}
+    if res["to"] == "needs_check":
+        await swarm_handoff.finish_send(db, doc, "needs_check", by=by, extra={
+            "handoff.last_send_error": f"auto-send: {res['error']}"[:300]})
         return {"sent": False, **out}
     from ..db.base import utcnow
 
+    sent = {"at": utcnow(), "by": {"kind": "agent", "name": "swarm-autosend"}, "channel": prep["channel"],
+            "by_hand": False, "ts": res.get("ts"), "permalink": res.get("permalink")}
+    if res.get("note"):
+        sent["note"] = res["note"]
     await swarm_handoff.finish_send(db, doc, "sent", by=by, extra={
-        "handoff.sent": {"at": utcnow(), "by": {"kind": "agent", "name": "swarm-autosend"},
-                         "channel": prep["channel"], "by_hand": False, "ts": out.get("ts"),
-                         "permalink": out.get("permalink")},
-        "handoff.last_send_error": None})
+        "handoff.sent": sent, "handoff.last_send_error": None})
     return {"sent": True, **out}
 
 

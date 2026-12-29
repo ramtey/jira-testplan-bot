@@ -13,6 +13,7 @@ from mongomock_motor import AsyncMongoMockClient
 from src.app.config import settings
 from src.app.db.base import utcnow
 from src.app.services import qa_router, swarm_autosend, swarm_handoff
+from tests.swarm_send_fakes import CLAUDE_AI, PLUGIN, SendRunner, parse_send_cmd, send_result, send_stream
 
 KEY = "SK-9001"
 CH = "D0TEST"
@@ -60,6 +61,10 @@ async def _route(db, handoff: dict, key: str = KEY, **extra) -> None:
 CLEAR = {"ok": True, "self_user_id": "URAM", "messages": [
     {"ts": "3", "user_id": "URAM", "reactions": ["white_check_mark"], "has_hourglass_text": False},
     {"ts": "2", "user_id": "USWARM", "reactions": [], "has_hourglass_text": False}]}
+
+
+async def _nosleep(s):
+    return None
 
 
 async def _builds_ok(key):
@@ -298,26 +303,28 @@ async def test_with_the_flag_on_a_send_posts_the_exact_messages_and_marks_it_sen
 
     def runner(cmd, *, cwd, timeout=300):
         seen["cmd"] = cmd
-        return {"ok": True, "ts": "123.4", "posted": len(prep["messages"]), "permalink": None}
+        return send_result(prep["messages"], CH)
     out = await swarm_autosend.send(db, prep, cwd="/tmp", runner=runner)
     assert out["sent"] is True
     cmd = seen["cmd"]
-    assert cmd[cmd.index("--allowedTools") + 1] == swarm_autosend.SEND_TOOL
+    assert cmd[cmd.index("--allowedTools") + 1] == swarm_autosend.send_allowlist()
     assert json.dumps(prep["messages"], ensure_ascii=False) in cmd[2]
     h = (await qa_router.latest_for_ticket(db, KEY))["handoff"]
-    assert h["state"] == "sent" and h["sent"]["ts"] == "123.4" and h["sent"]["by"]["kind"] == "agent"
+    assert h["state"] == "sent" and h["sent"]["ts"] == "1797000000.000000" and h["sent"]["by"]["kind"] == "agent"
 
 
 @pytest.mark.asyncio
-async def test_a_failed_send_returns_the_handoff_to_pending(db, env, fresh_confirmed, monkeypatch):
+async def test_a_send_that_certainly_posted_nothing_twice_returns_the_handoff_to_pending(db, env, fresh_confirmed,
+                                                                                       monkeypatch):
     monkeypatch.setattr(settings, "swarm_autosend_enabled", True)
     await _route(db, _handoff(3))
     prep = await swarm_autosend.prepare(db, KEY, slack_read=CLEAR, read_builds=_builds_ok)
-    out = await swarm_autosend.send(db, prep, cwd="/tmp",
-                                    runner=lambda cmd, *, cwd, timeout=300: {"ok": False, "error": "not_authed"})
-    assert out["sent"] is False
+    runner = SendRunner({"denied": True}, {"missing": True, "tool": PLUGIN})
+    out = await swarm_autosend.send(db, prep, cwd="/tmp", runner=runner, sleep=_nosleep)
+    assert out["sent"] is False and len(runner.send_cmds) == 2 and not runner.read_cmds
     h = (await qa_router.latest_for_ticket(db, KEY))["handoff"]
-    assert h["state"] == "pending_approval" and "not_authed" in h["last_send_error"]
+    assert h["state"] == "pending_approval" and "retried once" in h["last_send_error"]
+    assert "denied: " + CLAUDE_AI in h["last_send_error"]
 
 
 # --- the DM read through a real (stubbed) claude -p stream ------------------
@@ -458,3 +465,225 @@ def test_without_our_own_user_id_an_hourglass_in_the_newest_message_still_reads_
     assert swarm_autosend.slack_marker_busy(read)["ok"] is False
     read["messages"][0]["has_hourglass_text"] = False
     assert swarm_autosend.slack_marker_busy(read)["ok"] is True
+
+
+# --- the SEND through a real (stubbed) claude -p stream ---------------------
+# 2026-12-29: the send raced the same way as the read (17c189f): only the
+# claude.ai send was allowed, so a run where the plugin's Slack loaded first
+# posted nothing. A send now allows slack_send_message on both connectors and
+# nothing else, is judged by its tool trace, and is never re-sent blind.
+
+
+async def _sending_prep(db, monkeypatch, n: int = 3):
+    monkeypatch.setattr(settings, "swarm_autosend_enabled", True)
+    monkeypatch.setattr(settings, "swarm_send_lease_minutes", 15)
+    await _route(db, _handoff(n))
+    return await swarm_autosend.prepare(db, KEY, slack_read=CLEAR, read_builds=_builds_ok)
+
+
+async def _send(db, prep, runner):
+    return await swarm_autosend.send(db, prep, cwd="/tmp", runner=runner, sleep=_nosleep, read_sleep=lambda s: None)
+
+
+async def _h(db):
+    return (await qa_router.latest_for_ticket(db, KEY))["handoff"]
+
+
+def test_the_send_allowlist_holds_only_slack_send_message_on_both_connectors():
+    assert swarm_autosend.SEND_TOOLS == ("mcp__claude_ai_Slack__slack_send_message",
+                                         "mcp__plugin_engineering_slack__slack_send_message")
+    assert swarm_autosend.send_allowlist().split(",") == list(swarm_autosend.SEND_TOOLS)
+    assert swarm_autosend.send_allowlist(PLUGIN) == swarm_autosend.send_allowlist()
+    for bad in ("mcp__claude_ai_Slack__slack_send_message_draft", "mcp__plugin_engineering_slack__slack_add_reaction",
+                "mcp__claude_ai_Slack__slack_schedule_message", swarm_autosend.READ_TOOL, "Bash",
+                "mcp__other_slack__slack_send_message"):
+        with pytest.raises(ValueError):
+            swarm_autosend.slack_send_tools(bad)
+    cmd = swarm_autosend.send_cmd("post it")
+    denied = cmd[cmd.index("--disallowedTools") + 1].split(",")
+    assert not set(denied) & set(swarm_autosend.SEND_TOOLS)
+    for server in swarm_autosend.SLACK_SERVERS:  # every other write is denied on both connectors
+        for suffix in swarm_autosend.SLACK_WRITE_SUFFIXES:
+            if suffix != "slack_send_message":
+                assert server + suffix in denied
+    assert {"Bash", "WebFetch", "WebSearch", "Agent"} <= set(denied)
+    # A send command carrying anything more (or denying less) is refused before it runs.
+    wider = list(cmd)
+    wider[wider.index("--allowedTools") + 1] += ",mcp__claude_ai_Slack__slack_add_reaction"
+    with pytest.raises(ValueError):
+        swarm_autosend.check_send_cmd(wider)
+    narrower = list(cmd)
+    narrower[narrower.index("--disallowedTools") + 1] = "Bash"
+    with pytest.raises(ValueError):
+        swarm_autosend.check_send_cmd(narrower)
+
+
+def test_every_send_prompt_names_both_twins_and_keeps_the_messages_exact():
+    from src.app.services import swarm_fix_send, swarm_followup
+
+    msgs = [{"where": "top", "text": "[agent] hi"}, {"where": "thread", "text": "[agent] part 1/1"}]
+    for prompt in (swarm_autosend.send_prompt(CH, msgs), swarm_fix_send.send_prompt(CH, msgs),
+                   swarm_followup.nudge_prompt(CH, "1797000000.000001", "[agent] any news?")):
+        assert all(t in prompt for t in swarm_autosend.SEND_TOOLS) and f"channel_id {CH!r}" in prompt
+    assert json.dumps(msgs, ensure_ascii=False) in swarm_autosend.send_prompt(CH, msgs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", [CLAUDE_AI, PLUGIN])
+async def test_a_send_on_either_connector_is_sent_with_the_ts_from_its_trace(db, env, fresh_confirmed, monkeypatch,
+                                                                            tool):
+    prep = await _sending_prep(db, monkeypatch)
+    runner = SendRunner({"tool": tool, "ts_base": 1797400000})
+    out = await _send(db, prep, runner)
+    assert out["sent"] is True and out["resolved_by"] == "trace" and len(runner.send_cmds) == 1
+    assert not runner.read_cmds
+    h = await _h(db)
+    assert h["state"] == "sent" and h["sent"]["ts"] == "1797400000.000000" and h["send_lease"] is None
+    assert h["sent"]["permalink"].endswith("/p1797400000000000")
+    # Every message posted starts with "[agent] " and is passed verbatim.
+    _, msgs = parse_send_cmd(runner.send_cmds[0])
+    assert msgs == prep["messages"] and all(m["text"].startswith("[agent] ") for m in msgs)
+
+
+@pytest.mark.asyncio
+async def test_a_denied_twin_is_retried_once_and_the_retry_posts(db, env, fresh_confirmed, monkeypatch):
+    prep = await _sending_prep(db, monkeypatch)
+    runner = SendRunner({"denied": True, "tool": PLUGIN}, {"tool": CLAUDE_AI})
+    slept = []
+
+    async def sleep(s):
+        slept.append(s)
+    out = await swarm_autosend.send(db, prep, cwd="/tmp", runner=runner, sleep=sleep)
+    assert out["sent"] is True and len(runner.send_cmds) == 2 and not runner.read_cmds
+    assert slept == [swarm_autosend.SEND_RETRY_DELAY_S]
+    assert [a["status"] for a in out["attempts"]] == ["not_sent", "sent"]
+    assert (await _h(db))["state"] == "sent"
+
+
+@pytest.mark.asyncio
+async def test_a_claimed_success_with_no_send_call_is_not_trusted(db, env, fresh_confirmed, monkeypatch):
+    prep = await _sending_prep(db, monkeypatch)
+    lie = {"ok": True, "ts": "1797000000.000000", "posted": 3, "permalink": None, "error": None}
+    runner = SendRunner({"posts": 0, "answer": lie}, {"posts": 0, "answer": lie})
+    out = await _send(db, prep, runner)
+    assert out["sent"] is False and len(runner.send_cmds) == 2
+    assert (await _h(db))["state"] == "pending_approval"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", [
+    {"fail_at": 0, "fail_text": "upstream timeout"},                     # errored after the call started
+    {"pending_at": 0},                                                    # the call never returned
+    {"ok": False, "error": "TimeoutExpired: claude -p timed out"},       # no trace at all
+    {"to_channel": "C0WRONG"},                                            # posted, but not to Swarm's DM
+])
+async def test_an_uncertain_send_found_in_the_dm_is_marked_sent_and_never_resent(db, env, fresh_confirmed,
+                                                                                 monkeypatch, first):
+    prep = await _sending_prep(db, monkeypatch)
+    runner = SendRunner(first, read={"ok": True, "error": None, "ts": "1797000000.000777",
+                                     "permalink": "https://x/p1797000000000777"})
+    out = await _send(db, prep, runner)
+    assert out["sent"] is True and out["resolved_by"] == "find_post"
+    assert len(runner.send_cmds) == 1 and len(runner.read_cmds) == 1  # read, never re-sent
+    h = await _h(db)
+    assert h["state"] == "sent" and h["sent"]["ts"] == "1797000000.000777" and "uncertain" in h["sent"]["note"]
+
+
+@pytest.mark.asyncio
+async def test_an_uncertain_send_with_no_post_in_the_dm_needs_a_person_and_is_not_resent(db, env, fresh_confirmed,
+                                                                                         monkeypatch):
+    prep = await _sending_prep(db, monkeypatch)
+    runner = SendRunner({"pending_at": 0}, read={"ok": True, "error": None, "ts": None, "permalink": None})
+    out = await _send(db, prep, runner)
+    assert out["sent"] is False and len(runner.send_cmds) == 1 and len(runner.read_cmds) == 1
+    h = await _h(db)
+    assert h["state"] == "needs_check" and "no post in the DM yet" in h["last_send_error"]
+    assert "not re-sent" in h["last_send_error"]
+
+
+@pytest.mark.asyncio
+async def test_an_uncertain_send_with_an_unreadable_dm_needs_a_person(db, env, fresh_confirmed, monkeypatch):
+    prep = await _sending_prep(db, monkeypatch)
+    runner = SendRunner({"ok": False, "error": "claude -p exited 1: boom"},
+                        read={"ok": False, "error": "MCP connect timeout"})
+    out = await _send(db, prep, runner)
+    assert out["sent"] is False and len(runner.send_cmds) == 1
+    h = await _h(db)
+    assert h["state"] == "needs_check" and "could not be read" in h["last_send_error"]
+
+
+@pytest.mark.asyncio
+async def test_a_partial_post_needs_a_person_without_a_read_or_a_resend(db, env, fresh_confirmed, monkeypatch):
+    prep = await _sending_prep(db, monkeypatch)
+    for spec in ({"fail_at": 1, "fail_text": "<tool_use_error>No such tool available</tool_use_error>"},
+                 {"fail_at": 2}):  # part 2 certainly did not post / part 3 may have
+        await db[qa_router.COLLECTION].delete_many({})
+        prep = await _sending_prep(db, monkeypatch)
+        runner = SendRunner(spec)
+        out = await _send(db, prep, runner)
+        assert out["sent"] is False and len(runner.send_cmds) == 1 and not runner.read_cmds
+        h = await _h(db)
+        assert h["state"] == "needs_check" and "of 3 messages" in h["last_send_error"]
+
+
+@pytest.mark.asyncio
+async def test_a_lost_lease_stops_the_send_before_the_retry(db, env, fresh_confirmed, monkeypatch):
+    prep = await _sending_prep(db, monkeypatch)
+
+    async def sleep(s):  # the lease is settled by someone else meanwhile
+        await db[qa_router.COLLECTION].update_one({"ticket_key": KEY}, {"$set": {
+            "handoff.state": "pending_approval", "handoff.send_lease": None}})
+    runner = SendRunner({"denied": True})
+    out = await swarm_autosend.send(db, prep, cwd="/tmp", runner=runner, sleep=sleep)
+    assert out["sent"] is False and "no longer ours" in out["error"] and len(runner.send_cmds) == 1
+
+
+@pytest.mark.asyncio
+async def test_renewing_a_lease_pushes_it_out_only_for_its_owner(db, env, monkeypatch):
+    monkeypatch.setattr(settings, "swarm_send_lease_minutes", 15)
+    await _route(db, _handoff(3))
+    doc = await swarm_handoff.claim_send(db, await qa_router.latest_for_ticket(db, KEY), owner="autosend", by="t")
+    await db[qa_router.COLLECTION].update_one({"_id": doc["_id"]}, {"$set": {
+        "handoff.send_lease.expires_at": utcnow() + timedelta(minutes=1)}})
+    assert await swarm_handoff.renew_lease(db, doc) is True
+    exp = (await _h(db))["send_lease"]["expires_at"]
+    assert qa_router._utc(exp) > utcnow() + timedelta(minutes=14)
+    stranger = {**doc, "handoff": {**doc["handoff"], "send_lease": {"token": "not-mine"}}}
+    assert await swarm_handoff.renew_lease(db, stranger) is False
+
+
+@pytest.mark.asyncio
+async def test_run_send_refuses_a_message_without_the_agent_prefix():
+    async def renew():
+        return True
+    with pytest.raises(ValueError):
+        await swarm_autosend.run_send([{"where": "top", "text": "hi"}], "p", channel=CH, ticket_key=KEY,
+                                      since=utcnow(), what="x", cwd="/tmp", runner=SendRunner(), renew=renew)
+
+
+def test_classify_send_reads_the_trace_not_the_answer():
+    msgs = [{"text": "[agent] a"}, {"text": "[agent] b"}]
+    c = swarm_autosend.classify_send
+    assert c(send_result(msgs, CH), msgs, CH)["status"] == "sent"
+    assert c(send_result(msgs, CH, tool=PLUGIN), msgs, CH)["status"] == "sent"
+    assert c(send_result(msgs, CH, denied=True), msgs, CH)["status"] == "not_sent"
+    assert c(send_result(msgs, CH, missing=True), msgs, CH)["status"] == "not_sent"
+    assert c(send_result(msgs, CH, posts=1), msgs, CH)["status"] == "partial"
+    assert c(send_result(msgs, CH, fail_at=0), msgs, CH)["status"] == "uncertain"
+    assert c(send_result(msgs, CH, is_error=True), msgs, CH)["status"] == "sent"  # all posted, then the run failed
+    assert c({"ok": False, "error": "OSError", "_not_started": True}, msgs, CH)["status"] == "not_sent"
+    assert c({"ok": True, "posted": 2, "ts": "1797000000.000000"}, msgs, CH)["status"] == "uncertain"  # no trace
+    # The stream's answer is garbled, but the trace shows both posts.
+    garbled = send_stream(msgs, CH, answer={"no": "ok key"})
+    assert c(swarm_autosend._result_json(garbled), msgs, CH)["status"] == "sent"
+
+
+# --- c5 fix-brief send and the follow-up nudge use the same twins ----------
+
+
+def test_the_nudge_allows_both_twins_and_trusts_only_the_trace():
+    from src.app.services import swarm_followup
+
+    assert swarm_followup.SEND_TOOL == CLAUDE_AI
+    msgs = [{"text": "[agent] any news?"}]
+    assert swarm_autosend.classify_send(send_result(msgs, CH, tool=PLUGIN), msgs, CH)["status"] == "sent"

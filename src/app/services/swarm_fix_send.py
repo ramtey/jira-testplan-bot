@@ -256,9 +256,10 @@ def send_prompt(channel: str, msgs: list[dict[str, Any]]) -> str:
     payload = json.dumps(msgs, ensure_ascii=False)
     return (
         "Post these Slack messages exactly as given, character for character, and nothing else.\n"
-        f"1. Call {swarm_autosend.SEND_TOOL} with channel_id {channel!r} and the first message's text. "
+        f"1. Call slack_send_message with channel_id {channel!r} and the first message's text. "
         "Note the ts of the posted message.\n"
         "2. Post every following message, in order, with thread_ts set to that ts.\n"
+        + swarm_autosend.send_note() +
         "Never edit, shorten or add to a message. If any call fails, stop at once.\n"
         "A Slack hook may remind you to check before messaging: this fix brief passed every check in code "
         "(PII, plan notes, merged PR, bug ticket, repo opt-in, Swarm's slot) and Ram approved this send by hand, "
@@ -269,12 +270,14 @@ def send_prompt(channel: str, msgs: list[dict[str, Any]]) -> str:
     )
 
 
-async def send_live(db, prep: dict, *, cwd: str, runner=None, by: str = BY) -> dict:
+async def send_live(db, prep: dict, *, cwd: str, runner=None, by: str = BY, sleep=None, read_sleep=None) -> dict:
     """Post one approved brief. Refuses (``SendRefused``) unless every check
     passed; re-checks the repo allowlist itself. Claims the row under the send
     lock, so a second call (or a racing one) gets ``claimed: False`` and posts
-    nothing. A post that landed nothing returns the row to ``draft``; a
-    partial post goes to ``needs_check`` for a person."""
+    nothing. The post goes through `swarm_autosend.run_send`: one that
+    certainly landed nothing returns the row to ``draft``; a partial post, or
+    an uncertain one the DM read cannot settle, goes to ``needs_check`` for a
+    person; nothing is ever re-sent blind."""
     runner = runner or swarm_autosend.run_headless
     failed = [g for g in prep.get("gates") or [] if g["ok"] is not True]
     if failed:
@@ -302,20 +305,24 @@ async def send_live(db, prep: dict, *, cwd: str, runner=None, by: str = BY) -> d
         await swarm_handoff.finish_send(db, row, swarm_fix_brief.STATE, by=by, **kw, extra={
             "last_send_error": "the brief changed between the checks and the claim; run the checks again"})
         raise SendRefused("changed", "not sent: the brief changed between the checks and the claim")
-    cmd = swarm_autosend._claude_cmd(send_prompt(prep["channel"], msgs), swarm_autosend.SEND_TOOL)
-    out = await asyncio.to_thread(runner, cmd, cwd=cwd, timeout=600)
-    if not out.get("ok") or out.get("posted") != len(msgs):
-        if not out.get("posted"):
-            await swarm_handoff.finish_send(db, row, swarm_fix_brief.STATE, by=by, **kw, extra={
-                "last_send_error": f"send: {out.get('error')}"[:300]})
-        else:
-            await swarm_handoff.finish_send(db, row, "needs_check", by=by, **kw, extra={
-                "last_send_error": (f"posted {out.get('posted')} of {len(msgs)} messages (top ts {out.get('ts')}): "
-                                    f"check the DM before anything else. {out.get('error') or ''}")[:300]})
+    since = (row.get("send_lease") or {}).get("at") or row.get("state_at")
+    res = await swarm_autosend.run_send(
+        msgs, send_prompt(prep["channel"], msgs), channel=prep["channel"], ticket_key=row["ticket_key"],
+        since=since, what=f"a Swarm fix brief for case {row.get('case_id')}", cwd=cwd, runner=runner,
+        renew=lambda: swarm_handoff.renew_lease(db, row, **kw), sleep=sleep, read_sleep=read_sleep)
+    out = {"ok": res["to"] == "sent", "ts": res.get("ts"), "permalink": res.get("permalink"),
+           "error": res.get("error"), "attempts": res["attempts"], "resolved_by": res.get("resolved_by")}
+    if res["to"] == "lease_lost":
         return {"sent": False, "claimed": True, **out}
+    if res["to"] in ("not_sent", "needs_check"):
+        to = swarm_fix_brief.STATE if res["to"] == "not_sent" else "needs_check"
+        await swarm_handoff.finish_send(db, row, to, by=by, **kw, extra={
+            "last_send_error": f"send: {res['error']}"[:300]})
+        return {"sent": False, "claimed": True, **out}
+    sent = {"at": utcnow(), "by": {"kind": "agent", "name": "swarm-fix-send"}, "channel": prep["channel"],
+            "ts": res.get("ts"), "permalink": res.get("permalink"), "messages": len(msgs)}
+    if res.get("note"):
+        sent["note"] = res["note"]
     await swarm_handoff.finish_send(db, row, "sent", by=by, **kw, extra={
-        "dry_run": False,
-        "sent": {"at": utcnow(), "by": {"kind": "agent", "name": "swarm-fix-send"}, "channel": prep["channel"],
-                 "ts": out.get("ts"), "permalink": out.get("permalink"), "messages": len(msgs)},
-        "last_send_error": None})
+        "dry_run": False, "sent": sent, "last_send_error": None})
     return {"sent": True, "claimed": True, **out}

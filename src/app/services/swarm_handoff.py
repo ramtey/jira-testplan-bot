@@ -635,6 +635,22 @@ def lease_live(h: dict, now=None) -> bool:
     return _utc(exp) > _utc(now or utcnow())
 
 
+async def renew_lease(db, doc: dict, *, collection: str | None = None, field: str = "handoff") -> bool:
+    """Push this sender's lease out by another ``SWARM_SEND_LEASE_MINUTES``
+    while it still owns the record (``sending`` + its token), before a further
+    step of the same send (the one retry, or the DM read that settles an
+    uncertain post). False: the lease is gone (settled by someone else), so
+    the sender must do nothing more."""
+    coll = db[collection or qa_router.COLLECTION]
+    token = (_sub(doc, field).get("send_lease") or {}).get("token")
+    if not token:
+        return False
+    res = await coll.update_one(
+        {"_id": doc["_id"], _path(field, "state"): "sending", _path(field, "send_lease.token"): token},
+        {"$set": {_path(field, "send_lease.expires_at"): utcnow() + _lease_delta()}})
+    return res.matched_count == 1
+
+
 async def finish_send(db, doc: dict, state: str, *, by: str | None, extra: dict | None = None,
                       collection: str | None = None, field: str = "handoff") -> dict:
     """Leave ``sending`` for ``state`` only while this sender's lease still owns

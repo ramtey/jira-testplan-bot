@@ -17,8 +17,9 @@ import pytest
 from src.app.config import settings
 from src.app.db.base import utcnow
 from src.app.db.models.case_result import CaseResult
-from src.app.services import qa_router, swarm_followup
+from src.app.services import qa_router, swarm_autosend, swarm_followup
 from src.app.services.progress_key import build_progress_key
+from tests.swarm_send_fakes import PLUGIN, is_send, parse_send_cmd, send_result
 from tests.test_uat_runs import BODY, _live_plan, db  # noqa: F401
 
 KEY = "SK-1"
@@ -198,13 +199,16 @@ async def _sent_route(db, plan, state="sent", **fu):
 
 class Runner:
     def __init__(self, read, post=None):
-        self.read, self.post, self.calls = read, post or {"ok": True, "ts": "1797300000.000001"}, []
+        self.read, self.post, self.calls = read, post or {"ts_base": 1797300001}, []
 
     def __call__(self, cmd, *, cwd, timeout=300):
         tools = cmd[cmd.index("--allowedTools") + 1]
+        if is_send(cmd):
+            swarm_autosend.check_send_cmd(cmd)
+            self.calls.append(swarm_followup.SEND_TOOL)
+            channel, msgs = parse_send_cmd(cmd)
+            return send_result(msgs, channel, **self.post)
         self.calls.append(tools)
-        if tools == swarm_followup.SEND_TOOL:
-            return self.post
         assert swarm_followup.SEND_TOOL in cmd[cmd.index("--disallowedTools") + 1]  # reads never write
         return self.read
 
@@ -312,3 +316,20 @@ def test_a_stop_hook_turn_after_the_answer_does_not_lose_it():
     ]
     out = swarm_autosend._result_json("\n".join(json.dumps(x) for x in lines))
     assert out["ok"] is True and out["parent_user_id"] == "URAM" and out["_cost_usd"] == 0.02
+
+
+@pytest.mark.asyncio
+async def test_a_nudge_posts_on_the_plugin_twin_and_an_unconfirmed_one_goes_to_a_person(db, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(settings, "swarm_autosend_enabled", True)
+    plan = await _live_plan(db)
+    doc = await _sent_route(db, plan)
+    out = await swarm_followup.follow_one(db, doc, cwd="/tmp", runner=Runner(_read(), post={"tool": PLUGIN}),
+                                          now=SENT_AT + timedelta(hours=3))
+    assert any("nudged Swarm" in x for x in out["lines"])
+    await db[qa_router.COLLECTION].delete_many({})
+    doc = await _sent_route(db, plan)
+    runner = Runner(_read(), post={"pending_at": 0})
+    out = await swarm_followup.follow_one(db, doc, cwd="/tmp", runner=runner, now=SENT_AT + timedelta(hours=3))
+    assert runner.calls.count(swarm_followup.SEND_TOOL) == 1  # never re-posted
+    fu = (await qa_router.latest_for_ticket(db, KEY))["handoff"]["followup"]
+    assert fu["nudges"][0]["posted"] is False and "uncertain" in fu["needs_human"]

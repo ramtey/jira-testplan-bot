@@ -30,6 +30,7 @@ from src.app.db.base import utcnow
 from src.app.github_client import FileChange, PRDetails
 from src.app.services import (swarm_autosend, swarm_fix_brief, swarm_fix_followup, swarm_fix_send, swarm_followup,
                               swarm_handoff)
+from tests.swarm_send_fakes import CLAUDE_AI, PLUGIN, SendRunner, is_send, parse_send_cmd, send_result
 from tests.test_swarm_fix_brief import OWN, FakeGitHub, _failed
 from tests.test_uat_runs import db  # noqa: F401
 
@@ -48,29 +49,28 @@ def env(monkeypatch):
     monkeypatch.setattr(settings, "swarm_followup_poll_minutes", 15)
     monkeypatch.setattr(settings, "swarm_followup_enabled", True)
     monkeypatch.setattr(settings, "github_orgs", ["acme"])
+    monkeypatch.setattr(swarm_autosend, "SEND_RETRY_DELAY_S", 0)
 
 
 class Runner:
     """A headless runner: records each command, 'posts' every message."""
 
-    def __init__(self, read: dict | None = None, posted: int | None = None, delay: float = 0.0):
-        self.cmds, self.read, self.posted, self.delay = [], read, posted, delay
+    def __init__(self, read: dict | None = None, posted: int | None = None, delay: float = 0.0, tool: str = CLAUDE_AI):
+        self.cmds, self.read, self.posted, self.delay, self.tool = [], read, posted, delay, tool
 
     def __call__(self, cmd, *, cwd, timeout=300):
         import time
 
         time.sleep(self.delay)
         self.cmds.append(cmd)
-        allowed = cmd[cmd.index("--allowedTools") + 1]
-        if allowed == swarm_autosend.SEND_TOOL:
-            msgs = json.loads(cmd[2].split("Messages (JSON array): ", 1)[1])
-            n = len(msgs) if self.posted is None else self.posted
-            return {"ok": n == len(msgs), "ts": "1797000000.000100", "posted": n,
-                    "permalink": f"https://x.slack.com/archives/{CH}/p1797000000000100", "error": None}
+        if is_send(cmd):
+            swarm_autosend.check_send_cmd(cmd)
+            channel, msgs = parse_send_cmd(cmd)
+            return send_result(msgs, channel, posts=self.posted, tool=self.tool, ts_base=1797000000)
         return self.read or {"ok": True, "parent_user_id": "URAM", "replies": []}
 
     def sends(self):
-        return [c for c in self.cmds if c[c.index("--allowedTools") + 1] == swarm_autosend.SEND_TOOL]
+        return [c for c in self.cmds if is_send(c)]
 
 
 def boom(*a, **k):
@@ -173,7 +173,7 @@ async def test_a_repo_not_in_the_allowlist_is_refused_and_a_listed_one_sends(db,
     posted = json.loads(runner.sends()[0][2].split("Messages (JSON array): ", 1)[1])
     assert posted == prep["messages"] and posted[0]["text"].startswith("[agent] ")
     row = await db[swarm_fix_brief.COLLECTION].find_one({"_id": saved["id"]})
-    assert row["state"] == "sent" and row["sent"]["ts"] == "1797000000.000100" and row["send_lease"] is None
+    assert row["state"] == "sent" and row["sent"]["ts"] == "1797000000.000000" and row["send_lease"] is None
     assert row["dry_run"] is False
 
 
@@ -210,10 +210,11 @@ async def test_claim_send_dedupes_two_sends_of_one_brief(db, monkeypatch, env): 
 async def test_a_failed_post_returns_the_brief_to_draft_and_a_partial_one_needs_a_person(db, monkeypatch, env):  # noqa: F811
     b, saved = await _ready(db, monkeypatch)
     prep = await swarm_fix_send.prepare(db, b, slack_read=CLEAR, row_id=saved["id"])
-    out = await swarm_fix_send.send_live(db, prep, cwd=".", runner=Runner(posted=0))
-    assert out["sent"] is False
+    runner = Runner(posted=0)
+    out = await swarm_fix_send.send_live(db, prep, cwd=".", runner=runner)
+    assert out["sent"] is False and len(runner.sends()) == 2  # nothing ran: one retry, then back to draft
     row = await db[swarm_fix_brief.COLLECTION].find_one({"_id": saved["id"]})
-    assert row["state"] == "draft" and row["last_send_error"]
+    assert row["state"] == "draft" and "retried once" in row["last_send_error"]
     out = await swarm_fix_send.send_live(db, prep, cwd=".", runner=Runner(posted=1))
     row = await db[swarm_fix_brief.COLLECTION].find_one({"_id": saved["id"]})
     assert out["sent"] is False and row["state"] == "needs_check" and "check the DM" in row["last_send_error"]
@@ -520,3 +521,26 @@ async def test_a_watcher_sweep_with_drafts_and_sent_briefs_never_sends(db, monke
     assert any("pr_opened" in line for line in lines)
     assert runner.sends() == []
     assert (await db[swarm_fix_brief.COLLECTION].find_one({"_id": draft["_id"]}))["state"] == "draft"
+
+
+@pytest.mark.asyncio
+async def test_a_brief_posts_on_the_plugin_twin_and_a_denied_twin_is_retried_once(db, monkeypatch, env):  # noqa: F811
+    b, saved = await _ready(db, monkeypatch)
+    prep = await swarm_fix_send.prepare(db, b, slack_read=CLEAR, row_id=saved["id"])
+    runner = SendRunner({"denied": True, "tool": CLAUDE_AI}, {"tool": PLUGIN, "ts_base": 1797500000})
+    out = await swarm_fix_send.send_live(db, prep, cwd=".", runner=runner)
+    assert out["sent"] is True and len(runner.send_cmds) == 2 and not runner.read_cmds
+    row = await db[swarm_fix_brief.COLLECTION].find_one({"_id": saved["id"]})
+    assert row["state"] == "sent" and row["sent"]["ts"] == "1797500000.000000"
+
+
+@pytest.mark.asyncio
+async def test_an_uncertain_brief_post_is_settled_from_the_dm_never_resent(db, monkeypatch, env):  # noqa: F811
+    b, saved = await _ready(db, monkeypatch)
+    prep = await swarm_fix_send.prepare(db, b, slack_read=CLEAR, row_id=saved["id"])
+    runner = SendRunner({"pending_at": 0}, read={"ok": True, "error": None, "ts": None, "permalink": None})
+    out = await swarm_fix_send.send_live(db, prep, cwd=".", runner=runner)
+    assert out["sent"] is False and len(runner.send_cmds) == 1 and len(runner.read_cmds) == 1
+    assert "fix brief for case" in runner.read_cmds[0][2]
+    row = await db[swarm_fix_brief.COLLECTION].find_one({"_id": saved["id"]})
+    assert row["state"] == "needs_check" and "not re-sent" in row["last_send_error"]
