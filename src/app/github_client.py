@@ -94,6 +94,16 @@ class GitHubSearchThrottled(Exception):
         self.retry_after = retry_after
 
 
+class GitHubSearchFailed(GitHubSearchThrottled):
+    """GitHub code search answered with an error that is not a rate limit (5xx,
+    a 403 or 422 it gave no reason for). Like a throttle it means "the search
+    did not run", never "nothing matched": a deployments search that came back
+    500 used to read as "agent-coach has no deploy source" (n73). A subclass,
+    so every caller that already tells a throttle from "no matches" tells
+    this one too.
+    """
+
+
 class _CodeSearchRateLimiter:
     """Process-wide pacing for GitHub code search.
 
@@ -1267,7 +1277,8 @@ class GitHubClient:
         reading a hit is a separate, deliberate call. Shares the code-search
         limiter with every other search here (GitHub allows ~10 a minute).
 
-        Raises GitHubSearchThrottled when GitHub refuses for rate reasons: an
+        Raises GitHubSearchThrottled when GitHub refuses for rate reasons, and
+        its subclass GitHubSearchFailed for any other non-200 answer: an
         empty list must only ever mean the search ran and matched nothing.
         """
         import urllib.parse
@@ -1290,7 +1301,7 @@ class GitHubClient:
             )
         if response.status_code != 200:
             logger.warning("GitHub code search returned %s for %r", response.status_code, query)
-            return []
+            raise GitHubSearchFailed(f"GitHub code search failed (status {response.status_code})")
         return [
             {
                 "repo": (item.get("repository") or {}).get("full_name"),

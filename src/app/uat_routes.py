@@ -182,13 +182,18 @@ async def run_gap(run_id: int):
 
 @router.get("/tickets/{ticket_key}/uat-gap")
 async def ticket_gap(ticket_key: str):
-    """The gap of the ticket's run awaiting review (else its newest run)."""
+    """The gap of the ticket's run awaiting review (else its newest run).
+
+    A run recorded on another ticket (the ticket is a member of a group plan)
+    comes with ``group_member`` {plan_id, host_key, message} and ``message``
+    "<KEY> is a group member of plan <ID> hosted by <HOST_KEY>" (n73).
+    """
     db = get_db()
     run = await uat_gap.run_for_gap(db, ticket_key)
     if run is None:
         raise HTTPException(status_code=404, detail={
             "error": "no_run", "message": f"no UAT run for {ticket_key.upper()}"})
-    return await uat_gap.gap(db, run)
+    return await uat_gap.gap(db, run, ticket_key=ticket_key)
 
 
 @router.post("/uat-runs/{run_id}/gap/results")

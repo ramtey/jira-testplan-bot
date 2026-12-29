@@ -32,9 +32,19 @@ def uat_gap_cmd(
     ticket_key: Annotated[str, typer.Argument(help="Ticket key, e.g. SK-1234")],
     run_id: Annotated[Optional[int], typer.Option("--run", help="A specific run id instead of the ticket's run awaiting review.")] = None,
     as_json: Annotated[bool, typer.Option("--json", help="Print the full gap payload (case steps included).")] = False,
+    preflight: Annotated[bool, typer.Option(
+        "--preflight", help="Also check the Vault npe token (and caps on any Vault path the open cases "
+                            "name) and count the cases that need a simulator, a card host or Sentry. "
+                            "Read-only; never logs in.")] = False,
+    vault_path: Annotated[Optional[list[str]], typer.Option(
+        "--vault-path", help="A Vault KV path <mount>/<path> to check caps on (with --preflight); "
+                             "repeatable.")] = None,
 ):
     """
     List the cases the ticket's UAT run left uncovered. Read-only.
+
+    Each open case is labelled with what a runner needs beyond a browser and
+    the APIs: needs-sim, needs-card-host, needs-vault-caps, needs-sentry.
 
     Exit codes: 0 the run awaits review and has cases a worker can test;
     3 nothing for a worker (no gap, or only cases a worker cannot clear);
@@ -42,8 +52,17 @@ def uat_gap_cmd(
 
     Examples:
         testplan uat-gap SK-3268
+        testplan uat-gap SK-3268 --preflight
+        testplan uat-gap SK-3023 --preflight --vault-path mobile/pipelines/ios-client
         testplan uat-gap SK-3268 --run 235 --json
     """
+    from ...app import preflight as preflight_mod
+
+    bad = [p for p in vault_path or [] if not preflight_mod.valid_vault_path(p)]
+    if bad:
+        typer.echo(f"--vault-path must be <mount>/<path> (letters, digits, . _ - and /): {bad[0]!r}",
+                   err=True)
+        raise typer.Exit(2)
     _setup()
     from ...app.db.mongo import get_db
     from ...app.repositories import uat_run_repository
@@ -60,28 +79,39 @@ def uat_gap_cmd(
             run = await uat_gap.run_for_gap(db, ticket_key)
         if run is None:
             return None
-        return await uat_gap.gap(db, run)
+        return await uat_gap.gap(db, run, ticket_key=ticket_key)
 
     out = asyncio.run(go())
     if out is None:
         typer.echo(f"NO RUN: no UAT run for {ticket_key.upper()}", err=True)
         raise typer.Exit(6)
+    if preflight:
+        out["preflight"] = preflight_mod.run(out, vault_paths=list(vault_path or []))
     if as_json:
         print(json.dumps(out, indent=2, default=str))
     else:
+        if out.get("group_member"):
+            print(out["group_member"]["message"])
         c = out["counts"]
         print(f"run {out['run_id']} · {out['ticket_key']} · {out['status']} · plan v{out['plan_version']} "
               f"· passed {c.get('passed', 0)} failed {c.get('failed', 0)} not run {c.get('not_run', 0)} "
               f"skipped {c.get('skipped', 0)}")
         print(f"covered {out['covered']}/{out['total_cases']}; worker can test "
               f"{len(out['worker_case_ids'])}; blocked {len(out['blocked_case_ids'])}")
+        buckets = out.get("capability_buckets") or {}
+        if out["worker_case_ids"]:
+            print("by capability: " + " · ".join(f"{k} {len(v)}" for k, v in buckets.items())
+                  + f"; a read-only worker can run {len(out.get('read_only_case_ids') or [])}")
         for g in out["gap"]:
             tag = "TEST " if g["worker_can_try"] else "SKIP "
             why = g["detail"] if g["worker_can_try"] else g["why_not"]
             if g.get("needs_build"):
                 want = ", ".join(f"{f['repo']}@{f['commit'][:9]}" for f in g["needs_build"]["fix_commits"])
                 why = f"with a build containing {want} (record with mark-gap.sh --build <sha>)"
-            print(f"  {tag}[{g['id']}] {g['title']} — {g['code']}: {why}")
+            labels = f" [{', '.join(g['capabilities'])}]" if g.get("capabilities") else ""
+            print(f"  {tag}[{g['id']}]{labels} {g['title']} — {g['code']}: {why}")
+        if out.get("preflight"):
+            print(out["preflight"]["line"])
     if not out["open"]:
         typer.echo(f"GAP CLOSED: run {out['run_id']} is {out['status']}; gap results go on a run "
                    "awaiting review", err=True)

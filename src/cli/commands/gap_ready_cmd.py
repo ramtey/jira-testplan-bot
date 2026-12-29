@@ -48,12 +48,14 @@ def gap_ready_cmd(
         if not out:
             print("gap-ready: no runs announced yet")
         for d in out:
-            when = d.get("sent_at") or d.get("attempted_at") or d.get("claimed_at")
+            when = d.get("sent_at") or d.get("attempted_at") or d.get("claimed_at") or d.get("recorded_at")
             # Rows from before p3 have no kind: they were all "zero".
             print(f"run {d['_id']} {d.get('ticket_key')} plan {d.get('plan_id')} "
                   f"[{d.get('kind') or 'zero'}]: {d.get('state')} "
                   f"at {when:%Y-%m-%d %H:%M}Z to {d.get('thread_id')}" if when else
                   f"run {d['_id']} {d.get('ticket_key')}: {d.get('state')}")
+            if d.get("not_runnable_reason"):
+                print(f"  not runnable by a read-only worker: {d['not_runnable_reason']}")
         return
     mode = "dry run" if out.dry_run else ("live" if settings.watch_gap_ready_enabled else "disabled")
     print(f"gap-ready ({mode})")

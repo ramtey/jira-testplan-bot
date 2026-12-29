@@ -37,7 +37,7 @@ from .uat_runs import (
     RunRefused, _record, _skips, case_backend_check, check_backend_evidence, counts, latest_by_case, run_view,
     validate_result,
 )
-from .. import backend_check
+from .. import backend_check, runner_capabilities
 
 logger = logging.getLogger(__name__)
 
@@ -98,7 +98,7 @@ async def run_for_gap(db: AsyncIOMotorDatabase, ticket_key: str) -> UatRun | Non
     return runs[0] if runs else None
 
 
-def _gap_entry(case: dict) -> dict | None:
+def _gap_entry(case: dict, shared: dict[str, str] | None = None) -> dict | None:
     """The case as a gap, or None when the run covered it."""
     if case.get("skipped"):
         return None  # a counting pass from elsewhere (a person, an approved run)
@@ -123,9 +123,16 @@ def _gap_entry(case: dict) -> dict | None:
         else:
             cannot = ("the run's builds record no fix commit for this case, so no build can be "
                       "shown to contain the fix")
+    labels = runner_capabilities.labels_for(case, shared=shared)
     return {
         "id": case["id"], "section": case.get("section"), "title": case.get("title"),
         "surface": case.get("surface"), "repos": case.get("repos") or [],
+        # What a runner needs beyond a browser and the APIs (n73): needs-sim,
+        # needs-card-host, needs-vault-caps, needs-sentry. ``capability_why``
+        # says what in the stored plan gave each one.
+        "capabilities": [lb["label"] for lb in labels],
+        "capability_why": {lb["label"]: lb["why"] for lb in labels},
+        "vault_paths": next((lb.get("vault_paths") for lb in labels if lb.get("vault_paths")), None),
         "dispatcher_leg": case.get("leg"),
         "code": code or "no_result",
         "detail": (not_run or {}).get("detail") or (
@@ -157,15 +164,64 @@ def fix_commits_for(case: dict) -> list[dict]:
     return out
 
 
-async def gap(db: AsyncIOMotorDatabase, run: UatRun) -> dict:
+async def group_membership(db: AsyncIOMotorDatabase, ticket_key: str, run: UatRun) -> dict | None:
+    """Why `run`, recorded on another ticket, is ``ticket_key``'s: a group plan.
+
+    None when the run is the ticket's own. Otherwise ``{plan_id, host_key,
+    role, message}`` with message "<KEY> is a group member of plan <ID> hosted
+    by <HOST_KEY>" (SK-3478, plan 940 on SK-3480). The host is the one
+    ``live_plan`` records for the run's plan, else the plan's run's
+    ``batch_host_key``, else the ticket the run is recorded on (a group run is
+    recorded on its host). Never raises: a failed read still explains the run.
+    """
+    key = ticket_key.upper()
+    if (run.ticket_key or "").upper() == key:
+        return None
+    host = None
+    try:
+        from . import live_plan
+
+        res = await live_plan.resolve(db, key)
+        lp = next((lp for lp in res.live if lp.plan.id == run.plan_id), None)
+        if lp is not None:
+            host = lp.host_key
+        if host is None:
+            from ..db import crud
+            from ..db.models.plan import GeneratedPlan
+            from ..db.models.run import Run
+
+            plan = await crud.find_one(db, GeneratedPlan, {"_id": run.plan_id})
+            prun = await crud.find_one(db, Run, {"_id": plan.run_id}) if plan else None
+            host = str(getattr(prun, "batch_host_key", None) or "").upper() or None
+    except Exception as e:  # noqa: BLE001 — the run itself still names its host
+        logger.warning("uat-gap: group plan host for %s (plan %s) unreadable: %s", key, run.plan_id, e)
+    host = host or (run.ticket_key or "").upper()
+    return {"ticket_key": key, "plan_id": run.plan_id, "host_key": host,
+            "run_ticket_key": run.ticket_key,
+            "message": f"{key} is a group member of plan {run.plan_id} hosted by {host}"}
+
+
+async def gap(db: AsyncIOMotorDatabase, run: UatRun, *, ticket_key: str | None = None) -> dict:
     """What `run` left uncovered, and which of it a hand worker may test.
 
     ``worker_case_ids`` is the list to hand a gap worker. ``open`` says
     whether the run takes gap results now (it awaits review).
+    ``ticket_key`` is the ticket asked about: when the run is recorded on
+    another ticket (a group plan), ``group_member`` and ``message`` say so.
+    Each gap carries ``capabilities``; ``capability_buckets`` groups the
+    worker's cases by them and ``read_only_case_ids`` is what a worker with no
+    simulator and no AI client can run (n73).
     """
     view = await run_view(db, run)
-    gaps = [g for g in (_gap_entry(c) for c in view["cases"]) if g is not None]
+    shared = view.get("shared_preconditions") or {}
+    gaps = [g for g in (_gap_entry(c, shared) for c in view["cases"]) if g is not None]
+    worker_ids = [g["id"] for g in gaps if g["worker_can_try"]]
+    member = await group_membership(db, ticket_key, run) if ticket_key else None
     return {
+        "requested_key": (ticket_key or run.ticket_key).upper(),
+        # Set when the run is another ticket's group run (SK-3478 in plan 940).
+        "group_member": member,
+        "message": member["message"] if member else None,
         "run_id": run.id, "ticket_key": run.ticket_key, "covered_keys": run.covered_keys,
         "status": run.status, "open": run.status in GAP_OPEN_STATUSES,
         "plan_id": run.plan_id, "plan_version": run.plan_version,
@@ -173,7 +229,9 @@ async def gap(db: AsyncIOMotorDatabase, run: UatRun) -> dict:
         "counts": view["counts"], "total_cases": len(view["cases"]),
         "covered": len(view["cases"]) - len(gaps),
         "gap": gaps,
-        "worker_case_ids": [g["id"] for g in gaps if g["worker_can_try"]],
+        "worker_case_ids": worker_ids,
+        "capability_buckets": runner_capabilities.buckets(gaps, worker_ids),
+        "read_only_case_ids": runner_capabilities.read_only_runnable(gaps, worker_ids),
         "blocked_case_ids": [g["id"] for g in gaps if not g["worker_can_try"]],
         # The subset of worker_case_ids a worker fills only with a build proof.
         "build_proof_case_ids": [g["id"] for g in gaps if g["worker_can_try"] and g["needs_build"]],

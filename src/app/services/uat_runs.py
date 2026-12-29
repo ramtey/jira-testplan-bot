@@ -1248,7 +1248,7 @@ async def run_view(db: AsyncIOMotorDatabase, run: UatRun, *, leg: str | None = N
     For a reviewer: every case, a skipped one with ``skipped`` (who passed it
     and when) and no result, so a router Not Run never shows over a pass.
     """
-    from .. import video_walkthrough
+    from .. import runner_capabilities, video_walkthrough
 
     found = await plan_repository.get_plan_with_cases(db, plan_id=run.plan_id)
     body = None
@@ -1294,6 +1294,8 @@ async def run_view(db: AsyncIOMotorDatabase, run: UatRun, *, leg: str | None = N
         "evidence_dir": run.evidence_dir, "issue_type": run.issue_type,
         "builds": run.builds, "legs": run.legs, "cases": view_cases,
         "counts": counts(list(results.values()), skipped, unresolved),
+        # The plan's S1..Sn, which a case cites by id (runner_capabilities, n73).
+        "shared_preconditions": runner_capabilities.shared_preconditions(body),
     }
     if leg:
         out["leg"] = leg

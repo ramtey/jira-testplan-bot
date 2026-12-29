@@ -455,6 +455,14 @@ class Settings(BaseSettings):
     watch_gap_ready_max_age_hours: int = 72
     # The t3 CLI. Empty: ~/.t3/bin/t3, else `t3` on PATH.
     watch_gap_ready_t3_bin: str = ""
+    # n73 `testplan uat-gap KEY --preflight`: a Vault wrapper script that takes
+    # `<npe|prod> check` (one line, TTL only, exit 0 ok / 3 no token / 4
+    # unreachable / 5 TTL low) and `<npe|prod> caps <mount> <path>`, and never
+    # prints a secret or opens a login without a terminal. Empty: preflight
+    # says Vault was not checked. ``~`` is expanded.
+    uat_preflight_vault_script: str = ""
+    # Seconds each wrapper call may take before preflight calls it unknown.
+    uat_preflight_vault_timeout_seconds: int = 25
     # Who a tick in the browser is recorded as. The app has no login, so a
     # person's results name whoever this email belongs to (a `users` row).
     # Unset: results are still recorded as human, with no identity.

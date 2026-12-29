@@ -1,0 +1,635 @@
+[
+ {
+  "ticket": "SK-3036",
+  "run_id": 295,
+  "case": {
+   "id": "happy_path:2",
+   "title": "iPad mini landscape with 4 tiles (no buyer-agreement forms): Lease fully visible in two columns",
+   "surface": "mobile",
+   "repos": [
+    "skyslope/ios-client"
+   ],
+   "builds": [
+    {
+     "repo": "skyslope/ios-client",
+     "platform": "ios"
+    }
+   ],
+   "case": {
+    "title": "iPad mini landscape with 4 tiles (no buyer-agreement forms): Lease fully visible in two columns",
+    "preconditions": "BLOCKED BY SETUP (rule AF): Account not confirmed. QA lead to supply it. — run once it exists. Precondition: Build check passed for ios-client (see Build check at the top of the plan). Precondition: S2 passed. Device in landscape.",
+    "steps": [
+     "Unverified — not checked against the SkySlope iOS app (skyslope/ios-client) on iPad mini's inputs (rule P): Open the Transactions list and tap the toolbar title button that opens Create Transaction.",
+     "Inspect the layout without scrolling.",
+     "Rotate to portrait with the sheet open, then back to landscape."
+    ],
+    "expected": "No 'Start Buyer Agreement' tile is shown. In landscape the tiles appear as 'Listing' | 'Purchase' then 'Lease Listing' | 'Lease', all with icon and label fully visible. In portrait they are in one column, and the two-column layout returns in landscape.",
+    "surface": "mobile",
+    "credentials": "User session: test account (no buyer-agreement forms) signed in through Okta (integ).",
+    "environment": "integ — iOS app com.skyslope.forms-mobile.integ",
+    "how_to_verify": "Checked from outside (what the app shows): Screenshots in each orientation. Check the tile labels.",
+    "trigger": "showCreateTransactionPrompt sets hideBuyerAgreementButton = buyerAgreementForms.isEmpty (TransactionListViewController.swift:647-656).",
+    "surface_inputs": [
+     {
+      "step": 1,
+      "input": "toolbarView.titleButtonTapHandler",
+      "source": "skyslope/ios-client:SkySlope/Classes/ViewControllers/TransactionModule/Transactions/TransactionList/TransactionListViewController.swift:601-603"
+     }
+    ],
+    "required_setup": [
+     {
+      "need": "Test account with no buyer-agreement forms",
+      "status": "unconfirmed",
+      "how_to_get": "QA test account pool"
+     }
+    ],
+    "blocked_by_setup": "Account not confirmed. QA lead to supply it."
+   }
+  },
+  "expected": [
+   "needs-sim"
+  ],
+  "shared_preconditions": {
+   "S2": "Same device and build as S1, signed in with a test account that has NO buyer-agreement forms. The picker should show 4 tiles and no 'Start Buyer Agreement' tile."
+  }
+ },
+ {
+  "ticket": "SK-3036",
+  "run_id": 295,
+  "case": {
+   "id": "regression_checklist:0",
+   "title": "🔴 iPad portrait Create Transaction sheet, no rotation — at risk via <redacted>.swift (getHeight(hostedIn:), applyLayoutStyle). Chain: TransactionListViewController.swift:601-603 → :647-656 showCreateTransactionPrompt → <redacted>.getHeight/viewDidLayoutSubviews. Steps: 1. On iPad in portrait, open the Create Transaction picker from the Transactions list toolbar title. 2. Look at the sheet, then tap ✕. Expected: one column of tiles, the header animation visible, the sheet at its usual portrait size, and ✕ closes it. Check: the sheet on screen. From history: SK-3026 plan 675.",
+   "surface": null,
+   "repos": [
+    "skyslope/ios-client"
+   ],
+   "builds": [
+    {
+     "repo": "skyslope/ios-client",
+     "platform": "ios"
+    }
+   ],
+   "case": "🔴 iPad portrait Create Transaction sheet, no rotation — at risk via <redacted>.swift (getHeight(hostedIn:), applyLayoutStyle). Chain: TransactionListViewController.swift:601-603 → :647-656 showCreateTransactionPrompt → <redacted>.getHeight/viewDidLayoutSubviews. Steps: 1. On iPad in portrait, open the Create Transaction picker from the Transactions list toolbar title. 2. Look at the sheet, then tap ✕. Expected: one column of tiles, the header animation visible, the sheet at its usual portrait size, and ✕ closes it. Check: the sheet on screen. From history: SK-3026 plan 675."
+  },
+  "expected": [
+   "needs-sim"
+  ],
+  "shared_preconditions": {
+   "S2": "Same device and build as S1, signed in with a test account that has NO buyer-agreement forms. The picker should show 4 tiles and no 'Start Buyer Agreement' tile."
+  }
+ },
+ {
+  "ticket": "SK-3034",
+  "run_id": 299,
+  "case": {
+   "id": "happy_path:0",
+   "title": "Exit from the consent dialog's cancel button returns to the envelope list (Sign Now) or the signer list (In Person), with no blank signing screen",
+   "surface": "mobile",
+   "repos": [
+    "skyslope/ios-client"
+   ],
+   "builds": [
+    {
+     "repo": "skyslope/ios-client",
+     "platform": "ios"
+    }
+   ],
+   "case": {
+    "title": "Exit from the consent dialog's cancel button returns to the envelope list (Sign Now) or the signer list (In Person), with no blank signing screen",
+    "preconditions": "BLOCKED BY SETUP (rule AF): Runnable only once the iOS team confirms the sign_now and sign_in_person flags are on in integ. — run once it exists. Precondition: Build check passed for ios-client (see Build check at the top of the plan). Precondition: S1 and S2 passed.",
+    "steps": [
+     "Unverified — not checked against SkySlope iOS app (skyslope/ios-client)'s inputs (rule P): Sign Now row: on the envelope list, start Sign Now signing for the Sent envelope. In Person row: open In Person signing for the envelope, pick a signer on the signer list, and start signing from the hand-off alert's submit button.",
+     "Wait until the signing page loads and the electronic-consent dialog appears over it.",
+     "Unverified — not checked against SkySlope iOS app (skyslope/ios-client)'s inputs (rule P): Tap the consent dialog's cancel button (Unverified — label per ticket, not found in code: 'Exit Signing').",
+     "Let every animation finish (about 2 s), then stop and review the recording."
+    ],
+    "test_data": "| Mode | Expected landing screen |\n|---|---|\n| Sign Now | Envelope list |\n| In Person | In Person signer list (the screen the session was started from) |",
+    "expected": "The consent dialog closes, then the signing screen closes. Sign Now ends on the envelope list. In Person ends on the signer list, where another signing session can be started. No frame shows a blank or white signing screen left on top, and no dialog stays on screen.",
+    "surface": "mobile",
+    "credentials": "User session: Okta sign-in in the integ app as the file-owning test agent.",
+    "environment": "integ — iOS app com.skyslope.forms-mobile.integ",
+    "trigger": "The signing page's navigationComplete event → WebKitViewController.displayEtermsModal → <redacted>.handleCancel (<redacted>.swift:177-179) → dismissAndRun (:181-190) → onCancel → WebKitViewController.dismiss() → endSigningSession (WebKitViewController.swift:478-488) → dismissController (:490-523) → presenter.dismiss (:518-519).",
+    "surface_inputs": [
+     {
+      "step": 1,
+      "input": "Sign Now / In Person entry on the envelope list; hand-off alert submit",
+      "source": "unverified"
+     },
+     {
+      "step": 3,
+      "input": "cancelButtonAction on the consent dialog",
+      "source": "skyslope/ios-client:SkySlope/Classes/ViewControllers/Alerts/AlertViewController/<redacted>/<redacted>.swift:34-39"
+     }
+    ],
+    "required_setup": [
+     {
+      "need": "sign_now and sign_in_person remote-config flags on in integ",
+      "status": "unconfirmed",
+      "how_to_get": "iOS team (ticket assignee) confirms or turns them on in the integ remote config"
+     },
+     {
+      "need": "A Sent envelope with a signer on a file the test account owns",
+      "status": "unconfirmed",
+      "how_to_get": "Tester creates and sends an envelope from a file in the integ app"
+     }
+    ],
+    "blocked_by_setup": "Runnable only once the iOS team confirms the sign_now and sign_in_person flags are on in integ.",
+    "how_to_verify": "Checked from outside (what the app shows): Watch the screen recording frame by frame after the tap. The final screen must be the envelope list (Sign Now) or the signer list (In Person), and no frame may show a blank or white signing screen or a leftover dialog."
+   }
+  },
+  "expected": [
+   "needs-sim"
+  ],
+  "shared_preconditions": {
+   "S1": "The integ app (bundle id com.skyslope.forms-mobile.integ) is installed on an iPhone simulator (portrait). The tester is signed in with a test agent account that owns a file with at least one envelope in Sent status that has a signer. The sign_now and sign_in_person remote-config flags are on in integ. To confirm: the envelope list offers both Sign Now and In Person signing for the Sent envelope.",
+   "S2": "Screen recording is running for every exit step, so a brief blank or white frame, or a stuck dialog, can be reviewed frame by frame."
+  }
+ },
+ {
+  "ticket": "SK-3372",
+  "run_id": 298,
+  "case": {
+   "id": "happy_path:0",
+   "title": "Pick a buyer into To and a seller into Cc, type a Bcc address by hand, and send",
+   "surface": "web_ui",
+   "repos": [
+    "skyslope/skyslope-mcp"
+   ],
+   "builds": [
+    {
+     "repo": "skyslope/skyslope-mcp",
+     "platform": "backend"
+    }
+   ],
+   "case": {
+    "title": "Pick a buyer into To and a seller into Cc, type a Bcc address by hand, and send",
+    "preconditions": "BLOCKED BY SETUP (rule AF): Confirm that the S2 file and its contacts exist (QA). Signups are off in integ, so use an existing test agent. — run once it exists. Precondition: Build check passed for skyslope-mcp (see Build check at the top of the plan). Precondition: S1 and S2 passed.",
+    "steps": [
+     "Unverified — not checked against MCP confirm card rendered in the AI client (skyslope/skyslope-mcp server/src/shared/confirm/card/card.ts)'s inputs (rule P): In the AI client, ask it to email one working document from the S2 file. The client calls forms_preview_document_email and the card titled 'Send this email?' opens.",
+     "Before touching anything, check that the To, Cc, Bcc, Subject and Message fields are all empty, and that a section headed 'Add buyers or sellers from this file' lists the S2 buyer and seller. Each row should show a label like 'Buyer · <first name>', the email address, and To, Cc and Bcc buttons.",
+     "On the buyer row, press To.",
+     "On the seller row, press Cc.",
+     "Type a third tester-controlled address into Bcc. Enter a Subject (e.g. 'Offer documents') and a Message (e.g. 'Please review the attached documents.').",
+     "Press 'Send email'."
+    ],
+    "expected": "After step 3, the To field holds exactly the buyer's email and the buyer row's To button shows as pressed. After step 4, the Cc field holds the seller's email. After step 6, the card shows: '3 intended recipients. SkySlope accepted the email request for 1 document. It cannot be recalled. Delivery is not reported.' The fields are cleared and disabled. Unverified assumption: all three mailboxes receive the email with the document attached.",
+    "test_data": "Buyer: <you>+buyer@<your-domain>; Seller: <you>+seller@<your-domain>; Bcc typed by hand: <you>+bcc@<your-domain>. Subject 'Offer documents'.",
+    "surface": "web_ui",
+    "credentials": "User session in the AI client: SkySlope OAuth user token (Okta) with forms.files.read and forms.send. Exchanged server-side with 'direct-user'; a delegated token is refused.",
+    "environment": "integ — https://mcp-integ.skyslope.com (staging lacks PR #269)",
+    "how_to_verify": "Checked from outside (what the app shows): Read the card text after Send and the To/Cc field values before Send. Check all three mailboxes for the email and its attachment.",
+    "trigger": "Chat request → forms_preview_document_email (preview-document-email.ts:121 recipientPicker) → card renderChoices (card.ts:161) → Send → <redacted> (tool.ts:98-107) → emailAction.inspect (document-email-confirm.ts:66-76) → dispatch (:88-94).",
+    "surface_inputs": [
+     {
+      "step": 3,
+      "input": "choice button (aria-pressed) for target 'to'",
+      "source": "skyslope/skyslope-mcp:server/src/shared/confirm/card/card.ts:377-403"
+     },
+     {
+      "step": 4,
+      "input": "choice button for target 'cc'",
+      "source": "skyslope/skyslope-mcp:server/src/shared/confirm/card/card.ts:377-403"
+     },
+     {
+      "step": 5,
+      "input": "Bcc, Subject, Message inputs",
+      "source": "skyslope/skyslope-mcp:server/src/forms/document-email-card.ts:15-20"
+     },
+     {
+      "step": 6,
+      "input": "#confirm button",
+      "source": "skyslope/skyslope-mcp:server/src/shared/confirm/card/card.ts"
+     }
+    ],
+    "required_setup": [
+     {
+      "need": "Forms test agent account on integ that owns a file with Buyer/Seller contacts on tester-controlled mailboxes",
+      "status": "unconfirmed",
+      "how_to_get": "QA uses a test account from the DEVGEN 75991604 QA accounts page and adds the contacts in Forms"
+     }
+    ],
+    "blocked_by_setup": "Confirm that the S2 file and its contacts exist (QA). Signups are off in integ, so use an existing test agent."
+   }
+  },
+  "expected": [
+   "needs-card-host"
+  ],
+  "shared_preconditions": {
+   "S1": "On integ (https://mcp-integ.skyslope.com), an AI client that renders MCP Apps cards (e.g. Claude) is connected to SkySlope MCP and signed in as a Forms TEST agent account, never a real customer. The token must carry forms.files.read and forms.send (server/src/shared/auth/tool-scopes.ts). To confirm: ask the client to list SkySlope tools and check that forms_preview_document_email is offered.",
+   "S2": "The S1 account OWNS a Forms working file with a complete property address and at least one working document the tester added. The file has these contacts: one Buyer and one Seller, each with a valid email on a mailbox the tester controls (e.g. <you>+buyer@<your-domain>, <you>+seller@<your-domain>), plus a BuyerAgent contact with an email. To confirm: open the file in Forms and check the contacts list."
+  }
+ },
+ {
+  "ticket": "SK-3372",
+  "run_id": 298,
+  "case": {
+   "id": "happy_path:1",
+   "title": "Buyer and seller emails stay out of the model-visible preview reply and appear only in the private card data",
+   "surface": "backend_http",
+   "repos": [
+    "skyslope/skyslope-mcp"
+   ],
+   "builds": [
+    {
+     "repo": "skyslope/skyslope-mcp",
+     "platform": "backend"
+    }
+   ],
+   "case": {
+    "title": "Buyer and seller emails stay out of the model-visible preview reply and appear only in the private card data",
+    "preconditions": "Precondition: Build check passed for skyslope-mcp (see Build check at the top of the plan). Precondition: S2 passed. Runs as the S1 test agent with a raw MCP client (e.g. MCP Inspector) that advertises MCP Apps rendering.",
+    "steps": [
+     "Call tools/call forms_preview_document_email with {fileId: <S2 file id>, documentIds: ['working:<doc id>']}.",
+     "Search the reply's content[].text and structuredContent for '@'.",
+     "Read _meta view (CONFIRM_VIEW_META_KEY): check inputChoices.items and arguments.selection."
+    ],
+    "expected": "Response field not confirmed (rule AB): 'structuredContent' is not in server/src/forms/preview-document-email.ts:123 — content text and structuredContent contain neither the buyer's nor the seller's email. _meta view inputChoices.items lists the buyer and seller emails, each as both value and detail. arguments.selection is a JSON string that holds fileId, documentIds, packaging and offers. Each entry in offers is [contactId, role, hash], and no email address appears in it.",
+    "test_data": "Same S2 file. Note the buyer and seller emails beforehand so you can search for them.",
+    "surface": "backend_http",
+    "credentials": "Runs as the S1 test agent. Auth: Bearer SkySlope OAuth user token with forms.files.read and forms.send, from the same OAuth flow the AI client uses.",
+    "environment": "integ — https://mcp-integ.skyslope.com",
+    "how_to_verify": "Checked from outside (HTTP response): Inspect the raw JSON-RPC response body in the MCP Inspector or in the curl output."
+   }
+  },
+  "expected": [],
+  "shared_preconditions": {
+   "S1": "On integ (https://mcp-integ.skyslope.com), an AI client that renders MCP Apps cards (e.g. Claude) is connected to SkySlope MCP and signed in as a Forms TEST agent account, never a real customer. The token must carry forms.files.read and forms.send (server/src/shared/auth/tool-scopes.ts). To confirm: ask the client to list SkySlope tools and check that forms_preview_document_email is offered.",
+   "S2": "The S1 account OWNS a Forms working file with a complete property address and at least one working document the tester added. The file has these contacts: one Buyer and one Seller, each with a valid email on a mailbox the tester controls (e.g. <you>+buyer@<your-domain>, <you>+seller@<your-domain>), plus a BuyerAgent contact with an email. To confirm: open the file in Forms and check the contacts list."
+  }
+ },
+ {
+  "ticket": "SK-3372",
+  "run_id": 298,
+  "case": {
+   "id": "regression_checklist:0",
+   "title": "🟡 The DigiSign send-envelope confirm card still renders and confirms with no choices section — at risk via server/src/shared/confirm/card/card.ts:161 (activatePreview renderChoices) and :78 (updateButtons refreshChoices). Chain: digisign_send_envelope preview → card.ts activatePreview:161 → updateButtons:78. Runs as: S1 test agent with DigiSign envelope scopes. Auth: AI client session. Steps: 1. Ask the client to send a draft DigiSign envelope. Expected: the card shows no 'Add buyers or sellers from this file' section, and the confirm button enables after review. Check: card UI.",
+   "surface": null,
+   "repos": [
+    "skyslope/skyslope-mcp"
+   ],
+   "builds": [
+    {
+     "repo": "skyslope/skyslope-mcp",
+     "platform": "backend"
+    }
+   ],
+   "case": "🟡 The DigiSign send-envelope confirm card still renders and confirms with no choices section — at risk via server/src/shared/confirm/card/card.ts:161 (activatePreview renderChoices) and :78 (updateButtons refreshChoices). Chain: digisign_send_envelope preview → card.ts activatePreview:161 → updateButtons:78. Runs as: S1 test agent with DigiSign envelope scopes. Auth: AI client session. Steps: 1. Ask the client to send a draft DigiSign envelope. Expected: the card shows no 'Add buyers or sellers from this file' section, and the confirm button enables after review. Check: card UI."
+  },
+  "expected": [
+   "needs-card-host"
+  ],
+  "shared_preconditions": {
+   "S1": "On integ (https://mcp-integ.skyslope.com), an AI client that renders MCP Apps cards (e.g. Claude) is connected to SkySlope MCP and signed in as a Forms TEST agent account, never a real customer. The token must carry forms.files.read and forms.send (server/src/shared/auth/tool-scopes.ts). To confirm: ask the client to list SkySlope tools and check that forms_preview_document_email is offered.",
+   "S2": "The S1 account OWNS a Forms working file with a complete property address and at least one working document the tester added. The file has these contacts: one Buyer and one Seller, each with a valid email on a mailbox the tester controls (e.g. <you>+buyer@<your-domain>, <you>+seller@<your-domain>), plus a BuyerAgent contact with an email. To confirm: open the file in Forms and check the contacts list."
+  }
+ },
+ {
+  "ticket": "SK-3023",
+  "run_id": 91,
+  "case": {
+   "id": "happy_path:0",
+   "title": "Places autocomplete request carries the build's bundle ID header and no SkySlope token, and Google suggestions still show (all three schemes)",
+   "surface": "mobile",
+   "repos": [
+    "skyslope/ios-client"
+   ],
+   "builds": [
+    {
+     "repo": "skyslope/ios-client",
+     "platform": "unknown"
+    }
+   ],
+   "case": {
+    "title": "Places autocomplete request carries the build's bundle ID header and no SkySlope token, and Google suggestions still show (all three schemes)",
+    "preconditions": "BLOCKED BY SETUP (rule AF): You need one installed build per scheme that contains c1ca732. The mobile team provides these. — run once it exists. Precondition: Build check passed for ios-client (see Build check at the top of the plan). Precondition: S1 and S2 passed. Run once per scheme in the table.",
+    "steps": [
+     "Unverified — not checked against the SkySlope iOS app (skyslope/ios-client)'s inputs (rule P): Start creating a transaction and open the address search screen.",
+     "Unverified — not checked against the SkySlope iOS app (skyslope/ios-client)'s inputs (rule P): Type the street portion of a real US address that MLS does not return (for example a rural address). Wait at least 1 second for the 0.5s debounce.",
+     "In the proxy, select the GET https://maps.googleapis.com/maps/api/place/autocomplete/json request and look at its request headers.",
+     "Look at the response body of the same request.",
+     "Look at the search results on screen.",
+     "Unverified — not checked against the SkySlope iOS app (skyslope/ios-client)'s inputs (rule P): Repeat steps 1–5 on the other two schemes."
+    ],
+    "expected": "For each scheme: the request has the header X-Ios-Bundle-Identifier, and its value is exactly that build's bundle ID (see the table). The value is not empty and does not belong to a different scheme. The request has no Authorization header. The response JSON has \"status\": \"OK\" and a non-empty predictions array. On screen, a section of Google suggestions appears, made up of the predictions in that response, and no error state is shown.",
+    "test_data": "| Scheme | Expected X-Ios-Bundle-Identifier |\n|---|---|\n| prod | com.skyslope.forms-mobile |\n| integ | com.skyslope.forms-mobile.integ |\n| staging | com.skyslope.forms-mobile.staging |\nThe key in today's builds is unrestricted, so status OK only shows the request is wired correctly. The restriction itself is checked in the integration case once the new key exists.",
+    "surface": "mobile",
+    "credentials": "Test agent user session in the app (Okta, scopes per SkySlope/Application/Okta/Okta-<Env>.plist:14). Google requests carry no user token, only the Places API key in the query string.",
+    "environment": "integ, staging and prod app builds (the scheme decides the bundle ID). The Google endpoint is https://maps.googleapis.com/maps/api/place/autocomplete/json",
+    "how_to_verify": "Checked from outside (what the app shows): Request headers and response body in Charles/Proxyman. On screen, the Google suggestions section in the address search results.",
+    "trigger": "Typing in the address search → SearchAddressViewModel.performSearch (SearchAddressViewModel.swift:116-153) → APIService.googleAddressAutocomplete (APIService.swift:200-215) → GoogleTarget.headers (GoogleTarget.swift:26-28) adds X-Ios-Bundle-Identifier. AuthorizationPlugin.swift:46-67 adds a Bearer token only when requireAuthorization is true, and GoogleTarget returns false.",
+    "surface_inputs": [
+     {
+      "step": 2,
+      "input": "address search text input feeding performSearch",
+      "source": "skyslope/ios-client:SkySlope/Classes/ViewControllers/TransactionModule/CreateTransaction/Search Address/SearchAddressViewModel.swift:116"
+     }
+    ],
+    "required_setup": [
+     {
+      "need": "Installed integ, staging and prod builds that contain c1ca732",
+      "status": "unconfirmed",
+      "how_to_get": "Mobile team (TestFlight or a local archive per scheme)"
+     },
+     {
+      "need": "An address that MLS does not return but Google does",
+      "status": "unconfirmed",
+      "how_to_get": "Tester picks one and records it"
+     }
+    ],
+    "blocked_by_setup": "You need one installed build per scheme that contains c1ca732. The mobile team provides these."
+   }
+  },
+  "expected": [
+   "needs-sim"
+  ],
+  "shared_preconditions": {
+   "S1": "An app build that contains merge commit c1ca732 is installed for the scheme under test: prod com.skyslope.forms-mobile, integ com.skyslope.forms-mobile.integ, or staging com.skyslope.forms-mobile.staging. You are signed in with a test agent account that can start creating a transaction. To confirm the scheme, run `xcrun simctl listapps booted` or check Settings > General > iPhone Storage.",
+   "S2": "Charles or Proxyman is set up on the device or simulator, with SSL proxying turned on for maps.googleapis.com. To confirm, open the address search, type a few characters, and check that a GET to /maps/api/place/autocomplete/json appears in the proxy."
+  }
+ },
+ {
+  "ticket": "SK-3023",
+  "run_id": 91,
+  "case": {
+   "id": "integration_tests:0",
+   "title": "[Backend] The new iOS-restricted Places key accepts only the allowlisted bundle IDs",
+   "surface": "backend_http",
+   "repos": [
+    "skyslope/ios-client"
+   ],
+   "builds": [
+    {
+     "repo": "skyslope/ios-client",
+     "platform": "unknown"
+    }
+   ],
+   "case": {
+    "title": "[Backend] The new iOS-restricted Places key accepts only the allowlisted bundle IDs",
+    "preconditions": "BLOCKED BY SETUP (rule AF): The new key does not exist yet. The mobile team must mint it. — run once it exists. Precondition: Build check passed for ios-client (see Build check at the top of the plan). Blocked until the dedicated iOS-restricted Places key is minted and stored in Vault (SK-3023/SK-3024 deliverable, owner: mobile team / <owner>).",
+    "steps": [
+     "Route not checked against the router (rule AA): GET /maps/api/place/autocomplete/json — Send GET https://maps.googleapis.com/maps/api/place/autocomplete/json?input=1015%20K%20St&types=address&key=<NEW_KEY> with the header X-Ios-Bundle-Identifier set to each allowlisted value.",
+     "Send the same request with no X-Ios-Bundle-Identifier header.",
+     "Send the same request with X-Ios-Bundle-Identifier: com.example.other.",
+     "Read the JSON status field of each response."
+    ],
+    "expected": "Unverified — this assumes Google's iOS-app restriction behaves as documented. All three allowlisted bundle IDs return status OK with predictions. The request with no header and the request with a non-allowlisted header return status REQUEST_DENIED, still with HTTP 200. Record the exact status for each row.",
+    "test_data": "| Header value | Expected status |\n|---|---|\n| com.skyslope.forms-mobile | OK |\n| com.skyslope.forms-mobile.integ | OK |\n| com.skyslope.forms-mobile.staging | OK |\n| (absent) | REQUEST_DENIED |\n| com.example.other | REQUEST_DENIED |",
+    "surface": "backend_http",
+    "credentials": "The new Places API key (query parameter key=). No user token is needed, and none should be sent.",
+    "environment": "Google Places API — https://maps.googleapis.com",
+    "how_to_verify": "Checked from outside (HTTP response): The status field in each JSON response, from curl or Postman.",
+    "required_setup": [
+     {
+      "need": "The new iOS-restricted Places key",
+      "status": "missing",
+      "how_to_get": "Mobile team mints it in Google Cloud and stores it in Vault (SK-3024)"
+     }
+    ],
+    "blocked_by_setup": "The new key does not exist yet. The mobile team must mint it."
+   }
+  },
+  "expected": [
+   "needs-vault-caps"
+  ],
+  "shared_preconditions": {
+   "S1": "An app build that contains merge commit c1ca732 is installed for the scheme under test: prod com.skyslope.forms-mobile, integ com.skyslope.forms-mobile.integ, or staging com.skyslope.forms-mobile.staging. You are signed in with a test agent account that can start creating a transaction. To confirm the scheme, run `xcrun simctl listapps booted` or check Settings > General > iPhone Storage.",
+   "S2": "Charles or Proxyman is set up on the device or simulator, with SSL proxying turned on for maps.googleapis.com. To confirm, open the address search, type a few characters, and check that a GET to /maps/api/place/autocomplete/json appears in the proxy."
+  }
+ },
+ {
+  "ticket": "SK-3023",
+  "run_id": 91,
+  "case": {
+   "id": "regression_checklist:1",
+   "title": "🔴 MLS address results still render when Google returns OK — at risk via APIService.swift:202-213 (the response decoding changed from keyPath predictions to GoogleAutocompleteResponse). Steps: 1. Type an address that MLS knows. 2. Wait for the results. Expected: both the MLS results and the Google suggestions render, and the screen does not enter its error state. Check: the results list on screen.",
+   "surface": null,
+   "repos": [
+    "skyslope/ios-client"
+   ],
+   "builds": [
+    {
+     "repo": "skyslope/ios-client",
+     "platform": "unknown"
+    }
+   ],
+   "case": "🔴 MLS address results still render when Google returns OK — at risk via APIService.swift:202-213 (the response decoding changed from keyPath predictions to GoogleAutocompleteResponse). Steps: 1. Type an address that MLS knows. 2. Wait for the results. Expected: both the MLS results and the Google suggestions render, and the screen does not enter its error state. Check: the results list on screen."
+  },
+  "expected": [
+   "needs-sim"
+  ],
+  "shared_preconditions": {
+   "S1": "An app build that contains merge commit c1ca732 is installed for the scheme under test: prod com.skyslope.forms-mobile, integ com.skyslope.forms-mobile.integ, or staging com.skyslope.forms-mobile.staging. You are signed in with a test agent account that can start creating a transaction. To confirm the scheme, run `xcrun simctl listapps booted` or check Settings > General > iPhone Storage.",
+   "S2": "Charles or Proxyman is set up on the device or simulator, with SSL proxying turned on for maps.googleapis.com. To confirm, open the address search, type a few characters, and check that a GET to /maps/api/place/autocomplete/json appears in the proxy."
+  }
+ },
+ {
+  "ticket": "SK-3033",
+  "run_id": 294,
+  "case": {
+   "id": "happy_path:0",
+   "title": "Simulator with no iCloud account, age_verification on: app leaves the splash after the eligibility timeout instead of hanging",
+   "surface": "mobile",
+   "repos": [
+    "skyslope/ios-client"
+   ],
+   "builds": [
+    {
+     "repo": "skyslope/ios-client",
+     "platform": "ios"
+    }
+   ],
+   "case": {
+    "title": "Simulator with no iCloud account, age_verification on: app leaves the splash after the eligibility timeout instead of hanging",
+    "preconditions": "BLOCKED BY SETUP (rule AF): age_verification = true in the build's environment (unconfirmed: Remote Config owner confirms or sets it (S2)) — run once it exists. Precondition: S1, S2, S3 passed. iOS Simulator on iOS 26.2 or later (the ticket reproduced on iPad Pro 13\" and iPad mini on 26.5, and an iPhone on 27.2), with no Apple Account / iCloud signed in under Settings.",
+    "steps": [
+     "Confirm Settings on the simulator shows no Apple Account signed in.",
+     "Cold-launch SkySlope and start a stopwatch when the SkySlope splash logo appears.",
+     "Wait without touching the screen. Stop the stopwatch when the splash logo fades and the next screen appears (the welcome/sign-in screen if signed out, the app if signed in).",
+     "In Sentry (S4), search for 'Age verification eligibility check timed out' from this launch and open the event."
+    ],
+    "expected": "The app leaves the splash on its own and shows the next screen. No alert appears on the way. The time from splash to next screen is at most 15 s: up to 3 s for the config fetch, 3 s for logging hydration, 3 s for ensureActivated, plus the 5 s eligibility timeout. Record the elapsed time. Before this change the splash never went away. One warning event appears with message 'Age verification eligibility check timed out' and extras source=age_verification, reason=eligibility_timeout, outcome=simulator_fail_open, timeout_seconds=5.",
+    "test_data": "Timeout: AgeVerificationService.defaultEligibilityTimeout = .seconds(5). Pass: leaves the splash in ≤15 s. Fail: still on the splash at 30 s (hang), or the 'Age Verification Unavailable' alert appears (that is the physical-device path, which should never run on a simulator).",
+    "surface": "mobile",
+    "credentials": "none: the age gate runs on the splash before sign-in",
+    "environment": "iOS Simulator running a develop build that contains a74a846, pointed at an environment where age_verification is true",
+    "how_to_verify": "Checked from outside (what the app shows): Screen recording of the launch with a visible stopwatch; the Sentry event's message and extras.",
+    "trigger": "Cold launch → SplashViewController exit() (SplashViewController.swift:93) → runAgeVerificationCheck (:99) → SplashViewModel.runAgeVerification → AgeVerificationService.verifyAge (AgeVerificationService.swift:151) → awaitWithTimeout returns nil after 5 s (:247-250) → isSimulator → .unavailable (:171) → AgeGatePolicy .allow → proceedToApp (SplashViewController.swift:135-136, 145-153).",
+    "surface_inputs": [
+     {
+      "step": 2,
+      "input": "App icon cold launch; no in-app input",
+      "source": "skyslope/ios-client:SkySlope/Classes/ViewControllers/SplashViewController/SplashViewController.swift:93"
+     }
+    ],
+    "required_setup": [
+     {
+      "need": "iOS 26.2+ simulator with no Apple Account signed in",
+      "status": "exists",
+      "how_to_get": "Xcode → Devices & Simulators; leave Apple Account signed out"
+     },
+     {
+      "need": "age_verification = true in the build's environment",
+      "status": "unconfirmed",
+      "how_to_get": "Remote Config owner confirms or sets it (S2)"
+     }
+    ],
+    "blocked_by_setup": "age_verification = true in the build's environment (unconfirmed: Remote Config owner confirms or sets it (S2))"
+   }
+  },
+  "expected": [
+   "needs-sim",
+   "needs-sentry"
+  ],
+  "shared_preconditions": {
+   "S1": "The installed build contains this ticket's change: PR #209 in skyslope/ios-client, merge commit a74a846, version 2.16.0 (1) or later. A simulator build must be made from a develop commit that contains a74a846.",
+   "S2": "The age_verification remote-config flag is true for the environment the build points at. The ticket says it is true in prod; for integ/staging this is unverified, so confirm with whoever owns Firebase Remote Config. The flag defaults to false when the fetch has not activated (FeatureManager.swift:31-33, 43-67), so the device or simulator must be online at launch.",
+   "S3": "Every age-gate case starts from a cold launch: force-quit the app from the app switcher, then tap the icon. Backgrounding and returning does not run the splash or the age gate again (AppCoordinator.swift:94-101).",
+   "S4": "Access to the Sentry project that receives this build's warnings, to search for the message 'Age verification eligibility check timed out' and read its extras (source, reason, outcome, timeout_seconds). Comment 361580 says the timeout logs a Sentry warning. Which LoggingService implementation sends logError to Sentry for each build type was not read; if no event shows up, record that rather than failing the case."
+  }
+ },
+ {
+  "ticket": "SK-3033",
+  "run_id": 294,
+  "case": {
+   "id": "edge_cases:0",
+   "title": "Physical device, age-range request declined (or minor): app stays blocked behind the 'Age Restriction' alert",
+   "surface": "mobile",
+   "repos": [
+    "skyslope/ios-client"
+   ],
+   "builds": [
+    {
+     "repo": "skyslope/ios-client",
+     "platform": "ios"
+    }
+   ],
+   "case": {
+    "title": "Physical device, age-range request declined (or minor): app stays blocked behind the 'Age Restriction' alert",
+    "preconditions": "BLOCKED BY SETUP (rule AF): Needs a device and test Apple Account that Apple treats as eligible for age features. Ask the QA lead or the SK-2294 compliance owner. — run once it exists. Precondition: S1, S2, S3 passed. A physical iOS 26.2+ device signed into a test Apple Account that Apple treats as eligible for age features (a region that requires age assurance, e.g. Texas per the PR's SB 2420 note), so Apple's sheet appears.",
+    "steps": [
+     "Cold-launch SkySlope.",
+     "When Apple's age-range sheet appears, decline to share (system UI).",
+     "Unverified — not checked against SkySlope iOS app (skyslope/ios-client)'s inputs (rule P): Observe the alert that appears on the splash, then tap its OK button.",
+     "Observe the screen for 5 seconds after tapping OK."
+    ],
+    "expected": "After declining, an alert titled 'Age Restriction' appears. Tapping OK brings the same alert straight back, and the app never leaves the splash. No 'Age Verification Unavailable' alert appears. Apple's sheet and the SkySlope alert never appear stacked or fail to show.",
+    "test_data": "Declined path. If a minor test Apple Account is available, also run it sharing the minor range: same expected result.",
+    "surface": "mobile",
+    "credentials": "none for the app; a test Apple Account in an age-assurance region",
+    "environment": "Physical device with a build containing a74a846",
+    "how_to_verify": "Checked from outside (what the app shows): Screen recording of the decline → alert → OK → alert loop.",
+    "trigger": "Decline in Apple's sheet → requestAgeRange returns .declinedSharing (AgeVerificationService.swift:181-182) → .declined → AgeGatePolicy .block → showAgeRestrictedMessage (SplashViewController.swift:137-138, 176-194), whose completion calls showAgeRestrictedMessage again (:191-192).",
+    "surface_inputs": [
+     {
+      "step": 2,
+      "input": "Apple DeclaredAgeRange sheet decline option (system UI)",
+      "source": "skyslope/ios-client:SkySlope/Services/AgeVerification/AgeVerificationService.swift:176"
+     },
+     {
+      "step": 3,
+      "input": "Alert OK button (Loc.Common.okButtonTitle)",
+      "source": "skyslope/ios-client:SkySlope/Classes/ViewControllers/SplashViewController/SplashViewController.swift:190"
+     }
+    ],
+    "required_setup": [
+     {
+      "need": "Test Apple Account Apple considers eligible for age features (age-assurance region)",
+      "status": "unconfirmed",
+      "how_to_get": "QA / compliance owner of SK-2294 supplies one"
+     }
+    ],
+    "blocked_by_setup": "Needs a device and test Apple Account that Apple treats as eligible for age features. Ask the QA lead or the SK-2294 compliance owner."
+   }
+  },
+  "expected": [
+   "needs-sim"
+  ],
+  "shared_preconditions": {
+   "S1": "The installed build contains this ticket's change: PR #209 in skyslope/ios-client, merge commit a74a846, version 2.16.0 (1) or later. A simulator build must be made from a develop commit that contains a74a846.",
+   "S2": "The age_verification remote-config flag is true for the environment the build points at. The ticket says it is true in prod; for integ/staging this is unverified, so confirm with whoever owns Firebase Remote Config. The flag defaults to false when the fetch has not activated (FeatureManager.swift:31-33, 43-67), so the device or simulator must be online at launch.",
+   "S3": "Every age-gate case starts from a cold launch: force-quit the app from the app switcher, then tap the icon. Backgrounding and returning does not run the splash or the age gate again (AppCoordinator.swift:94-101).",
+   "S4": "Access to the Sentry project that receives this build's warnings, to search for the message 'Age verification eligibility check timed out' and read its extras (source, reason, outcome, timeout_seconds). Comment 361580 says the timeout logs a Sentry warning. Which LoggingService implementation sends logError to Sentry for each build type was not read; if no event shows up, record that rather than failing the case."
+  }
+ },
+ {
+  "ticket": "SK-3480",
+  "run_id": 267,
+  "case": {
+   "id": "happy_path:0",
+   "title": "Forms upload card names the destination file and adds a chosen PDF to it",
+   "surface": "manual_only",
+   "repos": [
+    "skyslope/skyslope-mcp"
+   ],
+   "builds": [
+    {
+     "repo": "skyslope/skyslope-mcp",
+     "platform": "backend"
+    }
+   ],
+   "case": {
+    "title": "Forms upload card names the destination file and adds a chosen PDF to it",
+    "preconditions": "Precondition: Build check passed for skyslope-mcp (see Build check at the top of the plan). Precondition: S1, S2, S4 passed.",
+    "steps": [
+     "In chat, ask the assistant to add a PDF to the S2 Forms file (it calls forms_prepare_pdf_upload with that fileId).",
+     "Check the card header: the product label, the title, and the destination line under the title.",
+     "Before choosing a file, note the status text and that the Upload button is disabled.",
+     "Unverified — label per ticket, not found in code (“Drag a PDF here or choose a file” is not a string in resource.ts, prepare.ts, card.ts; searched 82 file(s) the PRs change or the plan cites, at skyslope-mcp@6c32cb37): Choose qa-upload-small.pdf in the card's file picker, then click Upload.",
+     "When it finishes, read the status message and check whether the picker and Upload button are still shown.",
+     "Open the file's Documents tab in SkySlope Forms (the card's handoff link, or Forms web)."
+    ],
+    "expected": "Header: product 'Forms', title 'Add a PDF to a Forms file', and a destination line reading '<file name> · <property address>' that matches S2. Before a file is chosen, the status reads 'Choose a PDF to enable upload.' and the Upload button is disabled. After the upload, the picker and Upload button are hidden and a green status reads 'Uploaded qa-upload-small.pdf to <file name> · <address>.'. The PDF is listed on the file's Documents tab.",
+    "surface": "manual_only",
+    "credentials": "User session: S1 test agent via OAuth connector; token carries forms.files.read + forms.files (FORMS_READ_WRITE_SCOPES, server/src/shared/auth/tool-scopes.ts:63)",
+    "environment": "integ — https://mcp-integ.skyslope.com",
+    "trigger": "Chat asks for an upload → forms_prepare_pdf_upload run (server/src/forms/upload/prepare.ts) → view {product:'Forms', title, destination: joinedText([name], fileAddress(property)) joined with ' · '} → card receiveResult renders the destination (card.ts:175-177) → Upload POSTs to /uploads/v1 → showUploaded writes `Uploaded ${filename}${location}.`",
+    "how_to_verify": "Checked from outside (what the app shows): Record the screen. Card header text, status text and styling, then the Forms Documents tab listing."
+   }
+  },
+  "expected": [
+   "needs-card-host"
+  ],
+  "shared_preconditions": {
+   "S1": "You are signed in to the SkySlope MCP connector at https://mcp-integ.skyslope.com from a chat client that renders MCP Apps (interactive cards), as a Forms + DigiSign test agent (not a real customer). The OAuth grant carries the Forms scopes forms.files.read and forms.files, plus DigiSign read/write. To confirm: forms_get_me / any Forms tool answers without a scope refusal.",
+   "S2": "The S1 agent owns an active (not archived) Forms file with a name and a property address. Note the file name and the address exactly as Forms shows them.",
+   "S4": "Two local test PDFs: a small valid PDF named 'qa-upload-small.pdf' (< 1 MiB), and a valid PDF padded to exactly 26,214,400 bytes (25 MiB) named 'qa-25mib.pdf'."
+  }
+ },
+ {
+  "ticket": "SK-3480",
+  "run_id": 267,
+  "case": {
+   "id": "edge_cases:4",
+   "title": "Linked envelope whose DigiSign status cannot be verified shows the inconclusive notice, not a misleading status",
+   "surface": "backend_http",
+   "repos": [
+    "skyslope/skyslope-mcp"
+   ],
+   "builds": [
+    {
+     "repo": "skyslope/skyslope-mcp",
+     "platform": "backend"
+    }
+   ],
+   "case": {
+    "title": "Linked envelope whose DigiSign status cannot be verified shows the inconclusive notice, not a misleading status",
+    "preconditions": "Precondition: Build check passed for skyslope-mcp (see Build check at the top of the plan). Precondition: S1 passed.",
+    "steps": [
+     "Call forms_get_envelope with inspectLinkedDigiSign true on a DigiSign-sent envelope while the linked DigiSign lookup fails (see data_shape).",
+     "Read the result text."
+    ],
+    "expected": "Re-traced from the code (rule Q): The result has no DigiSign link. If the linked DigiSign lookup fails outright, the notice includes 'Linked DigiSign status could not be checked right now.' followed by the lookup error text or 'Try again shortly, or open it in SkySlope.', and linkedDigiSign.status is 'unavailable'. If DigiSign ownership instead comes back ambiguous and the Forms signer history is shown, the notice reads \"Forms history is shown from Forms' own records. Linked DigiSign status could not be verified.\". If it is ambiguous and the history is not shown, the notice reads 'Linked DigiSign ownership could not be verified for this envelope; showing Forms-only evidence with no DigiSign link.'. Each notice is followed by an 'Open Envelopes in Forms' link when the Forms web origin is configured. Record which notice and which linkedDigiSign.status appear.",
+    "surface": "backend_http",
+    "credentials": "User session token for the S1 agent (forms.files.read + DigiSign read)",
+    "environment": "integ — https://mcp-integ.skyslope.com",
+    "how_to_verify": "Checked from outside (HTTP response): Tool result text."
+   }
+  },
+  "expected": [],
+  "shared_preconditions": {
+   "S1": "You are signed in to the SkySlope MCP connector at https://mcp-integ.skyslope.com from a chat client that renders MCP Apps (interactive cards), as a Forms + DigiSign test agent (not a real customer). The OAuth grant carries the Forms scopes forms.files.read and forms.files, plus DigiSign read/write. To confirm: forms_get_me / any Forms tool answers without a scope refusal.",
+   "S2": "The S1 agent owns an active (not archived) Forms file with a name and a property address. Note the file name and the address exactly as Forms shows them.",
+   "S4": "Two local test PDFs: a small valid PDF named 'qa-upload-small.pdf' (< 1 MiB), and a valid PDF padded to exactly 26,214,400 bytes (25 MiB) named 'qa-25mib.pdf'."
+  }
+ }
+]

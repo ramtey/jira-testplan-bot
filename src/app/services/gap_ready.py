@@ -32,6 +32,13 @@ Two kinds, recorded on the dispatch row as ``kind``:
   a worker can try (fully covered, or only cases nobody can fix by testing)
   is not announced.
 
+Capabilities (n73): each run's line groups its open cases by what a runner
+needs (``runner_capabilities``: needs-sim, needs-card-host, needs-vault-caps,
+needs-sentry). A run whose open cases ALL need a simulator or a card host
+(an AI client) has nothing a read-only worker can do: it is not announced.
+Its dispatch row is written with state ``not_runnable`` and the reason, so
+the next sweep does not consider it again; ``--list`` shows it.
+
 Dedupe is that collection, keyed by run id (``_id``): a run is claimed
 (insert, so two sweeps cannot both claim it) before the message is sent and
 marked ``sent`` with the message and time after. A send that clearly failed
@@ -62,6 +69,7 @@ from ..config import settings
 from ..db.base import utcnow
 from ..db.models.uat_run import UatRun
 from . import uat_gap
+from .. import runner_capabilities
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +87,9 @@ MAX_GAP_IDS_SHOWN = 12
 STATE_CLAIMED = "claimed"
 STATE_SENT = "sent"
 STATE_SEND_UNKNOWN = "send_unknown"
+# Recorded, never sent: every open case needs a simulator or a card host (n73).
+STATE_NOT_RUNNABLE = "not_runnable"
+MAX_BUCKET_IDS_SHOWN = 6
 
 SEND_TIMEOUT_SECONDS = 60
 
@@ -88,8 +99,9 @@ SKIP_NO_THREAD = "no_thread_configured"
 SKIP_NONE_READY = "none_ready"
 
 GUIDANCE = (
-    "For each run: a read-only gap worker on its TEST cases only "
-    "(`cd ~/jira-testplan-bot && .venv/bin/testplan uat-gap <KEY>`; record with "
+    "For each run: a read-only gap worker on its TEST cases only, and only the ones "
+    "with no needs-sim or needs-card-host label "
+    "(`cd ~/jira-testplan-bot && .venv/bin/testplan uat-gap <KEY> --preflight`; record with "
     "mark-gap.sh, never mark-passed.sh).\n"
     "- 0 heavy slots: no builds, no full suites, no simulator or emulator.\n"
     "- Start a worker only while the 1-minute load (`sysctl -n vm.loadavg`, first "
@@ -123,6 +135,33 @@ class ReadyRun:
     why: str
     kind: str = KIND_ZERO
     covered: int = 0
+    # {label: [case ids]} over worker_case_ids (runner_capabilities.buckets).
+    buckets: dict[str, list[str]] = field(default_factory=dict)
+    # The worker cases a read-only worker can run (no needs-sim / needs-card-host).
+    read_only_ids: list[str] | None = None
+
+    @property
+    def runnable(self) -> bool:
+        """False when every open case needs a simulator or a card host."""
+        return self.read_only_ids is None or bool(self.read_only_ids)
+
+    def not_runnable_reason(self) -> str:
+        names = [k for k in self.buckets if k in runner_capabilities.NOT_READ_ONLY]
+        return (f"all {len(self.worker_case_ids)} open case(s) need "
+                + " or ".join(names or ["a capability a read-only worker lacks"])
+                + "; a read-only worker cannot run any")
+
+    def capability_text(self) -> str:
+        if not self.buckets:
+            return ""
+        parts = []
+        for name, ids in self.buckets.items():
+            shown = ids[:MAX_BUCKET_IDS_SHOWN]
+            more = len(ids) - len(shown)
+            parts.append(f"{name} {len(ids)} (" + ", ".join(f"`{c}`" for c in shown)
+                         + (f", +{more} more" if more > 0 else "") + ")")
+        ro = len(self.read_only_ids) if self.read_only_ids is not None else len(self.worker_case_ids)
+        return f" By capability: {' · '.join(parts)}. A read-only worker can run {ro}."
 
     def line(self) -> str:
         keys = [self.ticket_key] + [k for k in self.covered_keys if k != self.ticket_key]
@@ -133,9 +172,10 @@ class ReadyRun:
             more = len(self.worker_case_ids) - len(shown)
             gap = ", ".join(f"`{c}`" for c in shown) + (f" (+{more} more)" if more > 0 else "")
             return (head + f"partial: {self.covered} of {self.case_count} covered, gap: {gap} "
-                    f"({len(self.worker_case_ids)} a worker can try). {self.why}")
+                    f"({len(self.worker_case_ids)} a worker can try). {self.why}"
+                    + self.capability_text())
         return (head + f"{self.case_count} cases ({len(self.worker_case_ids)} a worker can try). "
-                f"Why nothing ran: {self.why}")
+                f"Why nothing ran: {self.why}" + self.capability_text())
 
 
 @dataclass
@@ -145,6 +185,8 @@ class GapReadyResult:
     ready: list[ReadyRun] = field(default_factory=list)
     sent: list[int] = field(default_factory=list)
     skipped: list[tuple[int, str]] = field(default_factory=list)
+    # (run id, reason): recorded as not runnable by a read-only worker, not sent (n73).
+    not_runnable: list[tuple[int, str]] = field(default_factory=list)
     reason: str | None = None
     message: str | None = None
     error: str | None = None
@@ -157,6 +199,10 @@ class GapReadyResult:
         if self.dry_run:
             for run_id, why in self.skipped:
                 out.append(f"gap-ready run {run_id}: skipped ({why})")
+        # Each is recorded once, so this says it once.
+        for run_id, why in self.not_runnable:
+            out.append(f"gap-ready run {run_id}: not announced, "
+                       f"{'would be ' if self.dry_run else ''}recorded {STATE_NOT_RUNNABLE} ({why})")
         if self.reason and self.reason != SKIP_NONE_READY:
             out.append(f"gap-ready: nothing sent ({self.reason})")
         if self.dry_run and self.message:
@@ -279,7 +325,10 @@ async def find_ready(db, *, now: datetime | None = None, gap_fn: GapFn | None = 
             case_count=total, worker_case_ids=worker_ids,
             why=_what_ran(run, gap) if partial else _why_nothing_ran(run, gap),
             kind=KIND_PARTIAL if partial else KIND_ZERO,
-            covered=int(gap.get("covered") if gap.get("covered") is not None else total - len(gap.get("gap") or []))))
+            covered=int(gap.get("covered") if gap.get("covered") is not None else total - len(gap.get("gap") or [])),
+            buckets=dict(gap.get("capability_buckets") or {}),
+            read_only_ids=(list(gap["read_only_case_ids"]) if gap.get("read_only_case_ids") is not None
+                           else None)))
     return ready, skipped
 
 
@@ -353,6 +402,11 @@ async def sweep(db, *, dry_run: bool | None = None, force: bool = False,
         result.error = f"could not read runs ({type(e).__name__}: {e})"[:300]
         return result
     result.skipped = skipped
+    blocked = [r for r in ready if not r.runnable]
+    ready = [r for r in ready if r.runnable]
+    result.not_runnable = [(r.run_id, r.not_runnable_reason()) for r in blocked]
+    if not dry:
+        await _record_not_runnable(db, blocked, thread_id)
     if not ready:
         result.reason = SKIP_NONE_READY
         return result
@@ -398,6 +452,23 @@ async def sweep(db, *, dry_run: bool | None = None, force: bool = False,
         await db[DISPATCHES].delete_many({"_id": {"$in": ids}, "batch_id": batch_id})
         result.error = f"send failed ({sent.detail}); will retry next sweep"
     return result
+
+
+async def _record_not_runnable(db, runs: list[ReadyRun], thread_id: str) -> None:
+    """One ``not_runnable`` row per run, so later sweeps skip it. Never raises."""
+    for r in runs:
+        try:
+            await db[DISPATCHES].insert_one({
+                "_id": r.run_id, "run_id": r.run_id, "ticket_key": r.ticket_key,
+                "covered_keys": r.covered_keys, "plan_id": r.plan_id, "plan_version": r.plan_version,
+                "case_count": r.case_count, "worker_case_ids": r.worker_case_ids, "why": r.why,
+                "kind": r.kind, "covered": r.covered, "buckets": r.buckets,
+                "not_runnable_reason": r.not_runnable_reason(),
+                "thread_id": thread_id or None, "state": STATE_NOT_RUNNABLE, "recorded_at": utcnow()})
+        except DuplicateKeyError:
+            pass  # another sweep recorded it first
+        except Exception as e:  # noqa: BLE001 — the next sweep tries again
+            logger.warning("gap-ready: could not record run %s as not runnable: %s", r.run_id, e)
 
 
 async def list_dispatches(db, *, limit: int = 50) -> list[dict]:
