@@ -37,7 +37,8 @@ from typing import Any
 from fastapi import HTTPException
 
 from ..config import settings
-from . import qa_router, swarm_handoff
+from . import headless_tools, qa_router, swarm_handoff
+from .headless_tools import SLACK
 
 PREFIX = "[agent] "
 SLACK_TEXT_LIMIT = 5000
@@ -254,27 +255,23 @@ SEND_TOOL = "mcp__claude_ai_Slack__" + SEND_SUFFIX
 # 2026-12-28), and a model told to call one that has not loaded yet reached
 # for the other, which dontAsk then denied, so every DM read came back
 # UNCHECKED. A read therefore allows the same READ tool on both connectors.
-SLACK_SERVERS = ("mcp__claude_ai_Slack__", "mcp__plugin_engineering_slack__")
+# The twins and their write tools live in headless_tools (shared by every
+# headless connector run).
+SLACK_SERVERS = SLACK.servers
 # Every Slack tool that writes, posts, reacts, uploads or creates something.
 # Denied outright on every read, on both connectors, so a confused model
 # cannot write even by mistake.
-SLACK_WRITE_SUFFIXES = (
-    "slack_send_message", "slack_send_message_draft", "slack_schedule_message", "slack_add_reaction",
-    "slack_create_canvas", "slack_update_canvas", "slack_create_conversation", "slack_create_list",
-    "slack_update_list", "slack_add_list_record", "slack_update_list_record", "slack_add_list_comment",
-    "slack_update_list_comment", "slack_get_file_upload_url", "slack_complete_file_upload",
-)
-WRITE_TOOLS = tuple(server + suffix for server in SLACK_SERVERS for suffix in SLACK_WRITE_SUFFIXES) + (
-    # Not writes, but never needed: a read once wandered into `gh search` (denied by dontAsk).
-    "Bash", "WebFetch", "WebSearch", "Agent")
+SLACK_WRITE_SUFFIXES = SLACK.writes
+# ... plus Bash/WebFetch/WebSearch/Agent: not writes, but never needed (a read
+# once wandered into `gh search`, denied by dontAsk).
+WRITE_TOOLS = headless_tools.denied_tools(SLACK)
 # A delay before the one retry of a read the connector was not ready for.
 READ_RETRY_DELAY_S = 20
 
 # A SEND races the same way as a read (2026-12-29): it allows slack_send_message
 # on both connectors and nothing else, and denies every other Slack write on
 # both, plus the general tools.
-SEND_TOOLS = tuple(server + SEND_SUFFIX for server in SLACK_SERVERS)
-SEND_DENIED = tuple(t for t in WRITE_TOOLS if t not in SEND_TOOLS)
+SEND_TOOLS, SEND_DENIED = headless_tools.headless_allowlist(SLACK, [SEND_SUFFIX])
 # The one retry of a send that certainly posted nothing (its tool was denied,
 # not loaded, or never called), after the connector had time to come up.
 SEND_RETRY_DELAY_S = 20
@@ -285,12 +282,12 @@ def slack_read_tools(*tools: str) -> tuple[str, ...]:
     """Each Slack READ tool on both connectors. Refuses anything that is not a
     ``slack_read_*`` tool or is a known write, so a read allowlist can never
     carry a write."""
-    out = []
+    out: list[str] = []
     for tool in tools:
+        # Any server prefix: the suffix decides (unchanged since 17c189f).
         suffix = tool.rsplit("__", 1)[-1]
-        if not suffix.startswith("slack_read_") or suffix in SLACK_WRITE_SUFFIXES:
-            raise ValueError(f"{tool} is not a Slack read tool")
-        out += [server + suffix for server in SLACK_SERVERS]
+        out += headless_tools.twin_tools(SLACK, suffix, intended=SLACK.is_read,
+                                         refusal=f"{tool} is not a Slack read tool")
     return tuple(out)
 
 
@@ -312,9 +309,9 @@ def slack_send_tools(*tools: str) -> tuple[str, ...]:
     other write, any read, a third server), so a send allowlist can carry
     exactly one kind of write: the message post."""
     for tool in tools or SEND_TOOLS:
-        server, _, suffix = tool.rpartition("__")
-        if suffix != SEND_SUFFIX or server + "__" not in SLACK_SERVERS:
+        if "__" not in tool:
             raise ValueError(f"{tool} is not a Slack send tool")
+        headless_tools.twin_tools(SLACK, tool, intended={SEND_SUFFIX}, refusal="{tool} is not a Slack send tool")
     return SEND_TOOLS
 
 
@@ -327,15 +324,10 @@ def check_send_cmd(cmd: list[str]) -> None:
     """Refuse (``ValueError``) a send command that allows anything but the two
     send twins, or that does not deny every other Slack write and the general
     tools. Run on every send before it starts."""
-    allowed = cmd[cmd.index("--allowedTools") + 1].split(",") if "--allowedTools" in cmd else []
-    denied = cmd[cmd.index("--disallowedTools") + 1].split(",") if "--disallowedTools" in cmd else []
-    if sorted(allowed) != sorted(SEND_TOOLS):
-        raise ValueError(f"a send may allow only {', '.join(SEND_TOOLS)}; got {', '.join(allowed) or 'nothing'}")
-    missing = [t for t in SEND_DENIED if t not in denied]
-    if missing:
-        raise ValueError(f"a send must deny {', '.join(missing)}")
-    if any(t in SEND_TOOLS for t in denied):
-        raise ValueError("a send denies its own send tool")
+    try:
+        headless_tools.check_tool_flags(cmd, SEND_TOOLS, SEND_DENIED, what="send")
+    except ValueError as e:
+        raise ValueError(str(e).replace("its own allowed tool", "its own send tool")) from None
 
 
 def send_cmd(prompt: str) -> list[str]:
@@ -410,38 +402,8 @@ def _inner_json(text: str) -> dict | None:
     return inner if isinstance(inner, dict) and "ok" in inner else None
 
 
-def _block_text(content) -> str:
-    """A tool_result's content as text (a string, or a list of text blocks)."""
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        return "\n".join(b.get("text") or "" for b in content if isinstance(b, dict))
-    return ""
-
-
-def _trace(events: list[dict]) -> list[dict] | None:
-    """Every tool call in a stream, in order: ``{"id", "name", "input",
-    "status": "ok"|"error"|"pending", "text"}`` (``pending``: no result came
-    back). None when the output carries no assistant messages (not stream-json)."""
-    if not any(e.get("type") == "assistant" for e in events):
-        return None
-    calls: dict[str, dict] = {}
-    order: list[dict] = []
-    for e in events:
-        for block in (e.get("message") or {}).get("content") or []:
-            if not isinstance(block, dict):
-                continue
-            if e.get("type") == "assistant" and block.get("type") == "tool_use":
-                c = {"id": block.get("id"), "name": block.get("name"), "input": block.get("input") or {},
-                     "status": "pending", "text": ""}
-                calls[block.get("id")] = c
-                order.append(c)
-            elif e.get("type") == "user" and block.get("type") == "tool_result":
-                c = calls.get(block.get("tool_use_id"))
-                if c is not None:
-                    c["status"] = "error" if block.get("is_error") else "ok"
-                    c["text"] = _block_text(block.get("content"))[:2000]
-    return order
+_block_text = headless_tools.block_text
+_trace = headless_tools.tool_trace
 
 
 def _result_json(stdout: str) -> dict:
@@ -463,10 +425,7 @@ def _result_json(stdout: str) -> dict:
     trace = _trace(events)
     extra: dict[str, Any] = {"_cost_usd": outer.get("total_cost_usd"),
                              "_permission_denials": outer.get("permission_denials") or []}
-    if trace is not None:
-        extra["_tool_calls"] = trace
-        extra["_tools_used"] = [c["name"] for c in trace]
-        extra["_tools_ok"] = [c["name"] for c in trace if c["status"] == "ok" and c["name"]]
+    extra.update(headless_tools.trace_fields(trace))
     if outer.get("is_error"):
         return {"ok": False, "error": f"claude -p failed: {outer.get('subtype')}: {str(outer.get('result'))[:200]}",
                 **extra}
@@ -509,16 +468,12 @@ def _read_checked(out: dict, read_tools: tuple[str, ...]) -> dict:
     """``out`` unless it claims a read that never happened: an answer is only
     trusted when the tool trace shows an allowed Slack read returning without
     an error. Stubbed runners without a trace pass through unchanged."""
-    if "_tools_used" not in out:
-        return out
-    denied = [d.get("tool_name") for d in out.get("_permission_denials") or [] if isinstance(d, dict)]
-    if any(t in read_tools for t in out.get("_tools_ok") or []):
-        return out  # the read ran; a model's own ok:false (and its error) stands as it is
+    v = headless_tools.verify_trace(out, read_tools)
+    if v["ran"] is not False:
+        return out  # no trace (stub), or the read ran: a model's own ok:false (and its error) stands as it is
     why = out.get("error") if not out.get("ok") else None
-    detail = (f"denied: {', '.join(filter(None, denied))}" if denied
-              else f"tools called: {', '.join(filter(None, out.get('_tools_used') or [])) or 'none'}")
     return {**out, "ok": False, "_read_ran": False,
-            "error": f"no Slack read ran ({detail}){f': {why}' if why else ''}"[:300]}
+            "error": f"no Slack read ran ({v['detail']}){f': {why}' if why else ''}"[:300]}
 
 
 def run_read(cmd: list[str], read_tools: tuple[str, ...], *, cwd: str, runner=run_headless, timeout: int = 300,
@@ -554,8 +509,7 @@ def read_dm(channel: str, *, cwd: str, runner=run_headless, sleep=None) -> dict:
 
 # A send call that never reached Slack: dontAsk denied it, or the tool was not
 # loaded. Anything else that errors after a call started may have posted.
-_NOT_RUN_TEXT = ("No such tool available", "haven't granted", "requested permissions to use",
-                 "Permission to use", "permission denied", "Permission denied")
+_NOT_RUN_TEXT = headless_tools.NOT_RUN_TEXT
 _TS_KEYED = re.compile(r"""["']?\b(?:message_)?ts["']?\s*[:=]\s*["']?(\d{9,11}\.\d{6})""")
 _TS_LINK = re.compile(r"/archives/[A-Z0-9]+/p(\d{10})(\d{6})")
 _PERMALINK = re.compile(r"https://[^\s\"'<>)\]]+/archives/[^\s\"'<>)\]]+")
