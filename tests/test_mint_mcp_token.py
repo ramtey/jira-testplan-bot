@@ -49,7 +49,8 @@ NODE_STUB = r"""#!/usr/bin/env bash
 dir="$2"; out="$3"
 for f in login password totp; do
   [[ -f "$dir/$f" ]] || { echo '{"ok":false,"stage":"setup","reason":"no '$f' file"}'; exit 7; }
-  [[ "$(stat -f %Lp "$dir/$f" 2>/dev/null || stat -c %a "$dir/$f")" == 600 ]] || { echo '{"ok":false,"stage":"setup","reason":"mode"}'; exit 7; }
+  # Portable mode read: GNU `stat -f` succeeds with another meaning, so no stat here.
+  [[ "$(python3 -I -c 'import os,sys; print(format(os.stat(sys.argv[1]).st_mode & 0o777, "o"))' "$dir/$f")" == 600 ]] || { echo '{"ok":false,"stage":"setup","reason":"mode"}'; exit 7; }
 done
 cmp -s "$dir/password" "$STUB_DIR/field.password" || { echo '{"ok":false,"stage":"setup","reason":"bad password copy"}'; exit 7; }
 echo "$dir" > "$STUB_DIR/creds_dir"
