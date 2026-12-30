@@ -75,6 +75,8 @@ app.command(name="swarm-fix-brief")(commands.swarm_fix_brief_cmd)
 app.command(name="load-check")(commands.load_check)
 app.command(name="authz-check")(commands.authz_check)
 app.command(name="api-check")(commands.api_check)
+app.command(name="qa-fixtures-check")(commands.qa_fixtures_check)
+app.command(name="qa-cleanup")(commands.qa_cleanup_cmd)
 app.add_typer(commands.authz_setup_app, name="authz-setup")
 app.add_typer(commands.smoke_flakes_app, name="smoke-flakes", help="Recurring smoke-test failures and known flakes")
 

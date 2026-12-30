@@ -713,7 +713,7 @@ async function execute(plan, deps) {
 }
 
 module.exports = { checkRequest, routeDecision, assetPrefixProblem, execute, totp, BLANK, flowFromSpec, flowFromDocsHtml, flowFromLocal, flowProblem,
-  classifyScreen, idxChallenge, screenOf };
+  classifyScreen, idxChallenge, screenOf, driveWidget, playwrightPath };
 
 if (require.main === module) {
   (async () => {

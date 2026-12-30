@@ -483,6 +483,54 @@ class Settings(BaseSettings):
     sentry_access_owner: str = ""
     # Seconds each Sentry request may take before the answer is unknown.
     sentry_timeout_seconds: int = 20
+    # n75 `testplan qa-fixtures-check` (src/app/qa_fixtures.py): the shared
+    # QA fixtures UAT cases need, checked READ-ONLY (Vault check/caps/list via
+    # UAT_PREFLIGHT_VAULT_SCRIPT, GETs only). Every value is local: unset means
+    # that fixture is "not registered" (missing), never guessed.
+    # (1) DigiSign: the Partner API base (…/api/v1), a bearer for the fixture
+    # owner (a mode-600 file, or a Keychain service read with -w and never
+    # printed), the 2-role template and the sent 2-order envelope, and a label
+    # for the owner account (an alias, not an email).
+    qa_fixture_digisign_api_base: str = ""
+    qa_fixture_digisign_token_file: str = ""
+    qa_fixture_digisign_token_keychain: str = ""
+    qa_fixture_digisign_template_id: str = ""
+    qa_fixture_digisign_envelope_id: str = ""
+    qa_fixture_digisign_owner: str = ""
+    # (2) The MCP-auth identities ("cred-a,cred-b") and mint-mcp-token.sh,
+    # which holds their Vault paths (QA_RUNNER_MCP_MINT_IDENTITIES in
+    # qa-runner.env). Empty script: agents/qa-runner/scripts/mint-mcp-token.sh.
+    # Optional Keychain services ("cred-a=svc,cred-b=svc") are looked up by
+    # attribute only, to say where the creds live today.
+    qa_fixture_mcp_identities: str = "cred-a,cred-b"
+    qa_fixture_mint_script: str = ""
+    qa_fixture_mcp_cred_keychain: str = ""
+    # (3) The Vault path a JumpCloud group binding should open
+    # ("<mount>/<path>"), and the group's name (a label).
+    qa_fixture_sso_binding_path: str = ""
+    qa_fixture_sso_binding_group: str = ""
+    # (4) The Coach QA account's Vault path ("<mount>/<dir>/<leaf>") and an
+    # optional unauthenticated GET that shows the Coach API is up.
+    qa_fixture_coach_vault_path: str = ""
+    qa_fixture_coach_health_url: str = ""
+    # (5) `testplan qa-cleanup` (src/app/qa_cleanup.py): throwaway records a
+    # runner made ("QA SK-123 …", "QA3318 …"). Dry-run by default; --apply
+    # needs that day's --go token and a configured DELETE route per kind.
+    # Extra name regexes (JSON list) replace the defaults when set.
+    qa_cleanup_name_patterns: list[str] = []
+    qa_cleanup_min_age_hours: int = 24
+    # Read sources: an MCP server URL, a mode-600 bearer file for it, and the
+    # read-only tools to call, JSON: [{"product","kind","tool","arguments"}].
+    qa_cleanup_mcp_url: str = ""
+    qa_cleanup_mcp_token_file: str = ""
+    qa_cleanup_mcp_reads: list[dict] = []
+    # JSON {"<product>:<kind>": {"url": "https://…/{id}", "token_file": "…"}};
+    # DELETE only. A kind with no route is listed as manual, never deleted.
+    qa_cleanup_delete_routes: dict = {}
+    # Ids that are never cleaned up (the registered fixtures are added to it).
+    qa_cleanup_protected_ids: list[str] = []
+    # The last dry-run, read by qa-fixtures-check (fixture 5).
+    qa_cleanup_state_file: str = "~/.config/jira-testplan-bot/qa-cleanup-last.json"
     # Who a tick in the browser is recorded as. The app has no login, so a
     # person's results name whoever this email belongs to (a `users` row).
     # Unset: results are still recorded as human, with no identity.
