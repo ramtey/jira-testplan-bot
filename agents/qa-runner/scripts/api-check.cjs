@@ -39,12 +39,19 @@ const BLANK = '/__tpb_api_check_blank__';
 // A page error that ends the sign-in: the identity provider said no.
 const REJECTED = /(password is incorrect|unable to sign in|incorrect username or password|user is not assigned|account is locked|locked out|not allowed to access this app|you do not have permission|no account with (the|that) (username|email))/i;
 // Error text that is no stop: the widget's passkey (WebAuthn autofill) probe
-// fails in every automated browser and says so on the first screen.
-const BENIGN_ERROR = /passkey/i;
+// fails in every automated browser and says so on the first screen ("Could not
+// sign in with a passkey", or the browser's own "Resident credentials or empty
+// 'allowCredentials' lists are not supported").
+const BENIGN_ERROR = /passkey|allowCredentials|resident credentials/i;
 // A wrong authenticator code (a 30 s window edge, say): one more try with the next code.
 const CODE_REFUSED = /(invalid|incorrect|expired) (code|passcode)|code (is )?(invalid|incorrect)|try again/i;
 // Words that mean a step would send something to a person (email, SMS, call, push).
 const SENDS = /(e-?mail|sms|text message|phone|voice call|okta verify|push|send (me )?(a )?(code|push|link)|magic link)/i;
+// The widget's own submit button: "Next" (identifier), "Verify" (password, code), "Sign in".
+const SUBMIT_TEXT = /^(next|sign in|log ?in|verify|submit|continue)$/i;
+// Buttons on the same screen that are never the submit: other ways in (social
+// identity providers, passkeys, Okta Verify), links away, toggles, sends.
+const NOT_SUBMIT = /(back|cancel|help|forgot|unlock|create|sign ?up|register|resend|\bsend\b|switch|remember|show|hide|\bwith\b|google|microsoft|apple|facebook|linkedin|github|passkey|security key|face ?id|touch ?id|biometric|okta verify|fastpass)/i;
 
 // RFC 6238 TOTP (SHA-1, 30 s, 6 digits) from a base32 secret. Computed here
 // at the moment the sign-in page asks; the secret never leaves this process.
@@ -194,6 +201,10 @@ async function newGuardedContext(browser, plan, emit) {
 // the integ identity provider: the Okta Identity Engine widget, plain DOM (no shadow
 // root; the only iframe is the hidden Okta account-chooser discovery one).
 //   identifier  input[name=identifier] (label "Enter your email"), submit "Next"
+//               (2026-12-30, the MCP authorization server: input[type=submit]
+//               [value=Next][data-type=save].button-primary, rendered disabled for
+//               a moment first, and aria-disabled="true" until the field has input;
+//               "Remember me" is a button[role=checkbox], "Create New Account" an <a>)
 //   choose      "Verify your Account": links aria-label "Select Google Authenticator." /
 //               "Select Email - …" / "Select Password."
 //   password    input[type=password][name=credentials.passcode] (no label), submit "Next"
@@ -213,7 +224,11 @@ function screenOf() {
   const vis = (e) => !!(e.offsetWidth || e.offsetHeight || (e.getClientRects && e.getClientRects().length));
   const out = { host: location.host, path: location.pathname, inputs: [], submits: [], options: [], headings: [], errors: [], iframes: [], shadow: false };
   let n = 0;
-  const tag = (e) => { const id = `t${n++}`; e.setAttribute('data-tpb-act', id); return id; };
+  const tagged = new Map(); // one id per element, even when it is both a button and an option
+  const tag = (e) => {
+    if (!tagged.has(e)) { tagged.set(e, `t${n++}`); e.setAttribute('data-tpb-act', tagged.get(e)); }
+    return tagged.get(e);
+  };
   const labelOf = (root, e) => {
     if (e.getAttribute('aria-label')) return t(e.getAttribute('aria-label'));
     if (e.id) { const l = root.querySelector(`label[for="${CSS.escape(e.id)}"]`); if (l) return t(l.innerText); }
@@ -226,10 +241,15 @@ function screenOf() {
       if (!vis(e) || ['hidden', 'submit', 'button', 'checkbox', 'radio'].includes(e.type)) return;
       out.inputs.push({ type: e.type, name: e.name || '', autocomplete: e.getAttribute('autocomplete') || '', label: labelOf(root, e), act: tag(e) });
     });
-    root.querySelectorAll('input[type=submit],button').forEach((e) => {
-      if (!vis(e) || e.disabled) return;
-      const text = t(e.tagName === 'INPUT' ? e.value : e.innerText);
-      if (e.type === 'submit' || /^(next|sign in|verify|submit|continue)$/i.test(text)) out.submits.push({ text, act: tag(e) });
+    // Every visible button-like control, with what submitOf() needs to tell the
+    // widget's submit from the rest. A disabled one is kept (flagged): the widget
+    // renders its submit disabled for a moment before the screen is ready.
+    root.querySelectorAll('input[type=submit],input[type=button],button,[role=button]').forEach((e) => {
+      if (!vis(e) || e.tagName === 'A') return;
+      const text = t(e.tagName === 'INPUT' ? e.value : e.innerText) || t(e.getAttribute('aria-label'));
+      out.submits.push({ text, tag: e.tagName.toLowerCase(), type: e.type || '', dataType: e.getAttribute('data-type') || '',
+        dataSe: e.getAttribute('data-se') || '', cls: t(typeof e.className === 'string' ? e.className : ''), role: e.getAttribute('role') || '',
+        inForm: !!e.closest('form'), disabled: !!e.disabled, ariaDisabled: e.getAttribute('aria-disabled') === 'true', act: tag(e) });
     });
     root.querySelectorAll('a,button,[role=button]').forEach((e) => {
       if (!vis(e)) return;
@@ -267,6 +287,35 @@ function maskText(s) {
   return String(s || '').replace(/[^\s@"']+@[^\s@"']+\.[a-z]{2,}/gi, '<email>').slice(0, 140);
 }
 
+// Which of the screen's buttons is the widget's submit. Pure, over the metadata
+// screenOf() collects. A candidate is an <input>/<button> (never a link) that is
+// the form's submit type, the widget's data-type="save" button, or is named
+// Next / Verify / Sign in / Log in / Submit / Continue; anything that reads like
+// another way in or a way out (social identity providers, passkeys, "Back to
+// sign in", "Help", "Remember me", "Send me an email") is never one. When several
+// qualify, data-type="save" beats a known name beats a bare submit type. Returns
+// {submit: row|null, pending: bool}: pending means the submit is there but still
+// disabled (the widget is loading or busy), so the caller waits instead of stopping.
+function submitOf(rows) {
+  let best = null;
+  let bestScore = 0;
+  let pending = false;
+  for (const b of rows || []) {
+    const text = String(b.text || '');
+    if (b.tag === 'a' || /^(checkbox|switch|link|tab|radio|menuitem)$/i.test(b.role || '')) continue;
+    if (NOT_SUBMIT.test(text) || NOT_SUBMIT.test(b.dataSe || '') || /social|idp-discovery|\bidp\b/i.test(`${b.cls || ''} ${b.dataSe || ''}`)) continue;
+    const save = b.dataType === 'save';
+    const named = SUBMIT_TEXT.test(text);
+    const submitType = b.type === 'submit';
+    // A submit-type control with some other name ("Unlock", "Select") is not the widget's submit.
+    if (!save && !named && !(submitType && !text)) continue;
+    if (b.disabled) { pending = true; continue; }
+    const score = (save ? 8 : 0) + (named ? 4 : 0) + (submitType ? 2 : 0) + (b.inForm ? 1 : 0);
+    if (score > bestScore) { best = b; bestScore = score; }
+  }
+  return { submit: best, pending: !best && pending };
+}
+
 // What to do on this screen. Pure: `st` says what was already done and what
 // this sign-in holds (never the values). Returns {step, do: 'fill'|'pick'|'wait'|'stop', ...}.
 function classifyScreen(scr, st) {
@@ -274,7 +323,14 @@ function classifyScreen(scr, st) {
   const said = errors.find((e) => REJECTED.test(e));
   if (said) return { step: st.last || 'first screen', do: 'stop', reason: `the sign-in page says: "${maskText(said)}"` };
   const inputs = scr.inputs || [];
-  const submit = (scr.submits || [])[0];
+  const { submit, pending } = submitOf(scr.submits);
+  // No usable submit yet: wait while the page shows it disabled, else stop with why.
+  const noSubmit = (step) => (pending
+    ? { step, do: 'wait', reason: 'no submit button matched (it stayed disabled)' }
+    : { step, do: 'stop', reason: 'no submit button matched' });
+  // Playwright will not click an aria-disabled element, and SkySlope's skin keeps
+  // aria-disabled="true" on the natively enabled submit until the field has input.
+  const press = (s) => ({ submit: s.act, force: !!s.ariaDisabled });
   const heading = (scr.headings || []).join(' / ');
   const pw = inputs.find((i) => i.type === 'password');
   const code = inputs.find((i) => i.type !== 'password' && (i.autocomplete === 'one-time-code'
@@ -287,8 +343,8 @@ function classifyScreen(scr, st) {
     if (pw && !st.hasPassword) return { step, do: 'stop', reason: 'the page asks for a password and this sign-in has none' };
     if (pw && st.passwordSent) return { step, do: 'stop', reason: 'the password page came back after the password was sent' };
     if (!pw && st.identifierSent >= 2) return { step, do: 'stop', reason: 'the email page came back twice' };
-    if (!submit) return { step, do: 'stop', reason: 'no submit button matched' };
-    return { step, do: 'fill', fields: [id && { act: id.act, what: 'login' }, pw && { act: pw.act, what: 'password' }].filter(Boolean), submit: submit.act };
+    if (!submit) return noSubmit(step);
+    return { step, do: 'fill', fields: [id && { act: id.act, what: 'login' }, pw && { act: pw.act, what: 'password' }].filter(Boolean), ...press(submit) };
   }
   if (code) {
     const step = 'totp';
@@ -299,8 +355,8 @@ function classifyScreen(scr, st) {
     if (st.totpTries >= 2 || (st.totpTries === 1 && !errors.some((e) => CODE_REFUSED.test(e)))) {
       return { step, do: 'stop', reason: `the authenticator code was not accepted (${st.totpTries} ${st.totpTries === 1 ? 'try' : 'tries'})${errors.length ? `; the page says: "${maskText(errors[0])}"` : ''}` };
     }
-    if (!submit) return { step, do: 'stop', reason: 'no submit button matched' };
-    return { step, do: 'fill', fields: [{ act: code.act, what: 'totp' }], submit: submit.act };
+    if (!submit) return noSubmit(step);
+    return { step, do: 'fill', fields: [{ act: code.act, what: 'totp' }], ...press(submit) };
   }
   const options = scr.options || [];
   if (options.length) {
@@ -361,6 +417,7 @@ async function driveWidget(page, isIdp, creds, plan, opts) {
       if (sig !== idleSig) { idleSig = sig; idleSince = now(); }
       if (now() - idleSince > (opts.stepTimeoutMs || STEP_TIMEOUT_MS)) {
         const h = (scr.headings || []).map(maskText).join(' / ') || 'none';
+        if (d.reason) return `step '${d.step}' - ${d.reason} (${where(scr)})`;
         return `step '${d.step}' - no known field, button or option on the page (heading: ${h})${d.note ? `; ${d.note}` : ''} (${where(scr)})`;
       }
       await page.waitForTimeout(500);
@@ -387,7 +444,12 @@ async function driveWidget(page, isIdp, creds, plan, opts) {
         const value = f.what === 'login' ? creds.login : f.what === 'password' ? creds.password : totp(creds.totp, now());
         await act(() => loc(f.act).fill(value, { timeout: 10000 }), `fill the ${f.what === 'totp' ? 'code' : f.what} field`);
       }
-      await act(() => loc(d.submit).click({ timeout: 10000 }), 'press the submit button');
+      await act(async () => {
+        if (!d.force) return loc(d.submit).click({ timeout: 10000 });
+        // aria-disabled on screen: the skin usually clears it once the field has
+        // input, so a plain click gets the first chance; forced only if it stays.
+        try { await loc(d.submit).click({ timeout: 3000 }); } catch { await loc(d.submit).click({ timeout: 10000, force: true }); }
+      }, 'press the submit button');
       for (const f of d.fields) {
         if (f.what === 'login') st.identifierSent += 1;
         if (f.what === 'password') st.passwordSent = true;
@@ -713,7 +775,7 @@ async function execute(plan, deps) {
 }
 
 module.exports = { checkRequest, routeDecision, assetPrefixProblem, execute, totp, BLANK, flowFromSpec, flowFromDocsHtml, flowFromLocal, flowProblem,
-  classifyScreen, idxChallenge, screenOf, driveWidget, playwrightPath };
+  classifyScreen, submitOf, idxChallenge, screenOf, driveWidget, playwrightPath };
 
 if (require.main === module) {
   (async () => {

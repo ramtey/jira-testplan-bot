@@ -1,0 +1,399 @@
+{
+ "_about": "Sanitized sign-in form snapshots (no logins, tokens or server ids) for submitOf()/classifyScreen(). identifier_live/identifier_loading are the MCP authorization server's identifier page as read on 2026-12-30; the rest are built around it to pin what must never be pressed. 'screen' is what screenOf() read from 'html' in headless Chromium; tests/test_api_check_n39.py re-reads it when Playwright is available (UAT_PLAYWRIGHT).",
+ "cases": {
+  "identifier_live": {
+   "about": "Live MCP authorization server identifier page, 2026-12-30 (form only; server id removed). Next is aria-disabled while natively enabled.",
+   "expect": {
+    "submit": "Next",
+    "force": true,
+    "pending": false,
+    "do": "fill"
+   },
+   "html": "<form method=\"POST\" action=\"/oauth2/v1/authorize\" data-se=\"o-form\" slot=\"content\" id=\"form20\" class=\"ion-form o-form o-form-edit-mode\"><div data-se=\"o-form-content\" class=\"o-form-content o-form-theme clearfix\"><h2 data-se=\"o-form-head\" class=\"okta-form-title o-form-head\">Welcome back to SkySlope!</h2><p class=\"okta-form-subtitle skyslope-description-text\" data-skyslope-owned=\"true\">Please enter your email</p><div class=\"o-form-info-container skyslope-description-text\"></div><div class=\"o-form-error-container o-form-has-errors\" data-se=\"o-form-error-container\" role=\"alert\"><div><div class=\"okta-form-infobox-error infobox infobox-error\" role=\"alert\"><span class=\"icon error-16\"></span><p>Resident credentials or empty 'allowCredentials' lists are not supported at this time.</p></div></div></div><div class=\"o-form-fieldset-container\" data-se=\"o-form-fieldset-container\"><div data-se=\"o-form-fieldset-identifier\" class=\"o-form-fieldset o-form-label-top\"><div data-se=\"o-form-label\" class=\"okta-form-label o-form-label\"><label for=\"input28\">Enter your email&nbsp;</label></div><div data-se=\"o-form-input-container\" class=\"o-form-input\"><span data-se=\"o-form-input-identifier\" class=\"o-form-input-name-identifier o-form-control okta-form-input-field input-fix\"><input type=\"text\" placeholder=\"\" name=\"identifier\" id=\"input28\" value=\"\" aria-label=\"\" autocomplete=\"username webauthn\" data-skyslope-submit-state-bound=\"true\"></span></div></div><div data-se=\"o-form-fieldset-rememberMe\" class=\"o-form-fieldset o-form-label-top\"><div data-se=\"o-form-input-container\" class=\"o-form-input\"><span data-se=\"o-form-input-rememberMe\" class=\"o-form-input-name-rememberMe\"><div class=\"custom-checkbox\"><input type=\"checkbox\" name=\"rememberMe\" id=\"input36\" data-skyslope-checkbox-bound=\"true\"><label for=\"input36\" data-se-for-name=\"rememberMe\" data-skyslope-hidden=\"true\" style=\"display: none !important;\">Remember me</label><button type=\"button\" class=\"skyslope-checkbox-label skyslope-checkbox-control\" data-skyslope-owned=\"true\" role=\"checkbox\" data-skyslope-checkbox-bound=\"true\" aria-checked=\"false\"><svg class=\"skyslope-checkbox-icon\" viewBox=\"0 0 16 16\" width=\"16\" height=\"16\" aria-hidden=\"true\"><rect class=\"skyslope-checkbox-icon__box\" x=\"1.5\" y=\"1.5\" width=\"13\" height=\"13\"></rect><path class=\"skyslope-checkbox-icon__check\" d=\"M4.1 8.1 6.65 10.55 11.9 5.35\"></path></svg>Remember me</button></div></span></div></div></div></div><div class=\"o-form-button-bar\"><input class=\"button button-primary\" type=\"submit\" value=\"Next\" data-type=\"save\" aria-disabled=\"true\"></div><div class=\"auth-divider\" data-skyslope-owned=\"true\"><span class=\"auth-divider-text\">OR</span></div><div data-se=\"skyslope-custom-registration\" data-skyslope-owned=\"true\"><a class=\"button button-primary default-custom-button\">Create New Account</a></div></form>",
+   "screen": {
+    "inputs": [
+     {
+      "type": "text",
+      "name": "identifier",
+      "autocomplete": "username webauthn",
+      "label": "Enter your email",
+      "act": "t0"
+     }
+    ],
+    "submits": [
+     {
+      "text": "Remember me",
+      "tag": "button",
+      "type": "button",
+      "dataType": "",
+      "dataSe": "",
+      "cls": "skyslope-checkbox-label skyslope-checkbox-control",
+      "role": "checkbox",
+      "inForm": true,
+      "disabled": false,
+      "ariaDisabled": false,
+      "act": "t1"
+     },
+     {
+      "text": "Next",
+      "tag": "input",
+      "type": "submit",
+      "dataType": "save",
+      "dataSe": "",
+      "cls": "button button-primary",
+      "role": "",
+      "inForm": true,
+      "disabled": false,
+      "ariaDisabled": true,
+      "act": "t2"
+     }
+    ],
+    "options": [],
+    "headings": [
+     "Welcome back to SkySlope!"
+    ],
+    "errors": [
+     "Resident credentials or empty 'allowCredentials' lists are not supported at this time."
+    ]
+   }
+  },
+  "identifier_loading": {
+   "about": "Same page in the ~50 ms it renders its submit natively disabled (seen live).",
+   "expect": {
+    "submit": null,
+    "pending": true,
+    "do": "wait"
+   },
+   "html": "<form method=\"POST\" action=\"/oauth2/v1/authorize\" data-se=\"o-form\" slot=\"content\" id=\"form20\" class=\"ion-form o-form o-form-edit-mode\"><div data-se=\"o-form-content\" class=\"o-form-content o-form-theme clearfix\"><h2 data-se=\"o-form-head\" class=\"okta-form-title o-form-head\">Welcome back to SkySlope!</h2><p class=\"okta-form-subtitle skyslope-description-text\" data-skyslope-owned=\"true\">Please enter your email</p><div class=\"o-form-info-container skyslope-description-text\"></div><div class=\"o-form-error-container o-form-has-errors\" data-se=\"o-form-error-container\" role=\"alert\"><div><div class=\"okta-form-infobox-error infobox infobox-error\" role=\"alert\"><span class=\"icon error-16\"></span><p>Resident credentials or empty 'allowCredentials' lists are not supported at this time.</p></div></div></div><div class=\"o-form-fieldset-container\" data-se=\"o-form-fieldset-container\"><div data-se=\"o-form-fieldset-identifier\" class=\"o-form-fieldset o-form-label-top\"><div data-se=\"o-form-label\" class=\"okta-form-label o-form-label\"><label for=\"input28\">Enter your email&nbsp;</label></div><div data-se=\"o-form-input-container\" class=\"o-form-input\"><span data-se=\"o-form-input-identifier\" class=\"o-form-input-name-identifier o-form-control okta-form-input-field input-fix\"><input type=\"text\" placeholder=\"\" name=\"identifier\" id=\"input28\" value=\"\" aria-label=\"\" autocomplete=\"username webauthn\" data-skyslope-submit-state-bound=\"true\"></span></div></div><div data-se=\"o-form-fieldset-rememberMe\" class=\"o-form-fieldset o-form-label-top\"><div data-se=\"o-form-input-container\" class=\"o-form-input\"><span data-se=\"o-form-input-rememberMe\" class=\"o-form-input-name-rememberMe\"><div class=\"custom-checkbox\"><input type=\"checkbox\" name=\"rememberMe\" id=\"input36\" data-skyslope-checkbox-bound=\"true\"><label for=\"input36\" data-se-for-name=\"rememberMe\" data-skyslope-hidden=\"true\" style=\"display: none !important;\">Remember me</label><button type=\"button\" class=\"skyslope-checkbox-label skyslope-checkbox-control\" data-skyslope-owned=\"true\" role=\"checkbox\" data-skyslope-checkbox-bound=\"true\" aria-checked=\"false\"><svg class=\"skyslope-checkbox-icon\" viewBox=\"0 0 16 16\" width=\"16\" height=\"16\" aria-hidden=\"true\"><rect class=\"skyslope-checkbox-icon__box\" x=\"1.5\" y=\"1.5\" width=\"13\" height=\"13\"></rect><path class=\"skyslope-checkbox-icon__check\" d=\"M4.1 8.1 6.65 10.55 11.9 5.35\"></path></svg>Remember me</button></div></span></div></div></div></div><div class=\"o-form-button-bar\"><input class=\"button button-primary\" type=\"submit\" value=\"Next\" data-type=\"save\" aria-disabled=\"true\" disabled></div><div class=\"auth-divider\" data-skyslope-owned=\"true\"><span class=\"auth-divider-text\">OR</span></div><div data-se=\"skyslope-custom-registration\" data-skyslope-owned=\"true\"><a class=\"button button-primary default-custom-button\">Create New Account</a></div></form>",
+   "screen": {
+    "inputs": [
+     {
+      "type": "text",
+      "name": "identifier",
+      "autocomplete": "username webauthn",
+      "label": "Enter your email",
+      "act": "t0"
+     }
+    ],
+    "submits": [
+     {
+      "text": "Remember me",
+      "tag": "button",
+      "type": "button",
+      "dataType": "",
+      "dataSe": "",
+      "cls": "skyslope-checkbox-label skyslope-checkbox-control",
+      "role": "checkbox",
+      "inForm": true,
+      "disabled": false,
+      "ariaDisabled": false,
+      "act": "t1"
+     },
+     {
+      "text": "Next",
+      "tag": "input",
+      "type": "submit",
+      "dataType": "save",
+      "dataSe": "",
+      "cls": "button button-primary",
+      "role": "",
+      "inForm": true,
+      "disabled": true,
+      "ariaDisabled": true,
+      "act": "t2"
+     }
+    ],
+    "options": [],
+    "headings": [
+     "Welcome back to SkySlope!"
+    ],
+    "errors": [
+     "Resident credentials or empty 'allowCredentials' lists are not supported at this time."
+    ]
+   }
+  },
+  "identifier_social": {
+   "about": "Okta identifier with social identity providers, Help, Back to sign in and Unlock listed before Next.",
+   "expect": {
+    "submit": "Next",
+    "force": false,
+    "pending": false,
+    "do": "fill"
+   },
+   "html": "<form method=\"POST\" action=\"/oauth2/v1/authorize\" data-se=\"o-form\" class=\"ion-form o-form o-form-edit-mode\"><h2 class=\"okta-form-title o-form-head\">Sign In</h2><div class=\"sign-in-with-idp\"><a data-se=\"social-auth-google-button\" class=\"button social-auth-button social-auth-google-button\" href=\"#\">Sign in with Google</a><button type=\"submit\" class=\"button social-auth-button\" data-se=\"social-auth-microsoft-button\">Sign in with Microsoft</button><button class=\"button\" data-se=\"sso-button\">Continue with Apple</button></div><label for=\"i1\">Username</label><input type=\"text\" name=\"identifier\" id=\"i1\" autocomplete=\"username\"><button class=\"link js-help\" data-se=\"help\">Help</button><button type=\"submit\" class=\"button\" data-se=\"cancel\">Back to sign in</button><input type=\"submit\" class=\"button\" value=\"Unlock account\"><div class=\"o-form-button-bar\"><input class=\"button button-primary\" type=\"submit\" value=\"Next\" data-type=\"save\"></div></form>",
+   "screen": {
+    "inputs": [
+     {
+      "type": "text",
+      "name": "identifier",
+      "autocomplete": "username",
+      "label": "Username",
+      "act": "t0"
+     }
+    ],
+    "submits": [
+     {
+      "text": "Sign in with Microsoft",
+      "tag": "button",
+      "type": "submit",
+      "dataType": "",
+      "dataSe": "social-auth-microsoft-button",
+      "cls": "button social-auth-button",
+      "role": "",
+      "inForm": true,
+      "disabled": false,
+      "ariaDisabled": false,
+      "act": "t1"
+     },
+     {
+      "text": "Continue with Apple",
+      "tag": "button",
+      "type": "submit",
+      "dataType": "",
+      "dataSe": "sso-button",
+      "cls": "button",
+      "role": "",
+      "inForm": true,
+      "disabled": false,
+      "ariaDisabled": false,
+      "act": "t2"
+     },
+     {
+      "text": "Help",
+      "tag": "button",
+      "type": "submit",
+      "dataType": "",
+      "dataSe": "help",
+      "cls": "link js-help",
+      "role": "",
+      "inForm": true,
+      "disabled": false,
+      "ariaDisabled": false,
+      "act": "t3"
+     },
+     {
+      "text": "Back to sign in",
+      "tag": "button",
+      "type": "submit",
+      "dataType": "",
+      "dataSe": "cancel",
+      "cls": "button",
+      "role": "",
+      "inForm": true,
+      "disabled": false,
+      "ariaDisabled": false,
+      "act": "t4"
+     },
+     {
+      "text": "Unlock account",
+      "tag": "input",
+      "type": "submit",
+      "dataType": "",
+      "dataSe": "",
+      "cls": "button",
+      "role": "",
+      "inForm": true,
+      "disabled": false,
+      "ariaDisabled": false,
+      "act": "t5"
+     },
+     {
+      "text": "Next",
+      "tag": "input",
+      "type": "submit",
+      "dataType": "save",
+      "dataSe": "",
+      "cls": "button button-primary",
+      "role": "",
+      "inForm": true,
+      "disabled": false,
+      "ariaDisabled": false,
+      "act": "t6"
+     }
+    ],
+    "options": [],
+    "headings": [
+     "Sign In"
+    ],
+    "errors": []
+   }
+  },
+  "password_oie": {
+   "about": "Okta Identity Engine password page: Verify, a show-password toggle and the forgot/switch/back links.",
+   "expect": {
+    "submit": "Verify",
+    "force": false,
+    "pending": false,
+    "do": "fill"
+   },
+   "html": "<form method=\"POST\" action=\"/idp/idx/challenge/answer\" data-se=\"o-form\" class=\"ion-form o-form o-form-edit-mode\"><h2 class=\"okta-form-title o-form-head\">Verify with your password</h2><input type=\"password\" name=\"credentials.passcode\" id=\"i2\" autocomplete=\"current-password\"><button type=\"button\" class=\"button-show\" aria-label=\"Show password\"></button><div class=\"o-form-button-bar\"><input class=\"button button-primary\" type=\"submit\" value=\"Verify\" data-type=\"save\"></div><a data-se=\"forgot-password\" class=\"link js-forgot-password\" href=\"#\">Forgot password?</a><a data-se=\"switchAuthenticator\" class=\"link js-switchAuthenticator\" href=\"#\">Verify with something else</a><a data-se=\"cancel\" class=\"link js-cancel\" href=\"#\">Back to sign in</a></form>",
+   "screen": {
+    "inputs": [
+     {
+      "type": "password",
+      "name": "credentials.passcode",
+      "autocomplete": "current-password",
+      "label": "",
+      "act": "t0"
+     }
+    ],
+    "submits": [
+     {
+      "text": "Show password",
+      "tag": "button",
+      "type": "button",
+      "dataType": "",
+      "dataSe": "",
+      "cls": "button-show",
+      "role": "",
+      "inForm": true,
+      "disabled": false,
+      "ariaDisabled": false,
+      "act": "t1"
+     },
+     {
+      "text": "Verify",
+      "tag": "input",
+      "type": "submit",
+      "dataType": "save",
+      "dataSe": "",
+      "cls": "button button-primary",
+      "role": "",
+      "inForm": true,
+      "disabled": false,
+      "ariaDisabled": false,
+      "act": "t2"
+     }
+    ],
+    "options": [],
+    "headings": [
+     "Verify with your password"
+    ],
+    "errors": []
+   }
+  },
+  "unlabeled_submit": {
+   "about": "A sign-in form whose submit is an unlabeled icon button.",
+   "expect": {
+    "submit": "",
+    "force": false,
+    "pending": false,
+    "do": "fill"
+   },
+   "html": "<form method=\"POST\" action=\"/login\" class=\"login-form\"><input type=\"email\" name=\"username\" autocomplete=\"username\"><input type=\"password\" name=\"password\"><button type=\"button\">Show</button><button type=\"submit\" class=\"button button-primary\"><svg width=\"16\" height=\"16\"><rect width=\"16\" height=\"16\"></rect></svg></button></form>",
+   "screen": {
+    "inputs": [
+     {
+      "type": "email",
+      "name": "username",
+      "autocomplete": "username",
+      "label": "",
+      "act": "t0"
+     },
+     {
+      "type": "password",
+      "name": "password",
+      "autocomplete": "",
+      "label": "",
+      "act": "t1"
+     }
+    ],
+    "submits": [
+     {
+      "text": "Show",
+      "tag": "button",
+      "type": "button",
+      "dataType": "",
+      "dataSe": "",
+      "cls": "",
+      "role": "",
+      "inForm": true,
+      "disabled": false,
+      "ariaDisabled": false,
+      "act": "t2"
+     },
+     {
+      "text": "",
+      "tag": "button",
+      "type": "submit",
+      "dataType": "",
+      "dataSe": "",
+      "cls": "button button-primary",
+      "role": "",
+      "inForm": true,
+      "disabled": false,
+      "ariaDisabled": false,
+      "act": "t3"
+     }
+    ],
+    "options": [],
+    "headings": [],
+    "errors": []
+   }
+  },
+  "only_wrong_buttons": {
+   "about": "Only buttons that must never be pressed as the submit.",
+   "expect": {
+    "submit": null,
+    "pending": false,
+    "do": "stop"
+   },
+   "html": "<form method=\"POST\" action=\"/oauth2/v1/authorize\" class=\"ion-form o-form\"><input type=\"text\" name=\"identifier\" autocomplete=\"username\"><button type=\"submit\" class=\"button social-auth-button\" data-se=\"social-auth-google-button\">Sign in with Google</button><button type=\"submit\" data-se=\"cancel\">Back to sign in</button><button>Help</button></form>",
+   "screen": {
+    "inputs": [
+     {
+      "type": "text",
+      "name": "identifier",
+      "autocomplete": "username",
+      "label": "",
+      "act": "t0"
+     }
+    ],
+    "submits": [
+     {
+      "text": "Sign in with Google",
+      "tag": "button",
+      "type": "submit",
+      "dataType": "",
+      "dataSe": "social-auth-google-button",
+      "cls": "button social-auth-button",
+      "role": "",
+      "inForm": true,
+      "disabled": false,
+      "ariaDisabled": false,
+      "act": "t1"
+     },
+     {
+      "text": "Back to sign in",
+      "tag": "button",
+      "type": "submit",
+      "dataType": "",
+      "dataSe": "cancel",
+      "cls": "",
+      "role": "",
+      "inForm": true,
+      "disabled": false,
+      "ariaDisabled": false,
+      "act": "t2"
+     },
+     {
+      "text": "Help",
+      "tag": "button",
+      "type": "submit",
+      "dataType": "",
+      "dataSe": "",
+      "cls": "",
+      "role": "",
+      "inForm": true,
+      "disabled": false,
+      "ariaDisabled": false,
+      "act": "t3"
+     }
+    ],
+    "options": [],
+    "headings": [],
+    "errors": []
+   }
+  }
+ }
+}

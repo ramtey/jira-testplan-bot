@@ -129,6 +129,12 @@ function fakePage(ctx) {
     async evaluate(fn, arg) {
       if (arg && arg.tpbScreen) {
         const scr = screen(page._screen);
+        // widget_slow_submit: the first identifier reads show its submit natively
+        // disabled (the widget loading, as seen live); widget_disabled_submit never enables it.
+        if (page._screen === 'identifier' && (scenario === 'widget_disabled_submit'
+          || (scenario === 'widget_slow_submit' && (page._idReads = (page._idReads || 0) + 1) <= 3))) {
+          scr.submits = scr.submits.map((b) => Object.assign({}, b, { disabled: true }));
+        }
         return Object.assign(scr, { host: new URL(url).host, path: new URL(url).pathname });
       }
       // Run the page function here, with this page's location and the fake network.

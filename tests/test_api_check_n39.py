@@ -820,3 +820,121 @@ def test_run_executor_scrubs_logins_and_totp_secrets_from_a_stop():
         api.run_executor({"requests": []}, {"a": {"login": "a.person@x.test", "password": "pw-secret-123",
                                                   "totp": "JBSWY3DPEHPK3PXP"}}, run=run)
     assert "a.person" not in str(e.value) and "JBSWY3DPEHPK3PXP" not in str(e.value)
+
+
+# --- the widget's submit button (mint-mcp-token "step 'identifier' - no submit button matched") ---------
+# tests/fixtures/okta_widget_submit_buttons.json: sanitized form snapshots, the
+# live identifier page of 2026-12-30 among them, with what screenOf() read from each.
+
+SUBMIT_FIXTURE = ROOT / "tests/fixtures/okta_widget_submit_buttons.json"
+SUBMIT_CASES = json.loads(SUBMIT_FIXTURE.read_text())["cases"]
+
+
+@needs_node
+def test_submit_button_is_the_widgets_own_and_never_a_way_out_or_another_idp():
+    code = r"""
+const ex = require(process.argv[1]);
+const cases = JSON.parse(require('fs').readFileSync(process.argv[2], 'utf8')).cases;
+const st = { hasLogin: true, hasPassword: true, hasTotp: true, identifierSent: 0, passwordSent: false, totpTries: 0, picked: [], last: null };
+const out = {};
+for (const [k, c] of Object.entries(cases)) {
+  const p = ex.submitOf(c.screen.submits);
+  const d = ex.classifyScreen(c.screen, st);
+  out[k] = { submit: p.submit ? p.submit.text : null, act: p.submit ? p.submit.act : null, pending: p.pending,
+    do: d.do, dSubmit: d.submit || null, force: d.force === undefined ? null : d.force, reason: d.reason || null };
+}
+process.stdout.write(JSON.stringify(out));
+"""
+    r = subprocess.run(["node", "-e", code, str(EXECUTOR), str(SUBMIT_FIXTURE)], capture_output=True, text=True, timeout=30)
+    out = json.loads(r.stdout)
+    for name, case in SUBMIT_CASES.items():
+        got, want = out[name], case["expect"]
+        assert got["submit"] == want["submit"], name
+        assert got["pending"] == want["pending"], name
+        assert got["do"] == want["do"], name
+        if want["do"] == "fill":
+            assert got["dSubmit"] == got["act"] and got["force"] == want["force"], name
+    # The live page: Next (input[type=submit][data-type=save]), aria-disabled, so pressed with the force fallback.
+    assert out["identifier_live"]["force"] is True
+    # Disabled for a moment: wait, never stop; nothing pressable at all: stop with the old message.
+    assert out["identifier_loading"]["reason"] == "no submit button matched (it stayed disabled)"
+    assert out["only_wrong_buttons"]["reason"] == "no submit button matched"
+
+
+@needs_node
+def test_submit_rows_rank_save_over_name_over_bare_submit_and_skip_links_and_toggles():
+    code = r"""
+const ex = require(process.argv[1]);
+const b = (o) => Object.assign({ text: '', tag: 'button', type: 'submit', dataType: '', dataSe: '', cls: '', role: '', inForm: true,
+  disabled: false, ariaDisabled: false }, o);
+const pick = (rows) => { const p = ex.submitOf(rows); return p.submit ? p.submit.act : (p.pending ? 'pending' : null); };
+process.stdout.write(JSON.stringify({
+  saveWins: pick([b({ text: 'Sign in', act: 'a' }), b({ text: 'Next', dataType: 'save', tag: 'input', act: 'b' })]),
+  nameWins: pick([b({ act: 'a' }), b({ text: 'Verify', act: 'b' })]),
+  legacyRow: pick([{ text: 'Next', act: 'a' }]),
+  linkNever: pick([b({ text: 'Next', tag: 'a', act: 'a' })]),
+  checkboxNever: pick([b({ text: 'Next', role: 'checkbox', act: 'a' })]),
+  socialSave: pick([b({ text: 'Sign in with Google', dataType: 'save', act: 'a' })]),
+  socialClass: pick([b({ text: 'Next', cls: 'button social-auth-button', act: 'a' })]),
+  otherNamedSubmit: pick([b({ text: 'Select', act: 'a' }), b({ text: 'Unlock account', act: 'b' })]),
+  sendNever: pick([b({ text: 'Send me an email', dataType: 'save', act: 'a' })]),
+  disabledThenEnabled: pick([b({ text: 'Next', disabled: true, act: 'a' }), b({ text: 'Verify', act: 'b' })]),
+  onlyDisabled: pick([b({ text: 'Next', disabled: true, act: 'a' })]),
+  disabledWrongOne: pick([b({ text: 'Back to sign in', disabled: true, act: 'a' })]),
+}));
+"""
+    r = subprocess.run(["node", "-e", code, str(EXECUTOR)], capture_output=True, text=True, timeout=30)
+    assert json.loads(r.stdout) == {
+        "saveWins": "b", "nameWins": "b", "legacyRow": "a", "linkNever": None, "checkboxNever": None,
+        "socialSave": None, "socialClass": None, "otherNamedSubmit": None, "sendNever": None,
+        "disabledThenEnabled": "b", "onlyDisabled": "pending", "disabledWrongOne": None,
+    }
+
+
+@needs_node
+def test_widget_waits_out_a_submit_that_renders_disabled_first():
+    out = _widget("widget_slow_submit")
+    assert out["code"] == 0
+    assert out["widget"]["actions"] == WIDGET_HAPPY * 2
+
+
+@needs_node
+def test_widget_stops_when_the_submit_never_enables_and_presses_nothing():
+    out = _widget("widget_disabled_submit")
+    assert out["code"] == 4
+    assert [e["fatal"] for e in out["emitted"] if "fatal" in e] == [
+        "sign-in for a: step 'identifier' - no submit button matched (it stayed disabled) "
+        "(id-integ.example.com/oauth2/v1/authorize)"]
+    assert out["widget"]["actions"] == []
+
+
+def _playwright_for_tests():
+    import os
+    pw = os.environ.get("UAT_PLAYWRIGHT")
+    return pw if pw and Path(pw).exists() and shutil.which("node") else None
+
+
+@pytest.mark.skipif(_playwright_for_tests() is None, reason="needs node and a Playwright install in UAT_PLAYWRIGHT")
+def test_screen_of_reads_each_snapshot_the_way_the_fixture_records_it():
+    code = r"""
+const ex = require(process.argv[1]);
+const { chromium } = require(process.argv[3]);
+const cases = JSON.parse(require('fs').readFileSync(process.argv[2], 'utf8')).cases;
+(async () => {
+  const b = await chromium.launch({ headless: true });
+  const p = await b.newPage();
+  const out = {};
+  for (const [k, c] of Object.entries(cases)) {
+    await p.setContent(`<!doctype html><body>${c.html}</body>`);
+    const s = await p.evaluate(ex.screenOf, { tpbScreen: true });
+    out[k] = { inputs: s.inputs, submits: s.submits, options: s.options, headings: s.headings, errors: s.errors };
+  }
+  await b.close();
+  process.stdout.write(JSON.stringify(out));
+})();
+"""
+    r = subprocess.run(["node", "-e", code, str(EXECUTOR), str(SUBMIT_FIXTURE), _playwright_for_tests()],
+                       capture_output=True, text=True, timeout=120)
+    out = json.loads(r.stdout)
+    for name, case in SUBMIT_CASES.items():
+        assert out[name] == case["screen"], name
