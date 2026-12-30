@@ -38,6 +38,8 @@ def _settings(monkeypatch, tmp_path):
         "qa_fixture_digisign_api_base": "", "qa_fixture_digisign_token_file": "",
         "qa_fixture_digisign_token_keychain": "", "qa_fixture_digisign_template_id": "",
         "qa_fixture_digisign_envelope_id": "", "qa_fixture_digisign_owner": "owner2",
+        "qa_fixture_digisign_mint_identity": "", "qa_fixture_digisign_mint_template_id": "",
+        "qa_fixture_digisign_mint_envelope_id": "", "qa_fixture_digisign_mcp_url": "", "qa_cleanup_mcp_url": "",
         "qa_cleanup_state_file": str(tmp_path / "cleanup.json"),
     }.items():
         monkeypatch.setattr(settings, k, v)
@@ -423,3 +425,170 @@ def test_real_runner_never_gets_a_terminal(monkeypatch):
     qf.run(["true"], 5)
     assert seen["stdin"] == qf.subprocess.DEVNULL and seen["timeout"] == 5
     assert seen["env"]["VAULT_CHECK_TIMEOUT"] == "3"
+
+
+# ------------------------------------------------ self-minted MCP token -----
+# Sanitized from the 2026-12-30 integ probe of the MCP read tools (key skeletons kept, ids and names fake).
+
+MINTED = "eyJ-minted-mcp-token-456"
+MINT_TID = "aaaaaaaaaaaaaaaaaaaaaaaa"
+MINT_EID = "11111111-2222-3333-4444-555555555555"
+MCP_LIST = {"mode": "list", "truncated": False, "templates": [
+    {"templateId": MINT_TID, "name": "QA Fixture 2-role", "documentCount": 1, "signerRoleCount": 2,
+     "createdDate": "2026-12-30T00:00:00Z"}]}
+MCP_DETAIL = {"mode": "detail", "templateId": MINT_TID, "name": "QA Fixture 2-role", "documents": [],
+              "roles": [{"position": 1, "role": "Seller", "title": "", "fieldCount": 1},
+                        {"position": 2, "role": "Buyer", "title": "", "fieldCount": 1}],
+              "fieldsByType": [], "unassignedFieldCount": 0,
+              "totals": {"documents": 1, "pages": 1, "roles": 2, "fields": 2}}
+MCP_ENVELOPE = {"envelopeId": MINT_EID, "status": "InProgress",
+                "recipients": [{"group": {"order": 0}}, {"group": {"order": 1}}]}
+
+
+def _mcp_transport(tools: dict, seen: list, *, direct: dict | None = None):
+    """MCP JSON-RPC by tool name (value: payload dict, ("error", text), or a callable of the arguments);
+    other hosts by path."""
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.host != "mcp.example.com":
+            seen.append(("direct", req.method, req.url.path, req.headers.get("authorization")))
+            status, body = (direct or {}).get(req.url.path, (404, {"error": "nf"}))
+            return httpx.Response(status, json=body)
+        msg = json.loads(req.content)
+        seen.append(("mcp", msg["method"], (msg.get("params") or {}).get("name"), req.headers.get("authorization")))
+        if msg["method"] == "initialize":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": msg["id"], "result": {}},
+                                  headers={"mcp-session-id": "s1"})
+        if "id" not in msg:
+            return httpx.Response(202)
+        ans = tools.get(msg["params"]["name"], ("error", "no such tool"))
+        if callable(ans):
+            ans = ans(msg["params"].get("arguments") or {})
+        if isinstance(ans, tuple):
+            res = {"isError": True, "content": [{"type": "text", "text": ans[1]}]}
+        else:
+            res = {"structuredContent": ans, "content": [{"type": "text", "text": json.dumps(ans)}]}
+        body = "event: message\ndata: " + json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": res}) + "\n\n"
+        return httpx.Response(200, text=body, headers={"content-type": "text/event-stream"})
+    return httpx.MockTransport(handler)
+
+
+class MintStub:
+    """The mint script: writes MINTED to --out (rc 0) or fails with ``rc``; records the files it wrote."""
+
+    def __init__(self, rc=0, line="mint-mcp-token: minted for cred-a -> <file> (mode 600; never printed)"):
+        self.rc, self.line, self.calls, self.files = rc, line, [], []
+
+    def __call__(self, argv, timeout):
+        self.calls.append(list(argv))
+        if "--out" in argv:
+            out = Path(argv[argv.index("--out") + 1])
+            self.files.append(out)
+            if self.rc == 0:
+                assert not out.exists() and (out.parent.stat().st_mode & 0o077) == 0
+                out.write_text(MINTED + "\n")
+                out.chmod(0o600)
+            return self.rc, self.line, ""
+        if argv[0] == "security":
+            return 44, "", ""
+        raise AssertionError(f"unexpected command {argv}")
+
+
+@pytest.fixture
+def minting(monkeypatch):
+    monkeypatch.setattr(settings, "qa_fixture_digisign_api_base", "https://ds-integ.example.com/api/v1")
+    monkeypatch.setattr(settings, "qa_fixture_digisign_mint_identity", "cred-a")
+    monkeypatch.setattr(settings, "qa_fixture_digisign_mint_template_id", MINT_TID)
+    monkeypatch.setattr(settings, "qa_fixture_digisign_mcp_url", "https://mcp.example.com/mcp")
+
+
+def test_live_bearer_is_preferred_and_nothing_is_minted(digisign, minting):
+    seen, mint = [], MintStub()
+    fx = _by_id(qf.check_all(["digisign-fixtures"], runner=mint,
+                             transport=_mcp_transport({}, seen, direct={k: v for k, v in GOOD.items()})))
+    fx = fx["digisign-fixtures"]
+    assert fx["state"] == "present", fx
+    assert mint.calls == [] and {s[0] for s in seen} == {"direct"}
+
+
+def test_expired_bearer_falls_back_to_a_minted_token_read_through_mcp(digisign, minting, monkeypatch):
+    monkeypatch.setattr(settings, "qa_fixture_digisign_mint_envelope_id", MINT_EID)
+    seen, mint = [], MintStub()
+    report = qf.check_all(["digisign-fixtures"], runner=mint, transport=_mcp_transport(
+        {"digisign_find_templates": MCP_LIST, "digisign_get_envelope": MCP_ENVELOPE}, seen,
+        direct={"/api/v1/templates": (401, {"message": "expired"})}))
+    fx = _by_id(report)["digisign-fixtures"]
+    assert fx["state"] == "present", fx
+    assert any("token file bearer answered HTTP 401; self-minting a token for cred-a" in d for d in fx["details"])
+    assert f"{MINT_TID}: 2 signer roles" in " ".join(fx["details"])
+    assert "signing orders [0, 1]" in " ".join(fx["details"])
+    # The minted token went to the MCP server only, read tools only, and its file is gone.
+    assert {s[3] for s in seen if s[0] == "mcp"} == {f"Bearer {MINTED}"}
+    assert {s[2] for s in seen if s[1] == "tools/call"} <= {"digisign_find_templates", "digisign_get_envelope"}
+    assert mint.files and not any(f.exists() or f.parent.exists() for f in mint.files)
+    assert MINTED not in json.dumps(report) and TOKEN not in json.dumps(report)
+    assert report["exit_code"] == qf.EXIT_OK
+
+
+def test_no_bearer_mint_ok_template_present_envelope_unconfigured_is_unknown(minting):
+    seen = []
+    fx = _by_id(qf.check_all(["digisign-fixtures"], runner=MintStub(), transport=_mcp_transport(
+        {"digisign_find_templates": MCP_LIST, "digisign_list_envelopes": {"envelopes": [], "nextCursor": None}},
+        seen)))["digisign-fixtures"]
+    assert fx["state"] == "unknown", fx
+    assert "no cred-a envelope configured" in fx["reason"] and "has 0 sent/in-progress" in fx["reason"]
+    assert "template" not in fx["reason"]
+    assert any(d.startswith("template: ") and "2 signer roles" in d for d in fx["details"])
+
+
+@pytest.mark.parametrize("rc,stage", [(5, "sign-in"), (3, "Vault"), (4, "creds missing from Vault"),
+                                      (None, "timed out")])
+def test_mint_failure_is_unknown_never_missing(minting, rc, stage):
+    seen, mint = [], MintStub(rc=rc, line="mint-mcp-token: sign-in stopped at the password page")
+    report = qf.check_all(["digisign-fixtures"], runner=mint, transport=_mcp_transport({}, seen))
+    fx = _by_id(report)["digisign-fixtures"]
+    assert fx["state"] == "unknown" and fx["reason"].startswith(f"mint failed: {stage}"), fx
+    assert seen == [] and not any(f.parent.exists() for f in mint.files)
+    assert report["exit_code"] == qf.EXIT_UNKNOWN
+
+
+def _templates(listing):
+    return lambda a: ("error", "This DigiSign template is unavailable.") if a.get("templateId") else listing
+
+
+def test_minted_template_absent_from_the_full_list_is_missing(minting):
+    other = {**MCP_LIST, "templates": [{**MCP_LIST["templates"][0], "templateId": "b" * 24}]}
+    fx = _by_id(qf.check_all(["digisign-fixtures"], runner=MintStub(), transport=_mcp_transport(
+        {"digisign_find_templates": _templates(other), "digisign_list_envelopes": {"envelopes": []}},
+        [])))["digisign-fixtures"]
+    assert fx["state"] == "missing" and "not on cred-a's account" in fx["reason"], fx
+
+
+def test_minted_template_refused_on_a_truncated_list_is_unknown(minting):
+    trunc = {**MCP_LIST, "truncated": True, "templates": []}
+    fx = _by_id(qf.check_all(["digisign-fixtures"], runner=MintStub(), transport=_mcp_transport(
+        {"digisign_find_templates": _templates(trunc), "digisign_list_envelopes": {"envelopes": []}},
+        [])))["digisign-fixtures"]
+    assert fx["state"] == "unknown" and "refused: This DigiSign template is unavailable" in fx["reason"], fx
+
+
+def test_minted_template_found_by_detail_counts_its_roles(minting):
+    trunc = {**MCP_LIST, "truncated": True, "templates": []}
+    fx = _by_id(qf.check_all(["digisign-fixtures"], runner=MintStub(), transport=_mcp_transport(
+        {"digisign_find_templates": lambda a: MCP_DETAIL if a.get("templateId") else trunc,
+         "digisign_list_envelopes": {"envelopes": []}}, [])))["digisign-fixtures"]
+    assert any(d.startswith("template: ") and f"{MINT_TID}: 2 signer roles" in d for d in fx["details"]), fx
+
+
+def test_mcp_401_after_mint_is_unknown(minting):
+    def handler(req):
+        return httpx.Response(401, json={"error": "invalid_token"})
+    fx = _by_id(qf.check_all(["digisign-fixtures"], runner=MintStub(),
+                             transport=httpx.MockTransport(handler)))["digisign-fixtures"]
+    assert fx["state"] == "unknown" and "MCP initialize: HTTP 401" in fx["reason"], fx
+
+
+def test_no_mint_identity_keeps_the_401_unknown(digisign):
+    seen, mint = [], MintStub()
+    fx = _by_id(qf.check_all(["digisign-fixtures"], runner=mint, transport=_mcp_transport(
+        {}, seen, direct={"/api/v1/templates": (401, {})})))["digisign-fixtures"]
+    assert fx["state"] == "unknown" and "HTTP 401" in fx["reason"] and mint.calls == []

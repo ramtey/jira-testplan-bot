@@ -497,6 +497,15 @@ class Settings(BaseSettings):
     qa_fixture_digisign_template_id: str = ""
     qa_fixture_digisign_envelope_id: str = ""
     qa_fixture_digisign_owner: str = ""
+    # When the bearer above is absent or expired (401/403): mint a 5-minute
+    # MCP token for this identity ("cred-a") with mint-mcp-token.sh and read
+    # that identity's own template/envelope through the MCP server's read
+    # tools (a minted token's audience is the MCP resource, which the
+    # DigiSign API refuses). Empty MCP URL falls back to QA_CLEANUP_MCP_URL.
+    qa_fixture_digisign_mint_identity: str = ""
+    qa_fixture_digisign_mint_template_id: str = ""
+    qa_fixture_digisign_mint_envelope_id: str = ""
+    qa_fixture_digisign_mcp_url: str = ""
     # (2) The MCP-auth identities ("cred-a,cred-b") and mint-mcp-token.sh,
     # which holds their Vault paths (QA_RUNNER_MCP_MINT_IDENTITIES in
     # qa-runner.env). Empty script: agents/qa-runner/scripts/mint-mcp-token.sh.

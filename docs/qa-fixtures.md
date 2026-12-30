@@ -29,7 +29,7 @@ anything on a test account.
 
 | id | Checked by | Settings (`.env`) |
 |---|---|---|
-| `digisign-fixtures` | GET `/templates`, `/templates/{id}/recipients`, `/envelopes/{id}`, `/envelopes/{id}/recipients` with the owner's bearer. Needs a template with 2 signer roles in 2 signing orders, and a sent, unfinished envelope with 2 signing orders. | `QA_FIXTURE_DIGISIGN_*` |
+| `digisign-fixtures` | GET `/templates`, `/templates/{id}/recipients`, `/envelopes/{id}`, `/envelopes/{id}/recipients` with the owner's bearer. Needs a template with 2 signer roles in 2 signing orders, and a sent, unfinished envelope with 2 signing orders. No live bearer, or it answers 401/403, and `QA_FIXTURE_DIGISIGN_MINT_IDENTITY` set: mints a 5-minute MCP token for that identity (`mint-mcp-token.sh`, temp file removed at once) and reads that identity's own `_MINT_TEMPLATE_ID` / `_MINT_ENVELOPE_ID` through the MCP read tools `digisign_find_templates` / `digisign_get_envelope` (the DigiSign API refuses a minted token's MCP audience). A failed mint is unknown, never missing; no minted envelope id is unknown. | `QA_FIXTURE_DIGISIGN_*` |
 | `mcp-auth-creds` | `mint-mcp-token.sh <identity> --check` for each identity (Vault `check` and `ls`). It also shows Keychain presence (attributes only) and the last mint outcome. | `QA_FIXTURE_MCP_*`, and `QA_RUNNER_MCP_MINT_IDENTITIES` in `qa-runner.env` |
 | `sso-vault-binding` | Vault `caps` on the path the group binding should open | `QA_FIXTURE_SSO_BINDING_*` |
 | `coach-qa-account` | Vault `ls` of the account's folder, plus an optional unauthenticated health GET | `QA_FIXTURE_COACH_*` |

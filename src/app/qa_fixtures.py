@@ -7,7 +7,11 @@ anything:
 
 1. ``digisign-fixtures``: a template with two signer roles in two signing
    orders, and a sent envelope with two signing orders, on the fixture owner's
-   account. GETs on the DigiSign API with the owner's bearer.
+   account. GETs on the DigiSign API with the owner's bearer; when that bearer
+   is absent or expired and QA_FIXTURE_DIGISIGN_MINT_IDENTITY is set, a
+   5-minute token is minted for that identity (mint-mcp-token.sh, temp file
+   deleted at once) and its own template/envelope are read through the MCP
+   server's read tools. A failed mint is unknown, never missing.
 2. ``mcp-auth-creds``: each MCP-auth identity (cred-A / cred-B) has its
    password + TOTP in Vault, through ``mint-mcp-token.sh --check`` (which holds
    the Vault paths). The last mint attempt is shown when there is one.
@@ -34,7 +38,9 @@ import json
 import os
 import re
 import stat
+import shutil
 import subprocess
+import tempfile
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -45,6 +51,7 @@ import httpx
 
 from . import preflight
 from .config import settings
+from .qa_cleanup import _rpc_body
 
 PRESENT, MISSING, UNKNOWN = "present", "missing", "unknown"
 EXIT_OK, EXIT_USAGE, EXIT_UNKNOWN, EXIT_MISSING = 0, 2, 3, 4
@@ -275,7 +282,21 @@ def _status_reason(what: str, status: int | None, why: str) -> str:
 
 
 def check_digisign(*, runner: Runner | None = None, transport: httpx.BaseTransport | None = None) -> Fixture:
+    """The owner's live bearer on the DigiSign API first; when there is none (or it answers 401/403) and
+    QA_FIXTURE_DIGISIGN_MINT_IDENTITY is set, a self-minted MCP token for that identity; else unknown."""
     fx = Fixture("digisign-fixtures", FIXTURES["digisign-fixtures"])
+    runner = runner or run
+    no_bearer = _check_direct(fx, runner, transport)
+    who = settings.qa_fixture_digisign_mint_identity.strip()
+    if no_bearer is None or not who:
+        return fx
+    minted = Fixture(fx.id, fx.title, details=[f"live bearer: {no_bearer}; self-minting a token for {who}"])
+    return _check_minted(minted, who, runner, transport)
+
+
+def _check_direct(fx: Fixture, runner: Runner, transport: httpx.BaseTransport | None) -> str | None:
+    """Fill ``fx`` from the DigiSign API with the stored bearer. Returns why no live bearer was usable
+    (none configured or found, or the list answered 401/403), so a minted token may take over; else None."""
     s = settings
     owner = s.qa_fixture_digisign_owner.strip() or "the fixture owner"
     tid, eid = s.qa_fixture_digisign_template_id.strip(), s.qa_fixture_digisign_envelope_id.strip()
@@ -284,18 +305,17 @@ def check_digisign(*, runner: Runner | None = None, transport: httpx.BaseTranspo
         fx.state, fx.reason = (MISSING if not (tid or eid) else UNKNOWN), (
             "not registered: no template or envelope id and no DigiSign API base configured"
             if not (tid or eid) else "QA_FIXTURE_DIGISIGN_API_BASE is not set, so the registered ids were not read")
-        return fx
+        return "QA_FIXTURE_DIGISIGN_API_BASE is not set"
     bad = _host_problem(base)
     if bad:
         fx.state, fx.reason = UNKNOWN, f"not read: API base {bad}"
-        return fx
-    token, source = _read_token(s.qa_fixture_digisign_token_file, s.qa_fixture_digisign_token_keychain,
-                                runner or run)
+        return None
+    token, source = _read_token(s.qa_fixture_digisign_token_file, s.qa_fixture_digisign_token_keychain, runner)
     if not token:
         fx.state = MISSING if not (tid or eid) else UNKNOWN
         fx.reason = (f"not registered (no template/envelope id) and not read: {source}" if not (tid or eid)
                      else f"not read: {source}")
-        return fx
+        return source
     http = _Http(base, token, transport)
     token = None
     try:
@@ -306,18 +326,22 @@ def check_digisign(*, runner: Runner | None = None, transport: httpx.BaseTranspo
             fx.state = UNKNOWN
             fx.reason = (_status_reason("template list", st, why) if st != 200
                          else "template list: unparsed answer")
-            return fx
+            return f"{source} bearer answered HTTP {st}" if st in (401, 403) else None
         fx.details.append(f"{owner} has {len(listed)} template(s) ({source})")
         t_state, t_reason = _template_state(http, tid, len(listed))
         e_state, e_reason = _envelope_state(http, eid)
-        fx.details += [f"template: {t_reason}", f"envelope: {e_reason}"]
-        states = {t_state, e_state}
-        fx.state = MISSING if MISSING in states else UNKNOWN if UNKNOWN in states else PRESENT
-        fx.reason = "; ".join(r for st_, r in ((t_state, f"template {t_reason}"), (e_state, f"envelope {e_reason}"))
-                              if st_ == fx.state) if fx.state != PRESENT else "template and envelope checked"
-        return fx
+        _combine(fx, t_state, t_reason, e_state, e_reason)
+        return None
     finally:
         http.close()
+
+
+def _combine(fx: Fixture, t_state: str, t_reason: str, e_state: str, e_reason: str) -> None:
+    fx.details += [f"template: {t_reason}", f"envelope: {e_reason}"]
+    states = {t_state, e_state}
+    fx.state = MISSING if MISSING in states else UNKNOWN if UNKNOWN in states else PRESENT
+    fx.reason = "; ".join(r for st_, r in ((t_state, f"template {t_reason}"), (e_state, f"envelope {e_reason}"))
+                          if st_ == fx.state) if fx.state != PRESENT else "template and envelope checked"
 
 
 def _template_state(http: _Http, tid: str, count: int) -> tuple[str, str]:
@@ -371,6 +395,179 @@ def _envelope_state(http: _Http, eid: str) -> tuple[str, str]:
     orders = _orders(_items(rbody) or [])
     if orders is None:
         return UNKNOWN, f"recipients of {eid}: no signing order field found"
+    if len(set(orders)) >= 2:
+        return PRESENT, f"{eid}: {raw}, signing orders {sorted(set(orders))}"
+    return MISSING, f"{eid}: {raw}, signing orders {sorted(set(orders))}; needs 2"
+
+
+# ------------------------------------------------- self-minted (MCP) -----
+# A minted token's audience is the MCP resource, so the DigiSign API answers it 401 (probed 2026-12-30);
+# the same read tools the MCP server offers are used instead: digisign_find_templates (list, then one
+# template by id) and digisign_get_envelope. Only read tools are ever called.
+
+MINT_TIMEOUT = 120
+MINT_STAGE = {2: "not configured", 3: "Vault (token expired or unreachable)", 4: "creds missing from Vault",
+              5: "sign-in", 6: "token exchange", 7: "setup"}
+
+
+class _Mcp:
+    """JSON-RPC over streamable HTTP: initialize once, then tools/call. Never raises."""
+
+    def __init__(self, url: str, token: str, transport: httpx.BaseTransport | None):
+        self.url, self.n = url, 0
+        self.headers = {"authorization": f"Bearer {token}", "accept": "application/json, text/event-stream",
+                        "content-type": "application/json"}
+        self.client = httpx.Client(timeout=HTTP_TIMEOUT, transport=transport, follow_redirects=False)
+
+    def _post(self, method: str, params: dict | None = None, notify: bool = False):
+        msg: dict = {"jsonrpc": "2.0", "method": method}
+        if not notify:
+            self.n += 1
+            msg["id"] = self.n
+        if params is not None:
+            msg["params"] = params
+        try:
+            return self.client.post(self.url, headers=self.headers, json=msg), ""
+        except httpx.HTTPError as e:
+            return None, type(e).__name__
+
+    def initialize(self) -> tuple[int | None, str]:
+        r, why = self._post("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                           "clientInfo": {"name": "testplan-qa-fixtures", "version": "1"}})
+        if r is None or r.status_code != 200:
+            return (r.status_code if r is not None else None), why
+        if r.headers.get("mcp-session-id"):
+            self.headers["mcp-session-id"] = r.headers["mcp-session-id"]
+        self._post("notifications/initialized", notify=True)
+        return 200, ""
+
+    def call(self, tool: str, args: dict) -> tuple[object, str, bool]:
+        """(payload or None, why not, the tool itself answered an error)."""
+        r, why = self._post("tools/call", {"name": tool, "arguments": args})
+        if r is None or r.status_code != 200:
+            return None, _status_reason(tool, r.status_code if r is not None else None, why), False
+        body = _rpc_body(r)
+        result = (body or {}).get("result")
+        if not isinstance(result, dict):
+            return None, f"{tool}: unparsed answer", False
+        texts = [p.get("text", "") for p in result.get("content") or []
+                 if isinstance(p, dict) and p.get("type") == "text"]
+        if result.get("isError"):
+            return None, f"{tool} refused: {(texts[0] if texts else '').strip()[:140]}", True
+        payload = result.get("structuredContent")
+        for t in texts if payload is None else []:
+            try:
+                payload = json.loads(t)
+                break
+            except ValueError:
+                continue
+        return (payload, "", False) if isinstance(payload, dict) else (None, f"{tool}: no structured answer", False)
+
+    def close(self) -> None:
+        self.client.close()
+
+
+def _mint(who: str, runner: Runner) -> tuple[str | None, str]:
+    """(token or None, why). The token lives in a mode-600 file in a mode-700 temp dir, read once and
+    removed before this returns; only its path is ever passed on a command line."""
+    script = os.path.expanduser(settings.qa_fixture_mint_script.strip()) or str(DEFAULT_MINT)
+    if not os.path.isfile(script):
+        return None, f"setup (mint script not found at {script})"
+    d = tempfile.mkdtemp(prefix="tpb-fixture-mint-")
+    try:
+        out = Path(d) / "token"
+        rc, o, e = runner([script, who, "--out", str(out)], MINT_TIMEOUT)
+        if rc != 0:
+            stage = MINT_STAGE.get(rc, f"exit {rc}") if rc is not None else "timed out or did not start"
+            last = (o.strip().splitlines() or e.strip().splitlines() or [""])[-1][:160]
+            return None, stage + (f" — {last}" if last else "")
+        try:
+            tok = out.read_text().strip()
+        except OSError:
+            return None, "no token written"
+        return (tok or None), ("" if tok else "empty token written")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def _check_minted(fx: Fixture, who: str, runner: Runner, transport: httpx.BaseTransport | None) -> Fixture:
+    s = settings
+    url = s.qa_fixture_digisign_mcp_url.strip() or s.qa_cleanup_mcp_url.strip()
+    if not url:
+        fx.state, fx.reason = UNKNOWN, "not read: QA_FIXTURE_DIGISIGN_MCP_URL is not set for the minted token"
+        return fx
+    bad = _host_problem(url)
+    if bad:
+        fx.state, fx.reason = UNKNOWN, f"not read: MCP URL {bad}"
+        return fx
+    token, why = _mint(who, runner)
+    if not token:
+        fx.state, fx.reason = UNKNOWN, f"mint failed: {why}"
+        return fx
+    mcp = _Mcp(url, token, transport)
+    token = None
+    try:
+        st, why = mcp.initialize()
+        if st != 200:
+            fx.state, fx.reason = UNKNOWN, _status_reason("MCP initialize", st, why)
+            return fx
+        listing, why, _ = mcp.call("digisign_find_templates", {"limit": 25})
+        templates = listing.get("templates") if isinstance(listing, dict) else None
+        if not isinstance(templates, list):
+            fx.state, fx.reason = UNKNOWN, f"template list: {why or 'unparsed answer'}"
+            return fx
+        full = not listing.get("truncated")
+        fx.details.append(f"{who} has {len(templates)}{'' if full else '+'} template(s) "
+                          "(self-minted MCP token, deleted after use)")
+        t_state, t_reason = _mcp_template_state(mcp, who, s.qa_fixture_digisign_mint_template_id.strip(),
+                                                templates, full)
+        e_state, e_reason = _mcp_envelope_state(mcp, who, s.qa_fixture_digisign_mint_envelope_id.strip())
+        _combine(fx, t_state, t_reason, e_state, e_reason)
+        return fx
+    finally:
+        mcp.close()
+
+
+def _mcp_template_state(mcp: _Mcp, who: str, tid: str, templates: list, full: bool) -> tuple[str, str]:
+    if not tid:
+        return MISSING, f"not registered for {who} (QA_FIXTURE_DIGISIGN_MINT_TEMPLATE_ID unset)"
+    row = next((t for t in templates if isinstance(t, dict) and t.get("templateId") == tid), None)
+    n = row.get("signerRoleCount") if row else None
+    if not isinstance(n, int) or isinstance(n, bool):
+        detail, why, refused = mcp.call("digisign_find_templates", {"templateId": tid})
+        roles = detail.get("roles") if isinstance(detail, dict) else None
+        if not isinstance(roles, list):
+            if refused and full and row is None:
+                return MISSING, f"{tid} is not on {who}'s account (absent from its full template list)"
+            return UNKNOWN, why or f"{tid}: no role list in the answer"
+        n = len(roles)
+    if n >= 2:
+        return PRESENT, f"{tid}: {n} signer roles (orders are set per envelope and checked there)"
+    return MISSING, f"{tid}: {n} signer role(s); needs 2 signer roles"
+
+
+def _mcp_envelope_state(mcp: _Mcp, who: str, eid: str) -> tuple[str, str]:
+    if not eid:
+        out, _, _ = mcp.call("digisign_list_envelopes", {"status": "out", "limit": 25})
+        envs = out.get("envelopes") if isinstance(out, dict) else None
+        seen = (f"; {who} has {len(envs)}{'+' if out.get('nextCursor') else ''} sent/in-progress envelope(s)"
+                if isinstance(envs, list) else "")
+        return UNKNOWN, f"no {who} envelope configured (QA_FIXTURE_DIGISIGN_MINT_ENVELOPE_ID unset){seen}"
+    body, why, _ = mcp.call("digisign_get_envelope", {"envelopeId": eid})
+    if not isinstance(body, dict):
+        return UNKNOWN, f"envelope {eid}: {why} (not proof of absence)"
+    for k in ("envelope", "result"):
+        if isinstance(body.get(k), dict):
+            body = body[k]
+    raw = str(body.get("status") or body.get("envelopeStatus") or "")
+    norm = re.sub(r"[\s_-]", "", raw.lower())
+    if norm in _NOT_IN_PROGRESS:
+        return MISSING, f"{eid} is {raw}; a progress case needs one that is sent and not finished"
+    if norm not in _IN_PROGRESS:
+        return UNKNOWN, f"{eid} status {raw or 'absent'} not recognised"
+    orders = _orders(_items(body) or [])
+    if orders is None:
+        return UNKNOWN, f"{eid}: {raw}, but no signing order field in the MCP answer"
     if len(set(orders)) >= 2:
         return PRESENT, f"{eid}: {raw}, signing orders {sorted(set(orders))}"
     return MISSING, f"{eid}: {raw}, signing orders {sorted(set(orders))}; needs 2"
