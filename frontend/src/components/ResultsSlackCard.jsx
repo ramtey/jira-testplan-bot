@@ -124,7 +124,7 @@ export default function ResultsSlackCard({ ticketKey }) {
 
         {confirming === 'mark-posted' ? (
           <div className="uat-actions results-slack-confirm">
-            <input className="uat-input" placeholder="Slack message link (optional, threads later updates)"
+            <input className="uat-input" placeholder="Slack message link (optional)"
               value={permalink} onChange={(e) => setPermalink(e.target.value)} />
             <Btn variant="primary" icon="check" loading={busy}
               onClick={() => act('mark-posted', { confirm: true, permalink: permalink.trim() || null })}>

@@ -26,10 +26,12 @@ What happens to it is ``RESULTS_SLACK_MODE``:
 One message per ticket per sign-off: each sign-off has a stable id (the UAT
 run, or the Jira comment the sign-off wrote), stored as the document id, so a
 retried or resumed sign-off finds its entry and posts nothing new. A later
-sign-off of a ticket that already has a message in the channel is an update,
-threaded under the first message when its ts is known (the token poster
-records it). A webhook gives no ts and cannot thread, so there the update is a
-standalone message with ``Update: `` in front. Posting takes a per-ticket
+sign-off of a ticket that already has a message in the channel (a retest pass
+after a fail, say) is an update: a new top-level message in the channel with
+``Update: `` in front, never a thread reply, by token or webhook alike. Ram,
+Dec 30: SK-3478 and SK-3488 retest passes went unseen as replies under Dec 22
+fail posts, so "post it again to the channel directly instead of the
+thread". Posting takes a per-ticket
 lease (``ticket_lease_repository``, as the watcher does), so two sign-offs at
 once cannot both post a full block. It never DMs anyone: a channel id that is
 not a channel is refused.
@@ -287,9 +289,8 @@ def render(f: dict, *, update: bool = False, rich: bool = True) -> str:
     ``rich``: Slack link syntax, bold key and italic reason, for
     ``chat.postMessage``. Otherwise the plain form, which reads the same in a
     Workflow Builder post and when pasted by hand.
-    ``update``: a later sign-off of a ticket already in the channel that is
-    *not* threaded under it, so it says ``Update: `` in front. A threaded
-    reply needs no prefix: the thread says what it is about."""
+    ``update``: a later sign-off of a ticket already in the channel. It is
+    posted top-level (never in a thread), so it says ``Update: `` in front."""
     key = f["ticket_key"]
     outcome = f.get("outcome")
     mark, words = OUTCOMES.get(outcome, ("❔", str(outcome or "Signed off")))
@@ -657,7 +658,7 @@ async def facts_from_checklist(db, key: str, *, source: str, outcome: str, signo
 
 
 class SlackPoster(Protocol):
-    async def post(self, channel: str, text: str, thread_ts: str | None = None) -> dict: ...
+    async def post(self, channel: str, text: str) -> dict: ...
 
 
 def bot_token() -> str | None:
@@ -674,7 +675,7 @@ def bot_token() -> str | None:
 class SlackChatPoster:
     """``chat.postMessage`` as the bot token. Needs ``chat:write`` (and
     ``chat:write.public`` when the bot is not in the channel). ``rich``: Slack
-    renders its links, and a reply can thread."""
+    renders its links. Every post is top-level: there is no ``thread_ts``."""
 
     rich = True
 
@@ -682,15 +683,13 @@ class SlackChatPoster:
         self.token = token or bot_token()
         self._transport = transport
 
-    async def post(self, channel: str, text: str, thread_ts: str | None = None) -> dict:
+    async def post(self, channel: str, text: str) -> dict:
         import httpx
 
         if not self.token:
             raise RuntimeError("no Slack bot token is set (RESULTS_SLACK_BOT_TOKEN)")
         body = {"channel": channel, "text": text, "mrkdwn": True,
                 "unfurl_links": False, "unfurl_media": False}
-        if thread_ts:
-            body["thread_ts"] = thread_ts
         headers = {"Authorization": f"Bearer {self.token}"}
         async with httpx.AsyncClient(timeout=20.0, transport=self._transport) as client:
             try:
@@ -755,7 +754,7 @@ _scrub_filter = _ScrubWebhook()
 class SlackWebhookPoster:
     """An incoming webhook (classic /services/ or Workflow Builder /triggers/): ``POST {"text": ...}``. Slack answers 200 with the
     body ``ok`` (or JSON ``{"ok": true}`` for a trigger); anything else (a 4xx/5xx, a redirect, a 200 with another body)
-    is a failure. There is no message ts, so nothing can be threaded, and the
+    is a failure. There is no message ts, and the
     channel is the one the webhook was made for. ``needs_channel`` is False.
     ``rich`` is False: a Workflow Builder post shows Slack link syntax
     literally, so the plain form is posted."""
@@ -767,7 +766,7 @@ class SlackWebhookPoster:
         self.url = url or webhook_url()
         self._transport = transport
 
-    async def post(self, channel: str | None, text: str, thread_ts: str | None = None) -> dict:
+    async def post(self, channel: str | None, text: str) -> dict:
         import httpx
 
         if not self.url:
@@ -808,7 +807,7 @@ def _webhook_body_ok(body: str) -> bool:
 
 
 def default_poster() -> SlackPoster:
-    """A token wins (it can thread, and B+ needs no code change); else the
+    """A token wins (links render, and B+ needs no code change); else the
     webhook; else the token poster, which says there is no token."""
     return SlackWebhookPoster() if transport() == "webhook" else SlackChatPoster()
 
@@ -866,33 +865,19 @@ async def _prior_posted(db, entry: dict) -> list[dict]:
     return sorted(rows, key=lambda r: r.get("seq") or 0)
 
 
-def _thread_ts(prior: list[dict], channel: str | None) -> str | None:
-    """The ts of the ticket's first message in this channel, to reply under.
-    A message in another channel (the setting changed) cannot be a thread
-    parent here."""
-    for p in prior:
-        posted = p.get("posted") or {}
-        if posted.get("ts") and (not channel or not posted.get("channel") or posted["channel"] == channel):
-            # A reply posted under a thread records thread_ts: its parent.
-            return posted.get("thread_ts") or posted["ts"]
-    return None
-
-
 async def message_for(db, entry: dict, *, rich: bool = True) -> dict:
-    """``{"text", "update", "thread_ts"}`` for an entry as of now. ``rich``:
-    posted by the token (links render, replies thread); otherwise nothing
-    can thread and the plain form is used."""
+    """``{"text", "update"}`` for an entry as of now. ``rich``: posted by the
+    token (links render); otherwise the plain form is used. ``update``: the
+    ticket already has a posted message, so this one is a follow-up, posted
+    top-level with ``Update: `` in front (never threaded under the first)."""
     prior = await _prior_posted(db, entry)
-    thread_ts = _thread_ts(prior, settings.results_slack_channel) if rich else None
     update = bool(prior)
     facts = entry["facts"]
     m = re.match(r"pass_ticket:(\w+):", str(entry.get("signoff_id") or ""))
     if facts.get("outcome") == "passed" and m and m.group(1) in PASS_TICKET_OUTCOMES:
         # Stored before pass-ticket's targets had their own outcomes.
         facts = {**facts, "outcome": PASS_TICKET_OUTCOMES[m.group(1)]}
-    # In a thread the reply needs no "Update: "; standalone it says what it is.
-    return {"text": render(facts, update=update and not thread_ts, rich=rich),
-            "update": update, "thread_ts": thread_ts}
+    return {"text": render(facts, update=update, rich=rich), "update": update}
 
 
 async def post_entry(db, entry_id: str, *, poster: SlackPoster | None = None, auto: bool = False) -> dict:
@@ -929,7 +914,8 @@ async def post_entry(db, entry_id: str, *, poster: SlackPoster | None = None, au
         entry = await _set(db, entry, "posting", expect=allowed)
         msg = await message_for(db, entry, rich=getattr(poster, "rich", True))
         try:
-            result = await poster.post(channel, msg["text"], msg["thread_ts"])
+            # Always top-level: a retest result must be seen in the channel.
+            result = await poster.post(channel, msg["text"])
         except Exception as e:  # noqa: BLE001 — said on the card; the draft stays
             reason = scrub(f"{type(e).__name__}: {e}")[:300]
             logger.warning("results message for %s not posted: %s", entry["ticket_key"], reason)
@@ -937,7 +923,7 @@ async def post_entry(db, entry_id: str, *, poster: SlackPoster | None = None, au
         return await _set(db, entry, "posted", expect=("posting",), extra={
             "error": None, "posted": {"at": utcnow(), "channel": result.get("channel") or channel or None,
                                       "ts": result.get("ts"), "permalink": result.get("permalink"),
-                                      "thread_ts": msg["thread_ts"], "update": msg["update"],
+                                      "update": msg["update"],
                                       "text": msg["text"], "by_hand": False}})
     finally:
         await ticket_lease_repository.release(db[CLAIMS], ticket_key=entry["ticket_key"], owner=owner)
@@ -957,8 +943,8 @@ async def _set(db, entry: dict, state: str, *, expect: tuple[str, ...], extra: d
 
 
 async def mark_posted(db, entry_id: str, *, confirm: bool, permalink: str | None = None) -> dict:
-    """A person posted it by hand. A Slack permalink, when given, lets a later
-    update thread under it."""
+    """A person posted it by hand. A Slack permalink, when given, is kept so
+    the card links the message."""
     from ..repositories import case_result_repository
     from ..slack_client import parse_slack_url
 
@@ -972,7 +958,7 @@ async def mark_posted(db, entry_id: str, *, confirm: bool, permalink: str | None
     if link and parsed is None:
         raise _err(422, "bad_permalink", "that is not a Slack message link")
     actor = await case_result_repository.human_actor(db)
-    # What the person copied from the card: the plain, unthreaded form.
+    # What the person copied from the card: the plain form.
     msg = await message_for(db, entry, rich=False)
     return await _set(db, entry, "posted_by_hand", expect=OPEN_STATES, by=actor.get("email"), extra={
         "error": None, "posted": {"at": utcnow(), "by": actor, "by_hand": True, "permalink": link,

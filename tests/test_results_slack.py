@@ -7,8 +7,8 @@ What these tests hold:
 * RESULTS_SLACK_MODE: off builds nothing, draft (the default, and what a
   typo means) stores it and never calls Slack, post posts it once;
 * one message per ticket per sign-off: a retried, resumed or re-posted
-  sign-off finds its entry; a later sign-off is a reply threaded under the
-  first message (a webhook cannot thread: a standalone "Update: " message);
+  sign-off finds its entry; a later sign-off (a retest pass after a fail) is
+  a new top-level "Update: " message, never a thread reply (Ram, Dec 30);
 * a failed post keeps the draft, says why, and is not retried by itself;
 * it never DMs: a channel id that is not a channel is refused before Slack;
 * the text: key linked, full title, outcome, deploy-unconfirmed, bugs, QA
@@ -46,8 +46,11 @@ class FakePoster:
         self.fail = fail
         self.calls: list[tuple[str, str, str | None]] = []
 
-    async def post(self, channel, text, thread_ts=None):
-        self.calls.append((channel, text, thread_ts))
+    async def post(self, channel, text, **kwargs):
+        # The third item is the thread_ts the poster was asked for: always
+        # None, since results are never threaded.
+        self.calls.append((channel, text, kwargs.get("thread_ts")))
+        assert not kwargs, f"results posts take no extra arguments: {kwargs}"
         if self.fail:
             raise RuntimeError(f"Slack refused the message: {self.fail}")
         return {"ts": f"1700000000.00000{len(self.calls)}", "channel": channel}
@@ -156,7 +159,7 @@ def test_no_counts_testers_or_video_reach_the_channel(jira_url):
         assert gone not in text
 
 
-def test_an_unthreaded_update_says_update_in_front(jira_url):
+def test_an_update_says_update_in_front(jira_url):
     f = _facts(outcome="failed_in_progress", reason="Save spins forever", bugs=[])
     assert results_slack.render(f, update=True) == "Update: " + results_slack.render(f)
     assert results_slack.render(f, update=True, rich=False).startswith("Update: ❌ SK-7 · ")
@@ -336,7 +339,7 @@ async def test_reject_and_off_mode_build_nothing(db, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_post_mode_posts_once_then_threads_an_update(db, monkeypatch, jira_url):
+async def test_post_mode_posts_once_then_posts_updates_top_level(db, monkeypatch, jira_url):
     _mode(monkeypatch, "post")
     poster = FakePoster()
     first = await results_slack.record(db, _facts(), poster=poster)
@@ -348,23 +351,27 @@ async def test_post_mode_posts_once_then_threads_an_update(db, monkeypatch, jira
     again = await results_slack.record(db, _facts(), poster=poster)
     assert again["_id"] == first["_id"] and len(poster.calls) == 1
 
-    # A new sign-off of the same ticket is a reply in the first message's
-    # thread, with no "Update: " (the thread says what it is about).
+    # A new sign-off of the same ticket (its first message's ts is known) is
+    # a new top-level message in the channel, "Update: " in front: never a
+    # reply in the first message's thread (Ram, Dec 30, SK-3478/SK-3488).
     second = await results_slack.record(
         db, _facts(signoff_id="workflow:fail-to-in-progress:c-2", outcome="failed_in_progress"), poster=poster)
     assert second["state"] == "posted" and second["posted"]["update"] is True
-    _channel, text2, thread2 = poster.calls[1]
-    assert thread2 == "1700000000.000001" and text2.startswith("❌ *<")
-    assert second["posted"]["thread_ts"] == "1700000000.000001"
+    channel2, text2, thread2 = poster.calls[1]
+    assert channel2 == CHANNEL and thread2 is None and text2.startswith("Update: ❌ *<")
+    assert "thread_ts" not in second["posted"]
 
-    # A third sign-off threads under the first message too, not the reply.
-    await results_slack.record(db, _facts(signoff_id="uat_run:3"), poster=poster)
-    assert poster.calls[2][2] == "1700000000.000001" and not poster.calls[2][1].startswith("Update")
-    assert len(poster.calls) == 3
+    # A retest pass after that is top-level too, and its retry posts nothing.
+    third = await results_slack.record(db, _facts(signoff_id="uat_run:3"), poster=poster)
+    assert poster.calls[2][2] is None and poster.calls[2][1].startswith("Update: ✅ *<")
+    again = await results_slack.record(db, _facts(signoff_id="uat_run:3"), poster=poster)
+    assert again["_id"] == third["_id"] and len(poster.calls) == 3
+    # The first post is unchanged: no prefix.
+    assert not poster.calls[0][1].startswith("Update")
 
 
 @pytest.mark.asyncio
-async def test_a_first_message_in_another_channel_is_not_a_thread_parent(db, monkeypatch, jira_url):
+async def test_an_update_after_a_channel_change_is_top_level_too(db, monkeypatch, jira_url):
     _mode(monkeypatch, "post", channel="C0OLDCHAN1")
     poster = FakePoster()
     await results_slack.record(db, _facts(), poster=poster)
@@ -434,7 +441,7 @@ async def test_draft_mode_refuses_a_post_and_a_new_signoff_replaces_an_unposted_
 
 
 @pytest.mark.asyncio
-async def test_marked_by_hand_with_a_link_threads_the_next_update(db, monkeypatch):
+async def test_marked_by_hand_with_a_link_the_next_update_is_top_level(db, monkeypatch, jira_url):
     _mode(monkeypatch, "draft")
     first = await results_slack.record(db, _facts())
     with pytest.raises(Exception) as e:
@@ -447,7 +454,8 @@ async def test_marked_by_hand_with_a_link_threads_the_next_update(db, monkeypatc
     _mode(monkeypatch, "post")
     poster = FakePoster()
     second = await results_slack.record(db, _facts(signoff_id="uat_run:2"), poster=poster)
-    assert poster.calls[0][2] == "1700000123.000100" and second["posted"]["update"] is True
+    assert poster.calls[0][2] is None and second["posted"]["update"] is True
+    assert poster.calls[0][1].startswith("Update: ✅ *<")
 
 
 # ---------------------------------------------------------------------------
@@ -806,15 +814,16 @@ async def test_the_token_poster_posts_as_the_bot_and_records_ts_and_permalink(db
     assert body["text"] == f"✅ *<{U}/SK-7|SK-7>* · Tabs &lt;scroll&gt; &amp; wrap\nPassed → Ready for UAT · <{C}|QA notes>"
     assert api_.requests[1].url.params["message_ts"] == "1700000555.000100"
 
-    # The next sign-off is a reply under it; a permalink that cannot be read
-    # leaves the post standing.
+    # The next sign-off is a new top-level "Update: " post, never a thread
+    # reply; a permalink that cannot be read leaves the post standing.
     api_.post = {"ok": True, "channel": CHANNEL, "ts": "1700000999.000200"}
     api_.permalink = httpx.ConnectError("down")
     second = await results_slack.record(db, _facts(signoff_id="uat_run:2", outcome="failed_in_progress",
                                                    reason="Save spins", bugs=[]))
     assert second["state"] == "posted" and second["posted"]["permalink"] is None
     body = json.loads(api_.requests[2].content)
-    assert body["thread_ts"] == "1700000555.000100" and body["text"].startswith("❌ *<")
+    assert "thread_ts" not in body and body["channel"] == CHANNEL
+    assert body["text"].startswith("Update: ❌ *<")
 
 
 @pytest.mark.asyncio
@@ -847,7 +856,7 @@ async def test_a_webhook_update_is_standalone_and_names_the_ticket_and_outcome(d
         db, _facts(signoff_id="workflow:fail-to-in-progress:c-2", outcome="failed_in_progress",
                    counts={"passed": 5, "failed": 2, "not_run": 1}))
     assert second["state"] == "posted" and second["posted"]["update"] is True
-    assert second["posted"]["thread_ts"] is None
+    assert "thread_ts" not in second["posted"]
     # Plain text: a Workflow Builder post shows link syntax literally.
     assert h.sent[0]["text"] == f"✅ SK-7 · Tabs ‹scroll› & wrap\nPassed → Ready for UAT · Bug SK-8 · QA notes: {C}"
     text = h.sent[1]["text"]
