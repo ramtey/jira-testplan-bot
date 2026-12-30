@@ -65,7 +65,7 @@ done
 # --- the identity's Vault path ----------------------------------------------
 vpath=""
 IFS=',' read -r -a pairs <<< "${QA_RUNNER_MCP_MINT_IDENTITIES:-}"
-for p in "${pairs[@]}"; do
+for p in ${pairs[@]+"${pairs[@]}"}; do   # an empty array is "unbound" under set -u in bash 3.2
   p="${p//[[:space:]]/}"
   [[ "${p%%=*}" == "$identity" ]] && vpath="${p#*=}"
 done

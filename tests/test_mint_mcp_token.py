@@ -140,6 +140,17 @@ def test_unconfigured_identity_is_exit_2(env):
     assert r.returncode == 2 and "not configured" in r.stdout
 
 
+@pytest.mark.parametrize("shell", ["bash", "/bin/bash"])
+def test_unset_identities_is_exit_2_not_a_crash(env, shell):
+    # Live on main (no qa-runner.env keys yet) this crashed with "pairs[@]: unbound variable".
+    if not Path(shell).exists() and shell.startswith("/"):
+        pytest.skip(f"{shell} not present")
+    env.pop("QA_RUNNER_MCP_MINT_IDENTITIES")
+    r = subprocess.run([shell, str(MINT), "cred-a", "--check"], capture_output=True, text=True, timeout=60, env=env)
+    assert r.returncode == 2 and "not configured" in r.stdout, r.stdout + r.stderr
+    assert "unbound" not in r.stderr
+
+
 def test_mint_writes_a_600_token_and_leaves_no_creds_behind(env, tmp_path):
     out = tmp_path / "cred-b.token"
     r = _run(env, "cred-b", "--out", str(out))
