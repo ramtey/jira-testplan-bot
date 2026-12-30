@@ -938,3 +938,132 @@ const cases = JSON.parse(require('fs').readFileSync(process.argv[2], 'utf8')).ca
     out = json.loads(r.stdout)
     for name, case in SUBMIT_CASES.items():
         assert out[name] == case["screen"], name
+
+
+# --- the consent page (mint-mcp-token "step 'password' - no known field ... wants to access") -----------
+# tests/fixtures/okta_consent_pages.json: the live granular consent page of
+# 2026-12-30 (sanitized) and variants built from it, with what screenOf() read.
+
+CONSENT_FIXTURE = ROOT / "tests/fixtures/okta_consent_pages.json"
+CONSENT_CASES = json.loads(CONSENT_FIXTURE.read_text())["cases"]
+MCP_ALLOWED = ["openid", "digisign.envelopes.read", "digisign.envelopes", "digisign.envelopes.send"]
+
+
+@needs_node
+def test_consent_allows_only_listed_scopes_and_only_presses_allow():
+    code = r"""
+const ex = require(process.argv[1]);
+const cases = JSON.parse(require('fs').readFileSync(process.argv[2], 'utf8')).cases;
+const allowed = JSON.parse(process.argv[3]);
+const st = (o) => Object.assign({ hasLogin: true, hasPassword: true, hasTotp: true, identifierSent: 1, passwordSent: true,
+  totpTries: 1, picked: ['password', 'authenticator app'], last: 'totp', allowedScopes: allowed, consentSent: false }, o);
+const out = {};
+for (const [k, c] of Object.entries(cases)) {
+  const d = ex.classifyScreen(c.screen, st());
+  const pressed = d.submit ? c.screen.submits.find((b) => b.act === d.submit) : null;
+  out[k] = { step: d.step, do: d.do, submit: pressed ? pressed.text : null, reason: d.reason || null, scopes: d.scopes || null,
+    fields: d.fields || null };
+}
+const live = cases.consent_live.screen;
+out.noAllowList = ex.classifyScreen(live, st({ allowedScopes: null }));
+out.cameBack = ex.classifyScreen(live, st({ consentSent: true }));
+out.narrowList = ex.classifyScreen(live, st({ allowedScopes: ['openid', 'digisign.envelopes.read'] }));
+out.allowOf = [
+  ex.allowOf([{ text: "Don't Allow", tag: 'input', type: 'submit', dataType: 'save', act: 'a' }]).submit,
+  ex.allowOf([{ text: 'Allow', tag: 'a', act: 'a' }]).submit,
+  ex.allowOf([{ text: 'Allow', tag: 'button', type: 'button', dataType: 'cancel', act: 'a' }]).submit,
+  ex.allowOf([{ text: 'Allow', tag: 'button', role: 'checkbox', act: 'a' }]).submit,
+  ex.allowOf([{ text: 'Allow', tag: 'button', cls: 'social-auth-button', act: 'a' }]).submit,
+  (ex.allowOf([{ text: 'Allow', tag: 'button', act: 'a' }]).submit || {}).act,
+];
+process.stdout.write(JSON.stringify(out));
+"""
+    r = subprocess.run(["node", "-e", code, str(EXECUTOR), str(CONSENT_FIXTURE), json.dumps(MCP_ALLOWED)],
+                       capture_output=True, text=True, timeout=30)
+    out = json.loads(r.stdout)
+    for name, case in CONSENT_CASES.items():
+        got, want = out[name], case["expect"]
+        assert got["step"] == "consent", name
+        assert got["do"] == want["do"], name
+        assert got["submit"] == want["submit"], name
+        if "reason_has" in want:
+            assert want["reason_has"] in got["reason"], name
+        if want["do"] == "fill":
+            assert got["fields"] == [] and got["scopes"] == want["scopes"], name
+    # The live page: every scope is listed, so Allow Access (never Cancel) is pressed with nothing typed.
+    assert out["consent_live"]["submit"] == "Allow Access"
+    assert out["noAllowList"]["do"] == "stop" and "no allowed scope list" in out["noAllowList"]["reason"]
+    assert out["cameBack"]["do"] == "stop" and "came back after Allow Access" in out["cameBack"]["reason"]
+    assert out["narrowList"]["do"] == "stop"
+    assert "digisign.envelopes, digisign.envelopes.send" in out["narrowList"]["reason"]
+    assert out["allowOf"] == [None, None, None, None, None, "a"]
+
+
+@needs_node
+def test_drive_widget_presses_allow_once_on_the_consent_page_and_then_leaves():
+    code = r"""
+const ex = require(process.argv[1]);
+const cases = JSON.parse(require('fs').readFileSync(process.argv[2], 'utf8')).cases;
+const allowed = JSON.parse(process.argv[3]);
+const run = async (screen, opts) => {
+  let url = 'https://id-integ.example.com/oauth2/v1/authorize';
+  const actions = [];
+  let t = 0;
+  const page = {
+    url: () => url,
+    evaluate: async () => JSON.parse(JSON.stringify(screen)),
+    waitForTimeout: async (ms) => { t += ms; },
+    locator: (sel) => ({ first: () => ({
+      click: async () => { actions.push(`click ${sel}`); url = 'https://app.example.com/callback?code=x'; },
+      fill: async () => { actions.push(`fill ${sel}`); },
+    }) }),
+  };
+  const stop = await ex.driveWidget(page, (u) => u.startsWith('https://id-integ.example.com/'), { login: 'l', password: 'p', totp: '' },
+    {}, Object.assign({ now: () => t, stepTimeoutMs: 2000, signinTimeoutMs: 10000 }, opts));
+  return { stop, actions };
+};
+(async () => {
+  process.stdout.write(JSON.stringify({
+    allowed: await run(cases.consent_live.screen, { allowedScopes: allowed }),
+    extra: await run(cases.consent_extra_scope.screen, { allowedScopes: allowed }),
+    none: await run(cases.consent_live.screen, {}),
+  }));
+})();
+"""
+    r = subprocess.run(["node", "-e", code, str(EXECUTOR), str(CONSENT_FIXTURE), json.dumps(MCP_ALLOWED)],
+                       capture_output=True, text=True, timeout=30)
+    out = json.loads(r.stdout)
+    assert out["allowed"] == {"stop": None, "actions": ['click [data-tpb-act="t1"]']}
+    assert out["extra"]["actions"] == [] and out["extra"]["stop"].startswith("step 'consent' - the consent page asks for scopes outside")
+    assert out["none"]["actions"] == [] and "no allowed scope list" in out["none"]["stop"]
+
+
+@pytest.mark.skipif(_playwright_for_tests() is None, reason="needs node and a Playwright install in UAT_PLAYWRIGHT")
+def test_screen_of_reads_each_consent_snapshot_the_way_the_fixture_records_it():
+    code = r"""
+const ex = require(process.argv[1]);
+const { chromium } = require(process.argv[3]);
+const cases = JSON.parse(require('fs').readFileSync(process.argv[2], 'utf8')).cases;
+(async () => {
+  const b = await chromium.launch({ headless: true });
+  const p = await b.newPage();
+  const out = {};
+  for (const [k, c] of Object.entries(cases)) {
+    await p.setContent(`<!doctype html><body>${c.html}</body>`);
+    const s = await p.evaluate(ex.screenOf, { tpbScreen: true });
+    out[k] = { inputs: s.inputs, submits: s.submits, options: s.options, headings: s.headings, errors: s.errors, consent: s.consent || null };
+  }
+  await b.close();
+  process.stdout.write(JSON.stringify(out));
+})();
+"""
+    r = subprocess.run(["node", "-e", code, str(EXECUTOR), str(CONSENT_FIXTURE), _playwright_for_tests()],
+                       capture_output=True, text=True, timeout=120)
+    out = json.loads(r.stdout)
+    for name, case in CONSENT_CASES.items():
+        assert out[name] == case["screen"], name
+
+
+def test_consent_fixture_carries_no_login_token_or_server_id():
+    text = CONSENT_FIXTURE.read_text()
+    assert "@" not in text and "eyJ" not in text and "aus2" not in text and "***" not in text

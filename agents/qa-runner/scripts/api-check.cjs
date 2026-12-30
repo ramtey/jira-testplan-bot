@@ -210,6 +210,13 @@ async function newGuardedContext(browser, plan, emit) {
 //   password    input[type=password][name=credentials.passcode] (no label), submit "Next"
 //   choose      again: Google Authenticator / Email
 //   totp        input[name=credentials.passcode][autocomplete=one-time-code], submit "Verify"
+//   consent     (2026-12-30, first sign-in of a user on the MCP client) Okta granular
+//               consent in the main frame: div.granular-consent, h1 "<client> wants to
+//               access", one input[type=checkbox][name="optedScopes.<scope>"] per scope
+//               (all pre-checked), then input[type=button][value=Cancel][data-type=cancel]
+//               and input[type=submit][value="Allow Access"][data-type=save]. The visible
+//               about:blank iframe beside it is an empty shell. Allowed only when every
+//               scope shown is in the caller's allow-list (opts.allowedScopes).
 // then back to the redirect URI with ?code=, or an error on the page.
 // The driver reads element metadata only (never a value), takes one step at a
 // time, and a stop names the step, what failed and the page's host and path.
@@ -272,6 +279,25 @@ function screenOf() {
     root.querySelectorAll('*').forEach((e) => { if (e.shadowRoot) { out.shadow = true; walk(e.shadowRoot); } });
   };
   walk(document);
+  // Okta's consent page: the scopes it asks for, by their identifiers. Granular
+  // consent names each in its checkbox (optedScopes.<scope>); the classic list
+  // carries it, if anywhere, in a row's title. A row whose identifier cannot be
+  // read is counted, so the caller can refuse rather than allow it blind.
+  const consentRoot = document.querySelector('.granular-consent, .consent-required, .consent-title, [data-se="consent-required"]');
+  if ((consentRoot && vis(consentRoot)) || out.headings.some((h) => /\bwants to access\b/i.test(h))) {
+    const consent = { scopes: [], unread: 0 };
+    document.querySelectorAll('input[type=checkbox][name^="optedScopes."]').forEach((e) => {
+      consent.scopes.push({ name: e.name.slice('optedScopes.'.length) });
+    });
+    document.querySelectorAll('.scope-item, [data-se="scope-item"]').forEach((e) => {
+      if (e.querySelector('input[type=checkbox][name^="optedScopes."]')) return;
+      const el = e.querySelector('[title]') || e;
+      const name = (el.getAttribute('title') || '').trim();
+      if (/^[A-Za-z0-9_.:\/-]+$/.test(name)) consent.scopes.push({ name });
+      else consent.unread += 1;
+    });
+    out.consent = consent;
+  }
   document.querySelectorAll('iframe').forEach((f) => {
     let src = '';
     try { const u = new URL(f.src); src = u.host + u.pathname; } catch { /* about:blank */ }
@@ -316,6 +342,45 @@ function submitOf(rows) {
   return { submit: best, pending: !best && pending };
 }
 
+// The consent page's Allow button, by name only: "Allow" or "Allow Access" on
+// an <input>/<button>. "Don't Allow", "Cancel", links, toggles and anything that
+// reads like another way in are never it. Same {submit, pending} as submitOf().
+const ALLOW_TEXT = /^allow( access)?$/i;
+function allowOf(rows) {
+  let best = null;
+  let pending = false;
+  for (const b of rows || []) {
+    if (b.tag === 'a' || /^(checkbox|switch|link|tab|radio|menuitem)$/i.test(b.role || '')) continue;
+    if (!ALLOW_TEXT.test(String(b.text || '').trim()) || b.dataType === 'cancel') continue;
+    if (NOT_SUBMIT.test(b.dataSe || '') || /social|idp-discovery|\bidp\b/i.test(`${b.cls || ''} ${b.dataSe || ''}`)) continue;
+    if (b.disabled) { pending = true; continue; }
+    if (!best || (b.dataType === 'save' && best.dataType !== 'save')) best = b;
+  }
+  return { submit: best, pending: !best && pending };
+}
+
+// The consent step. Allow is pressed only when every scope the page shows is in
+// st.allowedScopes; the checkboxes are left as the page set them.
+function consentStep(scr, st, press) {
+  const step = 'consent';
+  const names = (scr.consent.scopes || []).map((x) => String(x.name));
+  const list = names.map(maskText).join(', ');
+  if (st.consentSent) return { step, do: 'stop', reason: 'the consent page came back after Allow Access was pressed' };
+  if (!names.length || scr.consent.unread) {
+    return { step, do: 'stop', reason: `could not read every scope the consent page asks for${names.length ? ` (read: ${list}; ${scr.consent.unread} unread)` : ''}; nothing was allowed` };
+  }
+  const allowed = Array.isArray(st.allowedScopes) ? st.allowedScopes : [];
+  if (!allowed.length) return { step, do: 'stop', reason: `the consent page asks for ${list} and this sign-in has no allowed scope list; nothing was allowed` };
+  const extra = names.filter((n) => !allowed.includes(n));
+  if (extra.length) return { step, do: 'stop', reason: `the consent page asks for scopes outside the allowed list (${extra.map(maskText).join(', ')}); nothing was allowed` };
+  const { submit, pending } = allowOf(scr.submits);
+  if (!submit) {
+    return pending ? { step, do: 'wait', reason: 'the Allow button stayed disabled' }
+      : { step, do: 'stop', reason: 'no Allow button on the consent page; nothing was pressed' };
+  }
+  return { step, do: 'fill', fields: [], consent: true, scopes: names, ...press(submit) };
+}
+
 // What to do on this screen. Pure: `st` says what was already done and what
 // this sign-in holds (never the values). Returns {step, do: 'fill'|'pick'|'wait'|'stop', ...}.
 function classifyScreen(scr, st) {
@@ -331,6 +396,7 @@ function classifyScreen(scr, st) {
   // Playwright will not click an aria-disabled element, and SkySlope's skin keeps
   // aria-disabled="true" on the natively enabled submit until the field has input.
   const press = (s) => ({ submit: s.act, force: !!s.ariaDisabled });
+  if (scr.consent) return consentStep(scr, st, press);
   const heading = (scr.headings || []).join(' / ');
   const pw = inputs.find((i) => i.type === 'password');
   const code = inputs.find((i) => i.type !== 'password' && (i.autocomplete === 'one-time-code'
@@ -380,7 +446,7 @@ function classifyScreen(scr, st) {
 
 function screenSig(scr) {
   return JSON.stringify([scr.host, scr.path, scr.headings, (scr.inputs || []).map((i) => [i.type, i.name]),
-    (scr.options || []).map((o) => o.name), scr.errors]);
+    (scr.options || []).map((o) => o.name), scr.errors, scr.consent ? scr.consent.scopes.map((x) => x.name) : null]);
 }
 
 // Walk the widget until the browser leaves the identity provider. Returns
@@ -388,7 +454,8 @@ function screenSig(scr) {
 async function driveWidget(page, isIdp, creds, plan, opts) {
   const now = opts.now || Date.now;
   const st = { hasLogin: !!creds.login, hasPassword: !!creds.password, hasTotp: !!creds.totp,
-    identifierSent: 0, passwordSent: false, totpTries: 0, picked: [], last: null };
+    identifierSent: 0, passwordSent: false, totpTries: 0, picked: [], last: null,
+    allowedScopes: Array.isArray(opts.allowedScopes) ? opts.allowedScopes : null, consentSent: false };
   const where = (scr) => `${scr.host}${scr.path}`;
   const start = now();
   let acted = null;
@@ -455,6 +522,7 @@ async function driveWidget(page, isIdp, creds, plan, opts) {
         if (f.what === 'password') st.passwordSent = true;
         if (f.what === 'totp') st.totpTries += 1;
       }
+      if (d.consent) st.consentSent = true;
     }
     st.last = d.step;
     acted = { step: d.step, sig, at: now() };
@@ -775,7 +843,7 @@ async function execute(plan, deps) {
 }
 
 module.exports = { checkRequest, routeDecision, assetPrefixProblem, execute, totp, BLANK, flowFromSpec, flowFromDocsHtml, flowFromLocal, flowProblem,
-  classifyScreen, submitOf, idxChallenge, screenOf, driveWidget, playwrightPath };
+  classifyScreen, submitOf, allowOf, idxChallenge, screenOf, driveWidget, playwrightPath };
 
 if (require.main === module) {
   (async () => {

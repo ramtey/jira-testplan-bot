@@ -1,0 +1,297 @@
+{
+ "_about": "Sanitized Okta consent page snapshots (no logins, tokens or server ids) for classifyScreen()'s consent step. consent_live is the MCP authorization server's granular consent page as read on 2026-12-30 (cred-a and cred-b showed the same page); the rest are built from it. 'screen' is what screenOf() read from 'html' in headless Chromium; tests/test_api_check_n39.py re-reads it when Playwright is available (UAT_PLAYWRIGHT). Allowed list used by the tests: openid digisign.envelopes.read digisign.envelopes digisign.envelopes.send.",
+ "cases": {
+  "consent_live": {
+   "about": "Live MCP authorization server granular consent page, 2026-12-30 (main frame; server id removed, identifier replaced). Every scope is allowed: press Allow Access.",
+   "expect": {
+    "do": "fill",
+    "submit": "Allow Access",
+    "scopes": [
+     "digisign.envelopes",
+     "digisign.envelopes.read",
+     "digisign.envelopes.send"
+    ]
+   },
+   "html": "<div class=\"siw-main-view granular-consent\"><div class=\"siw-main-header\"><div class=\"consent-title detail-row\"><img class=\"client-logo default-logo\" src=\"/img/logos/default.png\" alt=\"Logo for the app\" aria-hidden=\"\"><h1><span class=\"title-text\"><b class=\"no-translate\">/mcp/inspector</b> <p>wants to access</p></span></h1></div></div><div class=\"siw-main-body\"><form method=\"POST\" action=\"/oauth2/v1/authorize\" data-se=\"o-form\" slot=\"content\" id=\"form83\" class=\"ion-form o-form o-form-edit-mode\"><div data-se=\"o-form-content\" class=\"o-form-content o-form-theme clearfix\"><div class=\"o-form-info-container skyslope-description-text\"></div><div class=\"o-form-error-container\" data-se=\"o-form-error-container\" role=\"alert\"></div><div class=\"identifier-container\"><span class=\"identifier no-translate\" data-se=\"identifier\" title=\"qa-user\">qa-user</span></div><div class=\"consent-description\">This will allow /mcp/inspector to:</div><div class=\"o-form-fieldset-container\" data-se=\"o-form-fieldset-container\"><div data-se=\"o-form-fieldset-optedScopes.digisign.envelopes\" class=\"o-form-fieldset o-form-label-top\"><div data-se=\"o-form-input-container\" class=\"o-form-input\"><span data-se=\"o-form-input-optedScopes.digisign.envelopes\" class=\"o-form-input-name-optedScopes.digisign.envelopes\"><div class=\"custom-checkbox\"><input type=\"checkbox\" name=\"optedScopes.digisign.envelopes\" id=\"input93\" class=\"checkedFocus\"><label for=\"input93\" data-se-for-name=\"optedScopes.digisign.envelopes\" class=\"checked focus hover\"><b class=\"no-translate\">Create and edit your DigiSign drafts</b><p class=\"no-translate\">Lets an AI app create DigiSign drafts (including from templates), attach PDFs and edit signers, order, subject, message and reminders through the SkySlope MCP. Removed signers lose their fields. Edits may trigger webhooks. Nothing is sent.</p></label></div></span></div></div><div data-se=\"o-form-fieldset-optedScopes.digisign.envelopes.read\" class=\"o-form-fieldset o-form-label-top\"><div data-se=\"o-form-input-container\" class=\"o-form-input\"><span data-se=\"o-form-input-optedScopes.digisign.envelopes.read\" class=\"o-form-input-name-optedScopes.digisign.envelopes.read\"><div class=\"custom-checkbox\"><input type=\"checkbox\" name=\"optedScopes.digisign.envelopes.read\" id=\"input100\"><label for=\"input100\" data-se-for-name=\"optedScopes.digisign.envelopes.read\" class=\"checked\"><b class=\"no-translate\">Read your DigiSign envelopes and templates</b><p class=\"no-translate\">Lets an AI app read your DigiSign envelopes, recipients, fields, activity and the templates you created, and view PDFs privately, through the SkySlope MCP. Downloads may appear in envelope history and trigger webhooks.</p></label></div></span></div></div><div data-se=\"o-form-fieldset-optedScopes.digisign.envelopes.send\" class=\"o-form-fieldset o-form-label-top\"><div data-se=\"o-form-input-container\" class=\"o-form-input\"><span data-se=\"o-form-input-optedScopes.digisign.envelopes.send\" class=\"o-form-input-name-optedScopes.digisign.envelopes.send\"><div class=\"custom-checkbox\"><input type=\"checkbox\" name=\"optedScopes.digisign.envelopes.send\" id=\"input107\"><label for=\"input107\" data-se-for-name=\"optedScopes.digisign.envelopes.send\" class=\"checked\"><b class=\"no-translate\">Send and cancel your DigiSign envelopes</b><p class=\"no-translate\">Lets an AI app send your DigiSign envelopes and cancel sent envelopes through the SkySlope MCP, each only after you confirm it in a card. Sending and canceling email the people on the envelope.</p></label></div></span></div></div></div></div><div class=\"o-form-button-bar\"><input class=\"button button-clear\" type=\"button\" value=\"Cancel\" data-type=\"cancel\"><input class=\"button button-primary\" type=\"submit\" value=\"Allow Access\" data-type=\"save\"></div></form></div><div class=\"siw-main-footer\"><div class=\"consent-footer\"></div></div></div>",
+   "screen": {
+    "inputs": [],
+    "submits": [
+     {
+      "text": "Cancel",
+      "tag": "input",
+      "type": "button",
+      "dataType": "cancel",
+      "dataSe": "",
+      "cls": "button button-clear",
+      "role": "",
+      "inForm": true,
+      "disabled": false,
+      "ariaDisabled": false,
+      "act": "t0"
+     },
+     {
+      "text": "Allow Access",
+      "tag": "input",
+      "type": "submit",
+      "dataType": "save",
+      "dataSe": "",
+      "cls": "button button-primary",
+      "role": "",
+      "inForm": true,
+      "disabled": false,
+      "ariaDisabled": false,
+      "act": "t1"
+     }
+    ],
+    "options": [],
+    "headings": [
+     "/mcp/inspector wants to access"
+    ],
+    "errors": [],
+    "consent": {
+     "scopes": [
+      {
+       "name": "digisign.envelopes"
+      },
+      {
+       "name": "digisign.envelopes.read"
+      },
+      {
+       "name": "digisign.envelopes.send"
+      }
+     ],
+     "unread": 0
+    }
+   }
+  },
+  "consent_extra_scope": {
+   "about": "The live page plus a scope outside the allowed list: stop, press nothing.",
+   "expect": {
+    "do": "stop",
+    "submit": null,
+    "reason_has": "outside the allowed list (digisign.admin)"
+   },
+   "html": "<div class=\"siw-main-view granular-consent\"><div class=\"siw-main-header\"><div class=\"consent-title detail-row\"><img class=\"client-logo default-logo\" src=\"/img/logos/default.png\" alt=\"Logo for the app\" aria-hidden=\"\"><h1><span class=\"title-text\"><b class=\"no-translate\">/mcp/inspector</b> <p>wants to access</p></span></h1></div></div><div class=\"siw-main-body\"><form method=\"POST\" action=\"/oauth2/v1/authorize\" data-se=\"o-form\" slot=\"content\" id=\"form83\" class=\"ion-form o-form o-form-edit-mode\"><div data-se=\"o-form-content\" class=\"o-form-content o-form-theme clearfix\"><div class=\"o-form-info-container skyslope-description-text\"></div><div class=\"o-form-error-container\" data-se=\"o-form-error-container\" role=\"alert\"></div><div class=\"identifier-container\"><span class=\"identifier no-translate\" data-se=\"identifier\" title=\"qa-user\">qa-user</span></div><div class=\"consent-description\">This will allow /mcp/inspector to:</div><div class=\"o-form-fieldset-container\" data-se=\"o-form-fieldset-container\"><div data-se=\"o-form-fieldset-optedScopes.digisign.envelopes\" class=\"o-form-fieldset o-form-label-top\"><div data-se=\"o-form-input-container\" class=\"o-form-input\"><span data-se=\"o-form-input-optedScopes.digisign.envelopes\" class=\"o-form-input-name-optedScopes.digisign.envelopes\"><div class=\"custom-checkbox\"><input type=\"checkbox\" name=\"optedScopes.digisign.envelopes\" id=\"input93\" class=\"checkedFocus\"><label for=\"input93\" data-se-for-name=\"optedScopes.digisign.envelopes\" class=\"checked focus hover\"><b class=\"no-translate\">Create and edit your DigiSign drafts</b><p class=\"no-translate\">Lets an AI app create DigiSign drafts (including from templates), attach PDFs and edit signers, order, subject, message and reminders through the SkySlope MCP. Removed signers lose their fields. Edits may trigger webhooks. Nothing is sent.</p></label></div></span></div></div><div data-se=\"o-form-fieldset-optedScopes.digisign.envelopes.read\" class=\"o-form-fieldset o-form-label-top\"><div data-se=\"o-form-input-container\" class=\"o-form-input\"><span data-se=\"o-form-input-optedScopes.digisign.envelopes.read\" class=\"o-form-input-name-optedScopes.digisign.envelopes.read\"><div class=\"custom-checkbox\"><input type=\"checkbox\" name=\"optedScopes.digisign.envelopes.read\" id=\"input100\"><label for=\"input100\" data-se-for-name=\"optedScopes.digisign.envelopes.read\" class=\"checked\"><b class=\"no-translate\">Read your DigiSign envelopes and templates</b><p class=\"no-translate\">Lets an AI app read your DigiSign envelopes, recipients, fields, activity and the templates you created, and view PDFs privately, through the SkySlope MCP. Downloads may appear in envelope history and trigger webhooks.</p></label></div></span></div></div><div data-se=\"o-form-fieldset-optedScopes.digisign.envelopes.send\" class=\"o-form-fieldset o-form-label-top\"><div data-se=\"o-form-input-container\" class=\"o-form-input\"><span data-se=\"o-form-input-optedScopes.digisign.envelopes.send\" class=\"o-form-input-name-optedScopes.digisign.envelopes.send\"><div class=\"custom-checkbox\"><input type=\"checkbox\" name=\"optedScopes.digisign.envelopes.send\" id=\"input107\"><label for=\"input107\" data-se-for-name=\"optedScopes.digisign.envelopes.send\" class=\"checked\"><b class=\"no-translate\">Send and cancel your DigiSign envelopes</b><p class=\"no-translate\">Lets an AI app send your DigiSign envelopes and cancel sent envelopes through the SkySlope MCP, each only after you confirm it in a card. Sending and canceling email the people on the envelope.</p></label></div></span></div></div><div data-se=\"o-form-fieldset-optedScopes.digisign.admin\" class=\"o-form-fieldset o-form-label-top\"><div data-se=\"o-form-input-container\" class=\"o-form-input\"><span data-se=\"o-form-input-optedScopes.digisign.admin\" class=\"o-form-input-name-optedScopes.digisign.admin\"><div class=\"custom-checkbox\"><input type=\"checkbox\" name=\"optedScopes.digisign.admin\" id=\"input114\"><label for=\"input114\" data-se-for-name=\"optedScopes.digisign.admin\" class=\"checked\"><b class=\"no-translate\">Manage your DigiSign account</b><p class=\"no-translate\">Built for this test: a scope outside the allowed list.</p></label></div></span></div></div></div></div><div class=\"o-form-button-bar\"><input class=\"button button-clear\" type=\"button\" value=\"Cancel\" data-type=\"cancel\"><input class=\"button button-primary\" type=\"submit\" value=\"Allow Access\" data-type=\"save\"></div></form></div><div class=\"siw-main-footer\"><div class=\"consent-footer\"></div></div></div>",
+   "screen": {
+    "inputs": [],
+    "submits": [
+     {
+      "text": "Cancel",
+      "tag": "input",
+      "type": "button",
+      "dataType": "cancel",
+      "dataSe": "",
+      "cls": "button button-clear",
+      "role": "",
+      "inForm": true,
+      "disabled": false,
+      "ariaDisabled": false,
+      "act": "t0"
+     },
+     {
+      "text": "Allow Access",
+      "tag": "input",
+      "type": "submit",
+      "dataType": "save",
+      "dataSe": "",
+      "cls": "button button-primary",
+      "role": "",
+      "inForm": true,
+      "disabled": false,
+      "ariaDisabled": false,
+      "act": "t1"
+     }
+    ],
+    "options": [],
+    "headings": [
+     "/mcp/inspector wants to access"
+    ],
+    "errors": [],
+    "consent": {
+     "scopes": [
+      {
+       "name": "digisign.envelopes"
+      },
+      {
+       "name": "digisign.envelopes.read"
+      },
+      {
+       "name": "digisign.envelopes.send"
+      },
+      {
+       "name": "digisign.admin"
+      }
+     ],
+     "unread": 0
+    }
+   }
+  },
+  "consent_no_allow": {
+   "about": "The live page with only Cancel and a save-typed \"Don't Allow\": stop, press nothing.",
+   "expect": {
+    "do": "stop",
+    "submit": null,
+    "reason_has": "no Allow button"
+   },
+   "html": "<div class=\"siw-main-view granular-consent\"><div class=\"siw-main-header\"><div class=\"consent-title detail-row\"><img class=\"client-logo default-logo\" src=\"/img/logos/default.png\" alt=\"Logo for the app\" aria-hidden=\"\"><h1><span class=\"title-text\"><b class=\"no-translate\">/mcp/inspector</b> <p>wants to access</p></span></h1></div></div><div class=\"siw-main-body\"><form method=\"POST\" action=\"/oauth2/v1/authorize\" data-se=\"o-form\" slot=\"content\" id=\"form83\" class=\"ion-form o-form o-form-edit-mode\"><div data-se=\"o-form-content\" class=\"o-form-content o-form-theme clearfix\"><div class=\"o-form-info-container skyslope-description-text\"></div><div class=\"o-form-error-container\" data-se=\"o-form-error-container\" role=\"alert\"></div><div class=\"identifier-container\"><span class=\"identifier no-translate\" data-se=\"identifier\" title=\"qa-user\">qa-user</span></div><div class=\"consent-description\">This will allow /mcp/inspector to:</div><div class=\"o-form-fieldset-container\" data-se=\"o-form-fieldset-container\"><div data-se=\"o-form-fieldset-optedScopes.digisign.envelopes\" class=\"o-form-fieldset o-form-label-top\"><div data-se=\"o-form-input-container\" class=\"o-form-input\"><span data-se=\"o-form-input-optedScopes.digisign.envelopes\" class=\"o-form-input-name-optedScopes.digisign.envelopes\"><div class=\"custom-checkbox\"><input type=\"checkbox\" name=\"optedScopes.digisign.envelopes\" id=\"input93\" class=\"checkedFocus\"><label for=\"input93\" data-se-for-name=\"optedScopes.digisign.envelopes\" class=\"checked focus hover\"><b class=\"no-translate\">Create and edit your DigiSign drafts</b><p class=\"no-translate\">Lets an AI app create DigiSign drafts (including from templates), attach PDFs and edit signers, order, subject, message and reminders through the SkySlope MCP. Removed signers lose their fields. Edits may trigger webhooks. Nothing is sent.</p></label></div></span></div></div><div data-se=\"o-form-fieldset-optedScopes.digisign.envelopes.read\" class=\"o-form-fieldset o-form-label-top\"><div data-se=\"o-form-input-container\" class=\"o-form-input\"><span data-se=\"o-form-input-optedScopes.digisign.envelopes.read\" class=\"o-form-input-name-optedScopes.digisign.envelopes.read\"><div class=\"custom-checkbox\"><input type=\"checkbox\" name=\"optedScopes.digisign.envelopes.read\" id=\"input100\"><label for=\"input100\" data-se-for-name=\"optedScopes.digisign.envelopes.read\" class=\"checked\"><b class=\"no-translate\">Read your DigiSign envelopes and templates</b><p class=\"no-translate\">Lets an AI app read your DigiSign envelopes, recipients, fields, activity and the templates you created, and view PDFs privately, through the SkySlope MCP. Downloads may appear in envelope history and trigger webhooks.</p></label></div></span></div></div><div data-se=\"o-form-fieldset-optedScopes.digisign.envelopes.send\" class=\"o-form-fieldset o-form-label-top\"><div data-se=\"o-form-input-container\" class=\"o-form-input\"><span data-se=\"o-form-input-optedScopes.digisign.envelopes.send\" class=\"o-form-input-name-optedScopes.digisign.envelopes.send\"><div class=\"custom-checkbox\"><input type=\"checkbox\" name=\"optedScopes.digisign.envelopes.send\" id=\"input107\"><label for=\"input107\" data-se-for-name=\"optedScopes.digisign.envelopes.send\" class=\"checked\"><b class=\"no-translate\">Send and cancel your DigiSign envelopes</b><p class=\"no-translate\">Lets an AI app send your DigiSign envelopes and cancel sent envelopes through the SkySlope MCP, each only after you confirm it in a card. Sending and canceling email the people on the envelope.</p></label></div></span></div></div></div></div><div class=\"o-form-button-bar\"><input class=\"button button-clear\" type=\"button\" value=\"Cancel\" data-type=\"cancel\"><input class=\"button button-primary\" type=\"submit\" value=\"Don't Allow\" data-type=\"save\"></div></form></div><div class=\"siw-main-footer\"><div class=\"consent-footer\"></div></div></div>",
+   "screen": {
+    "inputs": [],
+    "submits": [
+     {
+      "text": "Cancel",
+      "tag": "input",
+      "type": "button",
+      "dataType": "cancel",
+      "dataSe": "",
+      "cls": "button button-clear",
+      "role": "",
+      "inForm": true,
+      "disabled": false,
+      "ariaDisabled": false,
+      "act": "t0"
+     },
+     {
+      "text": "Don't Allow",
+      "tag": "input",
+      "type": "submit",
+      "dataType": "save",
+      "dataSe": "",
+      "cls": "button button-primary",
+      "role": "",
+      "inForm": true,
+      "disabled": false,
+      "ariaDisabled": false,
+      "act": "t1"
+     }
+    ],
+    "options": [],
+    "headings": [
+     "/mcp/inspector wants to access"
+    ],
+    "errors": [],
+    "consent": {
+     "scopes": [
+      {
+       "name": "digisign.envelopes"
+      },
+      {
+       "name": "digisign.envelopes.read"
+      },
+      {
+       "name": "digisign.envelopes.send"
+      }
+     ],
+     "unread": 0
+    }
+   }
+  },
+  "consent_allow_loading": {
+   "about": "The live page with Allow Access still disabled: wait.",
+   "expect": {
+    "do": "wait",
+    "submit": null,
+    "reason_has": "stayed disabled"
+   },
+   "html": "<div class=\"siw-main-view granular-consent\"><div class=\"siw-main-header\"><div class=\"consent-title detail-row\"><img class=\"client-logo default-logo\" src=\"/img/logos/default.png\" alt=\"Logo for the app\" aria-hidden=\"\"><h1><span class=\"title-text\"><b class=\"no-translate\">/mcp/inspector</b> <p>wants to access</p></span></h1></div></div><div class=\"siw-main-body\"><form method=\"POST\" action=\"/oauth2/v1/authorize\" data-se=\"o-form\" slot=\"content\" id=\"form83\" class=\"ion-form o-form o-form-edit-mode\"><div data-se=\"o-form-content\" class=\"o-form-content o-form-theme clearfix\"><div class=\"o-form-info-container skyslope-description-text\"></div><div class=\"o-form-error-container\" data-se=\"o-form-error-container\" role=\"alert\"></div><div class=\"identifier-container\"><span class=\"identifier no-translate\" data-se=\"identifier\" title=\"qa-user\">qa-user</span></div><div class=\"consent-description\">This will allow /mcp/inspector to:</div><div class=\"o-form-fieldset-container\" data-se=\"o-form-fieldset-container\"><div data-se=\"o-form-fieldset-optedScopes.digisign.envelopes\" class=\"o-form-fieldset o-form-label-top\"><div data-se=\"o-form-input-container\" class=\"o-form-input\"><span data-se=\"o-form-input-optedScopes.digisign.envelopes\" class=\"o-form-input-name-optedScopes.digisign.envelopes\"><div class=\"custom-checkbox\"><input type=\"checkbox\" name=\"optedScopes.digisign.envelopes\" id=\"input93\" class=\"checkedFocus\"><label for=\"input93\" data-se-for-name=\"optedScopes.digisign.envelopes\" class=\"checked focus hover\"><b class=\"no-translate\">Create and edit your DigiSign drafts</b><p class=\"no-translate\">Lets an AI app create DigiSign drafts (including from templates), attach PDFs and edit signers, order, subject, message and reminders through the SkySlope MCP. Removed signers lose their fields. Edits may trigger webhooks. Nothing is sent.</p></label></div></span></div></div><div data-se=\"o-form-fieldset-optedScopes.digisign.envelopes.read\" class=\"o-form-fieldset o-form-label-top\"><div data-se=\"o-form-input-container\" class=\"o-form-input\"><span data-se=\"o-form-input-optedScopes.digisign.envelopes.read\" class=\"o-form-input-name-optedScopes.digisign.envelopes.read\"><div class=\"custom-checkbox\"><input type=\"checkbox\" name=\"optedScopes.digisign.envelopes.read\" id=\"input100\"><label for=\"input100\" data-se-for-name=\"optedScopes.digisign.envelopes.read\" class=\"checked\"><b class=\"no-translate\">Read your DigiSign envelopes and templates</b><p class=\"no-translate\">Lets an AI app read your DigiSign envelopes, recipients, fields, activity and the templates you created, and view PDFs privately, through the SkySlope MCP. Downloads may appear in envelope history and trigger webhooks.</p></label></div></span></div></div><div data-se=\"o-form-fieldset-optedScopes.digisign.envelopes.send\" class=\"o-form-fieldset o-form-label-top\"><div data-se=\"o-form-input-container\" class=\"o-form-input\"><span data-se=\"o-form-input-optedScopes.digisign.envelopes.send\" class=\"o-form-input-name-optedScopes.digisign.envelopes.send\"><div class=\"custom-checkbox\"><input type=\"checkbox\" name=\"optedScopes.digisign.envelopes.send\" id=\"input107\"><label for=\"input107\" data-se-for-name=\"optedScopes.digisign.envelopes.send\" class=\"checked\"><b class=\"no-translate\">Send and cancel your DigiSign envelopes</b><p class=\"no-translate\">Lets an AI app send your DigiSign envelopes and cancel sent envelopes through the SkySlope MCP, each only after you confirm it in a card. Sending and canceling email the people on the envelope.</p></label></div></span></div></div></div></div><div class=\"o-form-button-bar\"><input class=\"button button-clear\" type=\"button\" value=\"Cancel\" data-type=\"cancel\"><input class=\"button button-primary\" type=\"submit\" value=\"Allow Access\" data-type=\"save\" disabled></div></form></div><div class=\"siw-main-footer\"><div class=\"consent-footer\"></div></div></div>",
+   "screen": {
+    "inputs": [],
+    "submits": [
+     {
+      "text": "Cancel",
+      "tag": "input",
+      "type": "button",
+      "dataType": "cancel",
+      "dataSe": "",
+      "cls": "button button-clear",
+      "role": "",
+      "inForm": true,
+      "disabled": false,
+      "ariaDisabled": false,
+      "act": "t0"
+     },
+     {
+      "text": "Allow Access",
+      "tag": "input",
+      "type": "submit",
+      "dataType": "save",
+      "dataSe": "",
+      "cls": "button button-primary",
+      "role": "",
+      "inForm": true,
+      "disabled": true,
+      "ariaDisabled": false,
+      "act": "t1"
+     }
+    ],
+    "options": [],
+    "headings": [
+     "/mcp/inspector wants to access"
+    ],
+    "errors": [],
+    "consent": {
+     "scopes": [
+      {
+       "name": "digisign.envelopes"
+      },
+      {
+       "name": "digisign.envelopes.read"
+      },
+      {
+       "name": "digisign.envelopes.send"
+      }
+     ],
+     "unread": 0
+    }
+   }
+  },
+  "consent_classic_unreadable": {
+   "about": "Built: the classic consent list with a scope row that carries no identifier: stop, never allow blind.",
+   "expect": {
+    "do": "stop",
+    "submit": null,
+    "reason_has": "could not read every scope"
+   },
+   "html": "<div class=\"siw-main-view consent-required\"><div class=\"siw-main-header\"><div class=\"consent-title detail-row\"><h1><span class=\"title-text\"><b class=\"no-translate\">/mcp/inspector</b> <p>wants to access</p></span></h1></div></div><div class=\"siw-main-body\"><form method=\"POST\" action=\"/oauth2/v1/authorize\" data-se=\"o-form\" class=\"ion-form o-form o-form-edit-mode\"><div data-se=\"o-form-content\" class=\"o-form-content o-form-theme clearfix\"><ul class=\"scope-list\"><li class=\"scope-item\"><div class=\"scope-item-text\"><p>Read your DigiSign envelopes and templates</p></div></li></ul></div><div class=\"o-form-button-bar\"><input class=\"button button-clear\" type=\"button\" value=\"Don't Allow\" data-type=\"cancel\"><input class=\"button button-primary\" type=\"submit\" value=\"Allow Access\" data-type=\"save\"></div></form></div></div>",
+   "screen": {
+    "inputs": [],
+    "submits": [
+     {
+      "text": "Don't Allow",
+      "tag": "input",
+      "type": "button",
+      "dataType": "cancel",
+      "dataSe": "",
+      "cls": "button button-clear",
+      "role": "",
+      "inForm": true,
+      "disabled": false,
+      "ariaDisabled": false,
+      "act": "t0"
+     },
+     {
+      "text": "Allow Access",
+      "tag": "input",
+      "type": "submit",
+      "dataType": "save",
+      "dataSe": "",
+      "cls": "button button-primary",
+      "role": "",
+      "inForm": true,
+      "disabled": false,
+      "ariaDisabled": false,
+      "act": "t1"
+     }
+    ],
+    "options": [],
+    "headings": [
+     "/mcp/inspector wants to access"
+    ],
+    "errors": [],
+    "consent": {
+     "scopes": [],
+     "unread": 1
+    }
+   }
+  }
+ }
+}

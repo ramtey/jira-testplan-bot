@@ -198,3 +198,105 @@ def test_shellcheck_clean():
         pytest.skip("shellcheck not installed")
     r = subprocess.run(["shellcheck", "-x", "-P", "SCRIPTDIR", str(MINT)], capture_output=True, text=True)
     assert r.returncode == 0, r.stdout
+
+
+# --- mint-mcp-token.cjs in a real headless browser against a local stand-in IdP --------------------------
+# The live consent page (tests/fixtures/okta_consent_pages.json) served from 127.0.0.1;
+# "Allow Access" POSTs back, the IdP answers 302 -> /login/token/redirect -> 302 -> the
+# redirect URI, which is how the integ IdP returned the code on 2026-12-30. A Playwright
+# route never sees that last hop, so this pins that the code is still caught.
+
+def _playwright():
+    pw = os.environ.get("UAT_PLAYWRIGHT")
+    return pw if pw and Path(pw).exists() and shutil.which("node") else None
+
+
+def _stand_in_idp(consent_html):
+    import base64
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qs, urlparse
+
+    seen = {"state": None, "allow_posts": 0, "token_posts": 0, "token_form": None}
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _send(self, code, body=b"", ctype="text/html", headers=()):
+            self.send_response(code)
+            self.send_header("content-type", ctype)
+            for k, v in headers:
+                self.send_header(k, v)
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            u = urlparse(self.path)
+            if u.path == "/oauth2/v1/authorize":
+                seen["state"] = parse_qs(u.query)["state"][0]
+                return self._send(200, f"<!doctype html><title>Sign In</title><body>{consent_html}</body>".encode())
+            if u.path == "/login/token/redirect":
+                return self._send(302, headers=[("location", f"{seen['redirect']}?code=c0de&state={seen['state']}")])
+            return self._send(404)
+
+        def do_POST(self):
+            n = int(self.headers.get("content-length") or 0)
+            form = parse_qs(self.rfile.read(n).decode())
+            if self.path.startswith("/oauth2/v1/authorize"):
+                seen["allow_posts"] += 1
+                return self._send(302, headers=[("location", "/login/token/redirect")])
+            if self.path == "/oauth2/v1/token":
+                seen["token_posts"] += 1
+                seen["token_form"] = {k: v[0] for k, v in form.items()}
+                claims = base64.urlsafe_b64encode(json.dumps({"aud": "mcp", "exp": 9999999999,
+                                                              "scp": ["a", "b", "c", "d"]}).encode()).decode().rstrip("=")
+                body = json.dumps({"access_token": f"h.{claims}.s"}).encode() if seen["token_form"].get("code") == "c0de" else b"{}"
+                return self._send(200, body, "application/json")
+            return self._send(404)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, seen
+
+
+@pytest.mark.skipif(_playwright() is None, reason="needs node and a Playwright install in UAT_PLAYWRIGHT")
+@pytest.mark.parametrize("scopes, want_rc", [
+    ("digisign.envelopes.read digisign.envelopes digisign.envelopes.send", 0),
+    ("digisign.envelopes.read digisign.envelopes", 5),
+])
+def test_cjs_allows_consent_only_for_listed_scopes_and_catches_the_redirected_code(tmp_path, scopes, want_rc):
+    import socket
+
+    cases = json.loads((ROOT / "tests/fixtures/okta_consent_pages.json").read_text())["cases"]
+    srv, seen = _stand_in_idp(cases["consent_live"]["html"])
+    with socket.socket() as s:          # a closed port: the callback must never need a listener
+        s.bind(("127.0.0.1", 0))
+        closed = s.getsockname()[1]
+    seen["redirect"] = f"http://localhost:{closed}/cb"
+    creds = tmp_path / "creds"
+    creds.mkdir(mode=0o700)
+    for k, v in {"login": "qa-login-VAL", "password": "pw-VAL", "totp": "JBSWY3DPEHPK3PXP"}.items():
+        (creds / k).write_text(v)
+        (creds / k).chmod(0o600)
+    out = tmp_path / "tok"
+    env = dict(os.environ, QA_RUNNER_MCP_AUTH_SERVER=f"http://127.0.0.1:{srv.server_port}/oauth2",
+               QA_RUNNER_MCP_CLIENT_ID="client", QA_RUNNER_MCP_REDIRECT_URI=seen["redirect"],
+               QA_RUNNER_MCP_RESOURCE="https://mcp.example.test/mcp", QA_RUNNER_MCP_SCOPES=scopes)
+    try:
+        r = subprocess.run(["node", str(ROOT / "agents/qa-runner/scripts/mint-mcp-token.cjs"), str(creds), str(out)],
+                           capture_output=True, text=True, timeout=120, env=env)
+    finally:
+        srv.shutdown()
+    res = json.loads(r.stdout.strip().splitlines()[-1])
+    assert r.returncode == want_rc, res
+    assert not list(creds.iterdir())
+    if want_rc == 0:
+        assert seen["allow_posts"] == 1 and seen["token_posts"] == 1
+        assert seen["token_form"]["code_verifier"] and seen["token_form"]["code"] == "c0de"
+        assert res == {"ok": True, "aud": "mcp", "exp_in": res["exp_in"], "scopes": 4}
+        assert stat.S_IMODE(out.stat().st_mode) == 0o600
+    else:
+        assert seen["allow_posts"] == 0 and seen["token_posts"] == 0 and not out.exists()
+        assert "outside the allowed list (digisign.envelopes.send)" in res["reason"]

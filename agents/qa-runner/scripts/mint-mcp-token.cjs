@@ -8,7 +8,9 @@
 // authorization server with authorization code + PKCE (a public client, no
 // secret), in headless Chromium, through api-check.cjs's widget driver
 // (password and authenticator app only: email/SMS/push are never chosen, and
-// any authenticator call the driver did not choose is blocked). The callback
+// any authenticator call the driver did not choose is blocked). On Okta's
+// consent page it presses "Allow Access" only when every scope shown is one
+// this script requested ("openid" + QA_RUNNER_MCP_SCOPES), else it stops. The callback
 // is answered inside the browser, so no local port is opened. The access
 // token goes to <out file> (mode 600, created new) and is never printed.
 //
@@ -86,15 +88,23 @@ function readCreds(dir) {
   const blocked = [];
   try {
     const ctx = await browser.newContext({ acceptDownloads: false, serviceWorkers: 'block' });
+    // The IdP reaches the redirect URI through a 302 (/login/token/redirect), and a
+    // Playwright route never sees a redirect hop, so the code is read from the
+    // request event too (it fires for every hop). Live 2026-12-30: without this the
+    // callback went to the network and the sign-in ended "no authorization code".
+    const takeCallback = (url) => {
+      if (code || callbackError || !url.startsWith(cfg.redirect)) return;
+      const u = new URL(url);
+      if (u.searchParams.get('state') !== state) return;
+      code = u.searchParams.get('code');
+      callbackError = u.searchParams.get('error');
+    };
+    ctx.on('request', (req) => { try { takeCallback(req.url()); } catch { /* not a URL */ } });
     await ctx.route(() => true, async (route) => {
       const req = route.request();
       const url = req.url();
       if (url.startsWith(cfg.redirect)) {
-        const u = new URL(url);
-        if (u.searchParams.get('state') === state) {
-          code = u.searchParams.get('code');
-          callbackError = u.searchParams.get('error');
-        }
+        takeCallback(url);
         return route.fulfill({ status: 200, contentType: 'text/html', body: '<!doctype html><title>minted</title>' });
       }
       if (idxChallenge(plan, req.method(), url)) {
@@ -110,7 +120,8 @@ function readCreds(dir) {
     await page.goto(`${cfg.as}/v1/authorize?${q}`, { waitUntil: 'domcontentloaded', timeout: 45000 });
     let stuck;
     try {
-      stuck = await driveWidget(page, (u) => hostOf(u) === idp, creds, plan, {});
+      stuck = await driveWidget(page, (u) => hostOf(u) === idp, creds, plan,
+        { allowedScopes: ['openid'].concat(cfg.scopes).filter((v, i, a) => a.indexOf(v) === i) });
     } catch (e) { stuck = String(e && e.message || e).split('\n')[0]; }
     if (!code && !callbackError) {
       for (let i = 0; i < 20 && !code && !callbackError; i++) await page.waitForTimeout(250);
