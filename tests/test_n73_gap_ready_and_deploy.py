@@ -40,7 +40,7 @@ async def test_the_alert_groups_open_cases_by_capability(db):
     msg = send.calls[0][1]
     assert ("By capability: needs-sim 1 (`c0`) · needs-vault-caps 1 (`c1`) · "
             "no-special-capability 1 (`c2`). A read-only worker can run 2.") in msg
-    assert "uat-gap <KEY> --preflight" in msg and "no needs-sim or needs-card-host" in msg
+    assert "uat-gap <KEY> --preflight" in msg and "no needs-sim, needs-card-host or manual-only" in msg
 
 
 async def test_a_run_only_a_sim_or_card_host_can_run_is_recorded_once_not_announced(db):

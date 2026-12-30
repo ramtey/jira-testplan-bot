@@ -14,8 +14,16 @@ browser and the APIs, read only from the stored plan and the run:
   non-mobile surface (``backend_http`` on a mobile repo, SK-3023) is not one.
 * ``needs-card-host``: an MCP Apps card a person works in an AI client
   (SK-3372's address picker, SK-3478's upload cards). A web or manual case
-  whose text names an AI host *and* a card, or whose step inputs cite a card
-  source file. A raw MCP client call (``backend_http``) is not one.
+  whose text names an AI host *and* a card, or (on an MCP server) whose step
+  inputs cite a card source file, even when its text never says "card". A raw
+  MCP client call (``backend_http``) is not one.
+* ``manual-only``: a person runs it. The plan marks it ``manual_only`` (and no
+  simulator or card host already says why), or a gap worker already reported
+  it Not Run ``not_automatable`` / ``permission_denied`` (SK-3371 run 292:
+  "Close with: integ Mongo read"). Not something an automated or read-only
+  worker can run, so ``uat_gap`` keeps it out of ``worker_case_ids`` and
+  ``read_only_case_ids`` and lists it as ``manual_case_ids``; a person still
+  records it through the gap results.
 * ``needs-vault-caps``: the case's own text, or a shared precondition it
   cites (``S4``), needs a Vault secret (SK-3023's restricted Places key).
 * ``needs-sentry``: the case's own text, or a shared precondition it cites,
@@ -28,8 +36,8 @@ citations (``grounded_in``, ``traced_path``, ``signal_sources``): a file named
 ``SentryLogger.swift`` in a trace is not a step that reads Sentry. A plan-wide
 risk that mentions Vault labels no case.
 
-``needs-sim`` and ``needs-card-host`` are what a read-only worker cannot do
-at all (``NOT_READ_ONLY``). The other two it can, given access, which
+``needs-sim``, ``needs-card-host`` and ``manual-only`` are what a read-only
+worker cannot do at all (``NOT_READ_ONLY``). The other two it can, given access, which
 ``uat-gap --preflight`` checks for Vault.
 """
 
@@ -42,9 +50,13 @@ NEEDS_SIM = "needs-sim"
 NEEDS_CARD_HOST = "needs-card-host"
 NEEDS_VAULT_CAPS = "needs-vault-caps"
 NEEDS_SENTRY = "needs-sentry"
-LABELS = (NEEDS_SIM, NEEDS_CARD_HOST, NEEDS_VAULT_CAPS, NEEDS_SENTRY)
-#: What a read-only gap worker (no simulator, no AI client) can never run.
-NOT_READ_ONLY = frozenset({NEEDS_SIM, NEEDS_CARD_HOST})
+MANUAL_ONLY = "manual-only"
+LABELS = (NEEDS_SIM, NEEDS_CARD_HOST, MANUAL_ONLY, NEEDS_VAULT_CAPS, NEEDS_SENTRY)
+#: What a read-only gap worker (no simulator, no AI client, no person) can never run.
+NOT_READ_ONLY = frozenset({NEEDS_SIM, NEEDS_CARD_HOST, MANUAL_ONLY})
+#: Not Run codes that, from a gap worker, mean a person has to close the case.
+GAP_WORKER_MANUAL_CODES = ("not_automatable", "permission_denied")
+GAP_WORKER_SOURCE = "gap_runner"
 #: The bucket for open cases with no label.
 NO_LABEL = "no-special-capability"
 
@@ -156,8 +168,10 @@ def _needs_card_host(case: dict, content: Any, text: str) -> str | None:
         return f"an MCP Apps card in an AI client ('{host.group(0)}' … '{card.group(0)}')"
     # A card source file counts only on an MCP server: a web app's
     # ``TransactionCard.tsx`` is an ordinary page, not a card in a host.
+    # The docstring's rule: a cited card source file is enough on its own; the
+    # word "card" in the text is not required (F2).
     mcp = _MCP_RE.search(text) or any(_MCP_RE.search(str(r)) for r in case.get("repos") or [])
-    if not (mcp and card):
+    if not mcp:
         return None
     inputs = content.get("surface_inputs") if isinstance(content, dict) else None
     sources = [str(i.get("source") or "") for i in inputs or [] if isinstance(i, dict)]
@@ -167,6 +181,16 @@ def _needs_card_host(case: dict, content: Any, text: str) -> str | None:
         m = _CARD_SOURCE_RE.search(src)
         if m:
             return f"a step works on an MCP card ({m.group(0).lstrip('/:')})"
+    return None
+
+
+def _manual_only(case: dict) -> str | None:
+    if (case.get("surface") or "") == "manual_only":
+        return "the plan marks this case manual only: a person runs it"
+    result = case.get("result") or {}
+    code = ((result.get("not_run") or {}).get("code") or "") if isinstance(result, dict) else ""
+    if result.get("source") == GAP_WORKER_SOURCE and code in GAP_WORKER_MANUAL_CODES:
+        return f"a gap worker already reported it Not Run ({code}): a person with more access closes it"
     return None
 
 
@@ -201,6 +225,11 @@ def labels_for(case: dict, *, shared: dict[str, str] | None = None) -> list[dict
     why = _needs_card_host(case, content, own)
     if why:
         out.append({"label": NEEDS_CARD_HOST, "why": why})
+    # Only when nothing above already says why a worker cannot run it: a
+    # manual_only case on an app-store repo stays needs-sim (n73).
+    why = None if out else _manual_only(case)
+    if why:
+        out.append({"label": MANUAL_ONLY, "why": why})
     for label, rx, thing in ((NEEDS_VAULT_CAPS, _VAULT_RE, "a Vault secret"),
                              (NEEDS_SENTRY, _SENTRY_RE, "a Sentry lookup")):
         if rx.search(own):

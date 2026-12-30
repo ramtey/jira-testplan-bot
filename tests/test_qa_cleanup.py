@@ -222,3 +222,78 @@ def test_cli_without_sources_says_so_and_exits_partial():
 def test_cli_apply_needs_go():
     r = CliRunner().invoke(app, ["qa-cleanup", "--apply"])
     assert r.exit_code == qc.EXIT_USAGE and "--go" in r.output
+
+
+# ------------------------------------------- F1: an unknown shape is not read -----
+# The repo's transient-failure-stated-as-fact class: an error object or an
+# answer without a known list key used to normalise to 0 records, be saved as
+# read, and make throwaway-cleanup say "read every source and found nothing".
+
+@pytest.mark.parametrize("body,needle", [
+    ({"error": "permission denied"}, "answer is an error, not a list: permission denied"),
+    ({"message": "Unauthorized"}, "answer is an error"),
+    ({"ok": True, "total": 3}, "unrecognised answer shape: no list under"),
+    ({"files": {"page": 1}}, "unrecognised answer shape"),
+    ("permission denied", "unrecognised answer shape: str"),
+    (["a", "b"], "2 entries, none with an id and a name"),
+    ({"envelopes": [{"status": "draft"}]}, "1 entry, none with an id and a name"),
+])
+def test_shape_problem_names_an_unrecognised_answer(body, needle):
+    assert needle in (qc.shape_problem(body) or "")
+
+
+@pytest.mark.parametrize("body", [{"files": []}, {"envelopes": []}, [], {"product": "ds", "kind": "draft", "records": []},
+                                  {"files": [{"fileId": 1, "name": "x"}], "error": None}])
+def test_only_a_known_list_key_or_a_list_is_an_inventory(body):
+    assert qc.shape_problem(body) is None
+
+
+def test_dump_with_an_error_object_is_not_read_and_blocks_apply(tmp_path, monkeypatch):
+    rep = _report(tmp_path, monkeypatch)
+    bad = tmp_path / "err.json"
+    bad.write_text(json.dumps({"error": "permission denied"}))
+    rep2 = qc.inventory([str(bad)] + [s["name"][5:] for s in rep["sources"]])
+    src = next(s for s in rep2["sources"] if s["name"].endswith("err.json"))
+    assert src["ok"] is False and "permission denied" in src["reason"] and src["count"] == 0
+    assert "not read" in qc.apply(rep2, rep2["go"] or "x")["refused"]
+
+
+def test_mcp_error_payload_is_not_read_never_empty(monkeypatch, tmp_path):
+    _mcp(monkeypatch, tmp_path, [{"product": "forms", "kind": "file", "tool": "forms_search_files"}])
+
+    def handler(r: httpx.Request):
+        body = json.loads(r.content)
+        if body["method"] == "initialize":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": {}})
+        if body["method"] == "notifications/initialized":
+            return httpx.Response(202)
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 2, "result": {
+            "structuredContent": {"error": "permission denied"}}})
+    recs, sources = qc.read_mcp(transport=httpx.MockTransport(handler))
+    assert recs == [] and sources[0]["ok"] is False and "permission denied" in sources[0]["reason"]
+
+
+def test_mcp_empty_known_list_is_an_empty_inventory(monkeypatch, tmp_path):
+    _mcp(monkeypatch, tmp_path, [{"product": "forms", "kind": "file", "tool": "forms_search_files"}])
+
+    def handler(r: httpx.Request):
+        body = json.loads(r.content)
+        if body["method"] == "initialize":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": {}})
+        if body["method"] == "notifications/initialized":
+            return httpx.Response(202)
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 2, "result": {"structuredContent": {"files": []}}})
+    recs, sources = qc.read_mcp(transport=httpx.MockTransport(handler))
+    assert recs == [] and sources[0]["ok"] is True and sources[0]["count"] == 0
+
+
+def test_cli_error_dump_makes_throwaway_cleanup_unknown_not_present(tmp_path, monkeypatch):
+    from src.app import qa_fixtures
+
+    bad = tmp_path / "err.json"
+    bad.write_text(json.dumps({"error": "permission denied"}))
+    r = CliRunner().invoke(app, ["qa-cleanup", "--from", str(bad)])
+    assert r.exit_code == qc.EXIT_PARTIAL, r.output
+    fx = qa_fixtures.check_cleanup()
+    assert fx.state == qa_fixtures.UNKNOWN and "not read" in fx.reason
+    assert "found nothing waiting" not in fx.reason

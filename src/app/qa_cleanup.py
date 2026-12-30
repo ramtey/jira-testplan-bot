@@ -23,8 +23,9 @@ Sources (records are ``{product, kind, id, name, created_at}``):
 A record is **eligible** only if its name matches a pattern, it has a creation
 time older than ``QA_CLEANUP_MIN_AGE_HOURS`` (no time: never eligible), and
 its id is not protected (``QA_CLEANUP_PROTECTED_IDS`` plus the registered
-fixture ids). An unreadable source is reported as not read, never as "nothing
-to clean".
+fixture ids). An unreadable source, or an answer whose shape is not recognised
+(an error object, a dict without a known list key), is reported as not read,
+never as "nothing to clean"; only a known list key holding ``[]`` is empty.
 
 ``--apply --go <token>`` deletes the eligible records whose kind has a
 ``QA_CLEANUP_DELETE_ROUTES`` entry (HTTP DELETE, integ hosts only), and only
@@ -110,8 +111,41 @@ def _first(d: dict, keys: tuple[str, ...]):
     return None
 
 
+def shape_problem(body) -> str | None:
+    """Why ``body`` is not a recognisable inventory, or None.
+
+    Only a bare list of records, or a dict holding one of ``LIST_KEYS`` as a
+    list, is an inventory; an empty such list is an empty inventory. Anything
+    else (``{"error": "permission denied"}``, a dict without a list key, a
+    list of strings) is an answer we did not understand, so the source was
+    not read: never "nothing to clean".
+    """
+    if isinstance(body, list):
+        items = body
+    elif isinstance(body, dict):
+        key = next((k for k in LIST_KEYS if isinstance(body.get(k), list)), None)
+        if key is None:
+            err = next((body[k] for k in ("error", "message", "detail", "errors") if body.get(k) not in (None, "")),
+                       None)
+            if err is not None:
+                return f"answer is an error, not a list: {str(err)[:120]}"
+            keys = ", ".join(sorted(str(k) for k in body)[:8]) or "none"
+            return f"unrecognised answer shape: no list under {'/'.join(LIST_KEYS[:4])}/... (keys: {keys})"
+        items = body[key]
+    else:
+        return f"unrecognised answer shape: {type(body).__name__}, not a list or an object"
+    if items and not any(isinstance(it, dict) and _first(it, ID_KEYS) is not None and _first(it, NAME_KEYS) is not None
+                         for it in items):
+        return f"unrecognised answer shape: {len(items)} entr{'y' if len(items) == 1 else 'ies'}, none with an id and a name"
+    return None
+
+
 def normalise(body, *, product: str = "", kind: str = "", source: str = "") -> list[Record]:
-    """Records from a dump or a read tool's answer. Entries without an id or name are dropped."""
+    """Records from a dump or a read tool's answer. Entries without an id or name are dropped.
+
+    An unrecognised shape yields ``[]`` here; callers must check ``shape_problem`` first so that
+    it is reported as a source not read rather than an empty inventory.
+    """
     if isinstance(body, dict) and isinstance(body.get("records"), list) and (body.get("product") or body.get("kind")):
         product, kind = str(body.get("product") or product), str(body.get("kind") or kind)
     items = body if isinstance(body, list) else None
@@ -202,6 +236,9 @@ def read_dump(path: str) -> tuple[list[Record], dict]:
         return [], {"name": name, "ok": False, "reason": f"unreadable ({type(e).__name__})", "count": 0}
     except ValueError:
         return [], {"name": name, "ok": False, "reason": "not JSON", "count": 0}
+    bad = shape_problem(body)
+    if bad:
+        return [], {"name": name, "ok": False, "reason": bad, "count": 0}
     recs = normalise(body, source=name)
     return recs, {"name": name, "ok": True, "reason": "", "count": len(recs)}
 
@@ -308,6 +345,10 @@ def read_mcp(*, transport: httpx.BaseTransport | None = None) -> tuple[list[Reco
                             continue
             if payload is None:
                 sources.append({"name": src, "ok": False, "reason": "no structured answer", "count": 0})
+                continue
+            bad = shape_problem(payload)
+            if bad:
+                sources.append({"name": src, "ok": False, "reason": bad, "count": 0})
                 continue
             got = normalise(payload, product=str(spec.get("product") or ""), kind=str(spec.get("kind") or ""),
                             source=src)

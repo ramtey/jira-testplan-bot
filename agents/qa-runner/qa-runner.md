@@ -45,8 +45,8 @@ The automatic UAT run (the dispatcher's, under `/uat-runs/…`) is the record of
 
 | Exit | Meaning | What you do |
 |---|---|---|
-| 0 | The run awaits review; `GAP RUN: <id> — test only: <ids>` on stderr | Test **exactly** the `TEST` cases, under their ids. Never run a covered case again, and never a `SKIP` one. |
-| 3 | Nothing for a worker: every case is covered, or blocked on something you cannot clear (unmerged PR, CI-only, plan changed) | Run nothing. Report the `SKIP` lines as they are and stop. |
+| 0 | The run awaits review; `GAP RUN: <id> — test only: <ids>` on stderr | Test **exactly** the `TEST` cases, under their ids. Never run a covered case again, and never a `SKIP` or `MANUAL` one. |
+| 3 | Nothing for a worker: every case is covered, blocked on something you cannot clear (unmerged PR, CI-only, plan changed), or `MANUAL` (a person runs it) | Run nothing. Report the `SKIP` and `MANUAL` lines as they are and stop. |
 | 4 | The bot could not be asked (down, or a backend that predates the gap route) | Stop and report it. **Never** fall back to running the whole plan: that is the parallel run this mode exists to end. |
 | 5 | The run is not awaiting review yet (still running, or waiting for a deploy), or it is already reviewed | Stop and report the status. Gap results are refused until it awaits review, and after review the decision is made. |
 | 6 | No UAT run exists for the ticket | Stop and say so. Don't start a full parallel run; the person who started you decides what next. |

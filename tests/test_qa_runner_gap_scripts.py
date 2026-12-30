@@ -284,3 +284,23 @@ def test_mark_gap_help_documents_the_backend_check(bot_url):
     for flag in ("--backend-check", "--backend-query", "--backend-observed", "--backend-observed-at",
                  "loki_log, http_response, api_read or db_row", "--dry-run", "4 the bot could not be"):
         assert flag in r.stderr
+
+
+# A manual-only case (SK-3371 run 292): a person's, listed MANUAL, never TEST;
+# with nothing else open the runner gets exit 3 and runs nothing.
+_MN = _gap(key="SK-8", worker=(), blocked=())
+_MN["gap"] = [{"id": "happy_path:0", "title": "Flag off: no Pulse call", "code": "not_automatable",
+               "detail": "Manual-only", "worker_can_try": True, "why_not": None,
+               "capabilities": ["manual-only"],
+               "capability_why": {"manual-only": "the plan marks this case manual only: a person runs it"}}]
+_MN["manual_case_ids"] = ["happy_path:0"]
+GETS["/tickets/SK-8/uat-gap"] = (200, _MN)
+
+
+@needs_tools
+def test_gap_list_shows_manual_cases_and_gives_the_runner_nothing(bot_url):
+    r = _sh(bot_url, "gap-list.sh", "SK-8")
+    assert r.returncode == 3, (r.stdout, r.stderr)
+    assert "MANUAL [happy_path:0]" in r.stdout and "TEST [" not in r.stdout
+    assert "a person runs it" in r.stdout and "TEST 0; SKIP 0; MANUAL 1" in r.stdout
+    assert "manual-only" in r.stderr

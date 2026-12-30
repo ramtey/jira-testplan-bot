@@ -167,6 +167,9 @@ def run(gap: dict, *, vault_paths: list[str] | None = None, runner: Runner | Non
     n_card = len(buckets.get(caps_mod.NEEDS_CARD_HOST) or [])
     if n_card:
         parts.append(f"card host: needed ({n_card})")
+    n_manual = len(buckets.get(caps_mod.MANUAL_ONLY) or [])
+    if n_manual:
+        parts.append(f"manual-only: {n_manual} (a person runs them)")
     sentry = None
     n_sentry = len(buckets.get(caps_mod.NEEDS_SENTRY) or [])
     if n_sentry:

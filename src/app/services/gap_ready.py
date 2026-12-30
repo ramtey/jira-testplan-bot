@@ -18,7 +18,8 @@ A run is announced when:
   row with action ``moved``) at or before the run was created;
 * it is ``awaiting_review``, created within ``WATCH_GAP_READY_MAX_AGE_HOURS``;
 * it has no gap marks yet (no result on leg ``gap``);
-* ``uat_gap.gap`` lists at least one case a worker can try;
+* ``uat_gap.gap`` lists at least one case a worker can try (or a manual-only
+  one, which is then recorded ``not_runnable`` when nothing else is open);
 * it has no ``gap_ready_dispatches`` row.
 
 Two kinds, recorded on the dispatch row as ``kind``:
@@ -33,11 +34,14 @@ Two kinds, recorded on the dispatch row as ``kind``:
   is not announced.
 
 Capabilities (n73): each run's line groups its open cases by what a runner
-needs (``runner_capabilities``: needs-sim, needs-card-host, needs-vault-caps,
-needs-sentry). A run whose open cases ALL need a simulator or a card host
-(an AI client) has nothing a read-only worker can do: it is not announced.
-Its dispatch row is written with state ``not_runnable`` and the reason, so
-the next sweep does not consider it again; ``--list`` shows it.
+needs (``runner_capabilities``: needs-sim, needs-card-host, manual-only,
+needs-vault-caps, needs-sentry). A run whose open cases ALL need a simulator,
+a card host (an AI client) or a person (manual-only, SK-3371 run 292) has
+nothing a read-only worker can do: it is not announced. Its dispatch row is
+written with state ``not_runnable`` and the reason, so the next sweep does
+not consider it again; ``--list`` shows it. A row that could not be written
+is reported as such ("record failed ...; will retry next sweep"), never as
+recorded.
 
 Dedupe is that collection, keyed by run id (``_id``): a run is claimed
 (insert, so two sweeps cannot both claim it) before the message is sent and
@@ -87,7 +91,7 @@ MAX_GAP_IDS_SHOWN = 12
 STATE_CLAIMED = "claimed"
 STATE_SENT = "sent"
 STATE_SEND_UNKNOWN = "send_unknown"
-# Recorded, never sent: every open case needs a simulator or a card host (n73).
+# Recorded, never sent: every open case needs a simulator, a card host or a person (n73).
 STATE_NOT_RUNNABLE = "not_runnable"
 MAX_BUCKET_IDS_SHOWN = 6
 
@@ -100,7 +104,7 @@ SKIP_NONE_READY = "none_ready"
 
 GUIDANCE = (
     "For each run: a read-only gap worker on its TEST cases only, and only the ones "
-    "with no needs-sim or needs-card-host label "
+    "with no needs-sim, needs-card-host or manual-only label "
     "(`cd ~/jira-testplan-bot && .venv/bin/testplan uat-gap <KEY> --preflight`; record with "
     "mark-gap.sh, never mark-passed.sh).\n"
     "- 0 heavy slots: no builds, no full suites, no simulator or emulator.\n"
@@ -141,15 +145,19 @@ class ReadyRun:
     buckets: dict[str, list[str]] = field(default_factory=dict)
     # The worker cases a read-only worker can run (no needs-sim / needs-card-host).
     read_only_ids: list[str] | None = None
+    # Open cases a person runs (uat_gap manual_case_ids): never a worker's.
+    manual_ids: list[str] = field(default_factory=list)
 
     @property
     def runnable(self) -> bool:
-        """False when every open case needs a simulator or a card host."""
+        """False when every open case needs a simulator, a card host or a person."""
+        if not self.worker_case_ids:
+            return False
         return self.read_only_ids is None or bool(self.read_only_ids)
 
     def not_runnable_reason(self) -> str:
         names = [k for k in self.buckets if k in runner_capabilities.NOT_READ_ONLY]
-        return (f"all {len(self.worker_case_ids)} open case(s) need "
+        return (f"all {len(self.worker_case_ids) + len(self.manual_ids)} open case(s) need "
                 + " or ".join(names or ["a capability a read-only worker lacks"])
                 + "; a read-only worker cannot run any")
 
@@ -165,6 +173,10 @@ class ReadyRun:
         ro = len(self.read_only_ids) if self.read_only_ids is not None else len(self.worker_case_ids)
         return f" By capability: {' · '.join(parts)}. A read-only worker can run {ro}."
 
+    def try_text(self) -> str:
+        return (f"{len(self.worker_case_ids)} a worker can try"
+                + (f", {len(self.manual_ids)} manual-only for a person" if self.manual_ids else ""))
+
     def line(self) -> str:
         keys = [self.ticket_key] + [k for k in self.covered_keys if k != self.ticket_key]
         links = ", ".join(f"[{k}]({JIRA_BROWSE}{k})" for k in keys)
@@ -174,9 +186,9 @@ class ReadyRun:
             more = len(self.worker_case_ids) - len(shown)
             gap = ", ".join(f"`{c}`" for c in shown) + (f" (+{more} more)" if more > 0 else "")
             return (head + f"partial: {self.covered} of {self.case_count} covered, gap: {gap} "
-                    f"({len(self.worker_case_ids)} a worker can try). {self.why}"
+                    f"({self.try_text()}). {self.why}"
                     + self.capability_text())
-        return (head + f"{self.case_count} cases ({len(self.worker_case_ids)} a worker can try). "
+        return (head + f"{self.case_count} cases ({self.try_text()}). "
                 f"Why nothing ran: {self.why}" + self.capability_text())
 
 
@@ -187,8 +199,10 @@ class GapReadyResult:
     ready: list[ReadyRun] = field(default_factory=list)
     sent: list[int] = field(default_factory=list)
     skipped: list[tuple[int, str]] = field(default_factory=list)
-    # (run id, reason): recorded as not runnable by a read-only worker, not sent (n73).
+    # (run id, reason): not runnable by a read-only worker, not sent (n73).
     not_runnable: list[tuple[int, str]] = field(default_factory=list)
+    # run id -> why its not_runnable row could not be written (retried next sweep).
+    not_runnable_failed: dict[int, str] = field(default_factory=dict)
     reason: str | None = None
     message: str | None = None
     error: str | None = None
@@ -203,8 +217,13 @@ class GapReadyResult:
                 out.append(f"gap-ready run {run_id}: skipped ({why})")
         # Each is recorded once, so this says it once.
         for run_id, why in self.not_runnable:
-            out.append(f"gap-ready run {run_id}: not announced, "
-                       f"{'would be ' if self.dry_run else ''}recorded {STATE_NOT_RUNNABLE} ({why})")
+            failed = self.not_runnable_failed.get(run_id)
+            if failed is not None:
+                out.append(f"gap-ready run {run_id}: not announced, {STATE_NOT_RUNNABLE} "
+                           f"(record failed: {failed}; will retry next sweep) ({why})")
+            else:
+                out.append(f"gap-ready run {run_id}: not announced, "
+                           f"{'would be ' if self.dry_run else ''}recorded {STATE_NOT_RUNNABLE} ({why})")
         if self.reason and self.reason != SKIP_NONE_READY:
             out.append(f"gap-ready: nothing sent ({self.reason})")
         if self.dry_run and self.message:
@@ -314,7 +333,8 @@ async def find_ready(db, *, now: datetime | None = None, gap_fn: GapFn | None = 
             skipped.append((run.id, f"gap list unreadable: {type(e).__name__}"))
             continue
         worker_ids = list(gap.get("worker_case_ids") or [])
-        if not worker_ids:
+        manual_ids = list(gap.get("manual_case_ids") or [])
+        if not worker_ids and not manual_ids:
             # A partial run with nothing left a worker can try did its job: quiet.
             if not partial:
                 skipped.append((run.id, "no case a gap worker can try"))
@@ -330,7 +350,8 @@ async def find_ready(db, *, now: datetime | None = None, gap_fn: GapFn | None = 
             covered=int(gap.get("covered") if gap.get("covered") is not None else total - len(gap.get("gap") or [])),
             buckets=dict(gap.get("capability_buckets") or {}),
             read_only_ids=(list(gap["read_only_case_ids"]) if gap.get("read_only_case_ids") is not None
-                           else None)))
+                           else None),
+            manual_ids=manual_ids))
     return ready, skipped
 
 
@@ -408,7 +429,7 @@ async def sweep(db, *, dry_run: bool | None = None, force: bool = False,
     ready = [r for r in ready if r.runnable]
     result.not_runnable = [(r.run_id, r.not_runnable_reason()) for r in blocked]
     if not dry:
-        await _record_not_runnable(db, blocked, thread_id)
+        result.not_runnable_failed = await _record_not_runnable(db, blocked, thread_id)
     if not ready:
         result.reason = SKIP_NONE_READY
         return result
@@ -456,14 +477,19 @@ async def sweep(db, *, dry_run: bool | None = None, force: bool = False,
     return result
 
 
-async def _record_not_runnable(db, runs: list[ReadyRun], thread_id: str) -> None:
-    """One ``not_runnable`` row per run, so later sweeps skip it. Never raises."""
+async def _record_not_runnable(db, runs: list[ReadyRun], thread_id: str) -> dict[int, str]:
+    """One ``not_runnable`` row per run, so later sweeps skip it. Never raises.
+
+    Returns ``{run id: reason}`` for the rows that could not be written: those
+    were not recorded, and the next sweep finds the run again."""
+    failed: dict[int, str] = {}
     for r in runs:
         try:
             await db[DISPATCHES].insert_one({
                 "_id": r.run_id, "run_id": r.run_id, "ticket_key": r.ticket_key,
                 "covered_keys": r.covered_keys, "plan_id": r.plan_id, "plan_version": r.plan_version,
-                "case_count": r.case_count, "worker_case_ids": r.worker_case_ids, "why": r.why,
+                "case_count": r.case_count, "worker_case_ids": r.worker_case_ids,
+                "manual_case_ids": r.manual_ids, "why": r.why,
                 "kind": r.kind, "covered": r.covered, "buckets": r.buckets,
                 "not_runnable_reason": r.not_runnable_reason(),
                 "thread_id": thread_id or None, "state": STATE_NOT_RUNNABLE, "recorded_at": utcnow()})
@@ -471,6 +497,8 @@ async def _record_not_runnable(db, runs: list[ReadyRun], thread_id: str) -> None
             pass  # another sweep recorded it first
         except Exception as e:  # noqa: BLE001 — the next sweep tries again
             logger.warning("gap-ready: could not record run %s as not runnable: %s", r.run_id, e)
+            failed[r.run_id] = f"{type(e).__name__}: {e}"[:200]
+    return failed
 
 
 async def list_dispatches(db, *, limit: int = 50) -> list[dict]:

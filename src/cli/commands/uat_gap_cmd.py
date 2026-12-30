@@ -44,12 +44,17 @@ def uat_gap_cmd(
     List the cases the ticket's UAT run left uncovered. Read-only.
 
     Each open case is labelled with what a runner needs beyond a browser and
-    the APIs: needs-sim, needs-card-host, needs-vault-caps, needs-sentry.
+    the APIs: needs-sim, needs-card-host, manual-only, needs-vault-caps,
+    needs-sentry. A manual-only case (MANUAL) is a person's to run: it is not
+    counted in "worker can test" or "a read-only worker can run".
     A needs-sentry case shows the read-only `testplan sentry-check` command
     for it, or who must get a Sentry token into Vault first.
 
-    Exit codes: 0 the run awaits review and has cases a worker can test;
+    Exit codes: 0 the run awaits review and has cases a read-only gap worker
+    can run (the set gap-ready announces);
     3 nothing for a worker (no gap, or only cases a worker cannot clear);
+    4 open cases remain, but every one needs a simulator, a card host or a
+    person (manual-only): nothing a read-only gap worker can run;
     5 the run is not awaiting review (gap closed); 6 no run for the ticket.
 
     Examples:
@@ -107,22 +112,26 @@ def uat_gap_cmd(
         print(f"run {out['run_id']} · {out['ticket_key']} · {out['status']} · plan v{out['plan_version']} "
               f"· passed {c.get('passed', 0)} failed {c.get('failed', 0)} not run {c.get('not_run', 0)} "
               f"skipped {c.get('skipped', 0)}")
+        manual_ids = out.get("manual_case_ids") or []
         print(f"covered {out['covered']}/{out['total_cases']}; worker can test "
-              f"{len(out['worker_case_ids'])}; blocked {len(out['blocked_case_ids'])}")
+              f"{len(out['worker_case_ids'])}; manual {len(manual_ids)}; blocked {len(out['blocked_case_ids'])}")
         buckets = out.get("capability_buckets") or {}
-        if out["worker_case_ids"]:
+        if out["worker_case_ids"] or manual_ids:
             print("by capability: " + " · ".join(f"{k} {len(v)}" for k, v in buckets.items())
                   + f"; a read-only worker can run {len(out.get('read_only_case_ids') or [])}")
         for g in out["gap"]:
-            tag = "TEST " if g["worker_can_try"] else "SKIP "
-            why = g["detail"] if g["worker_can_try"] else g["why_not"]
+            is_manual = g["worker_can_try"] and g["id"] in manual_ids
+            tag = "MANUAL " if is_manual else "TEST " if g["worker_can_try"] else "SKIP "
+            why = (f"a person runs it ({(g.get('capability_why') or {}).get('manual-only') or 'manual-only'}); "
+                   f"last: {g['detail']}" if is_manual
+                   else g["detail"] if g["worker_can_try"] else g["why_not"])
             if g.get("needs_build"):
                 want = ", ".join(f"{f['repo']}@{f['commit'][:9]}" for f in g["needs_build"]["fix_commits"])
                 why = f"with a build containing {want} (record with mark-gap.sh --build <sha>)"
             labels = f" [{', '.join(g['capabilities'])}]" if g.get("capabilities") else ""
             print(f"  {tag}[{g['id']}]{labels} {g['title']} — {g['code']}: {why}")
             hint = g.get("sentry")
-            if hint and g["worker_can_try"]:
+            if hint and g["worker_can_try"] and not is_manual:
                 print(f"        {hint['note']}" if hint.get("note") else f"        sentry: {hint['command']}")
                 if hint.get("note"):
                     print(f"        (once it is set: {hint['command']})")
@@ -132,10 +141,22 @@ def uat_gap_cmd(
         typer.echo(f"GAP CLOSED: run {out['run_id']} is {out['status']}; gap results go on a run "
                    "awaiting review", err=True)
         raise typer.Exit(5)
-    if not out["worker_case_ids"]:
+    # The same runnable set gap-ready announces (read_only_case_ids): a run
+    # whose open cases all need a simulator, a card host or a person is not
+    # "has cases a worker can test".
+    if out.get("read_only_case_ids"):
+        return
+    if not out["worker_case_ids"] and not out.get("manual_case_ids"):
         typer.echo("NOTHING FOR A WORKER: every case is covered or blocked on something a worker "
                    "cannot clear", err=True)
         raise typer.Exit(3)
+    from ...app.runner_capabilities import NOT_READ_ONLY
+
+    needs = {k: len(v) for k, v in (out.get("capability_buckets") or {}).items() if k in NOT_READ_ONLY}
+    typer.echo("NOTHING FOR A READ-ONLY WORKER: every open case needs "
+               + (" · ".join(f"{k} {n}" for k, n in needs.items()) or "a simulator, a card host or a person"),
+               err=True)
+    raise typer.Exit(4)
 
 
 def uat_signoff_cmd(

@@ -60,12 +60,17 @@ async def test_gap_lists_only_uncovered_cases_and_which_a_worker_can_test(db, mo
     assert out["open"] is True and out["covered"] == 1 and out["total_cases"] == 5
     assert ids["happy_path:1"]["code"] == "deferred_to_ci"
     assert ids["happy_path:1"]["worker_can_try"] is False and "CI" in ids["happy_path:1"]["why_not"]
-    # Unfinished by the leg, and routed manual-only: a worker with more access can try both.
+    # Unfinished by the leg: a worker with more access can try it. Routed
+    # manual-only: a person's (manual_case_ids), still recordable, never a worker's.
     assert ids["edge_cases:0"]["code"] == "run_aborted" and ids["edge_cases:0"]["worker_can_try"]
     assert ids["edge_cases:1"]["code"] == "not_automatable" and ids["edge_cases:1"]["worker_can_try"]
+    assert ids["edge_cases:1"]["capabilities"] == ["manual-only"]
     assert ids["edge_cases:0"]["case"]["title"] == "Rejects an empty basket"  # steps for the worker
     assert out["blocked_case_ids"] == ["happy_path:1"]
-    assert set(out["worker_case_ids"]) == {"edge_cases:0", "edge_cases:1", "regression_checklist:0"}
+    assert set(out["worker_case_ids"]) == {"edge_cases:0", "regression_checklist:0"}
+    assert out["manual_case_ids"] == ["edge_cases:1"]
+    assert "edge_cases:1" not in out["read_only_case_ids"]
+    assert out["capability_buckets"]["manual-only"] == ["edge_cases:1"]
 
 
 @pytest.mark.asyncio

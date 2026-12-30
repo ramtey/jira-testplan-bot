@@ -77,6 +77,6 @@ Sources:
 - `--from <dump.json>`: records, or a read tool's saved answer
 - `QA_CLEANUP_MCP_URL` with a mode-600 token file and `QA_CLEANUP_MCP_READS`. These are JSON-RPC `tools/call` requests to read tools only. A tool name without search, list, find or get is refused before any call.
 
-A source that could not be read is reported as not read, never as empty.
+A source that could not be read is reported as not read, never as empty. So is an answer whose shape is not recognised, such as `{"error": "permission denied"}` or an object without a known list key (`files`, `envelopes`, `records`, ...): only a known list key holding `[]` is an empty listing. Any source not read makes `throwaway-cleanup` unknown and `--apply` refuse.
 
 `--apply` needs `--go <token>`. The dry-run prints that token for exactly the eligible set with a configured DELETE route, on that day. It also needs a complete listing. Kinds with no route stay manual. Deletes are never retried: an unreachable host is reported as "outcome unknown".

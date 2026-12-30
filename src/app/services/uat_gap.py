@@ -212,13 +212,16 @@ async def gap(db: AsyncIOMotorDatabase, run: UatRun, *, ticket_key: str | None =
     ``ticket_key`` is the ticket asked about: when the run is recorded on
     another ticket (a group plan), ``group_member`` and ``message`` say so.
     Each gap carries ``capabilities``; ``capability_buckets`` groups the
-    worker's cases by them and ``read_only_case_ids`` is what a worker with no
-    simulator and no AI client can run (n73).
+    worker's and the manual cases by them and ``read_only_case_ids`` is what a
+    worker with no simulator and no AI client can run (n73).
+    ``manual_case_ids`` are open cases labelled ``manual-only``: a person runs
+    them (they still take a gap result), so they are in neither
+    ``worker_case_ids`` nor ``read_only_case_ids``.
     """
     view = await run_view(db, run)
     shared = view.get("shared_preconditions") or {}
     gaps = [g for g in (_gap_entry(c, shared) for c in view["cases"]) if g is not None]
-    worker_ids = [g["id"] for g in gaps if g["worker_can_try"]]
+    sets = case_sets(gaps)
     member = await group_membership(db, ticket_key, run) if ticket_key else None
     return {
         "requested_key": (ticket_key or run.ticket_key).upper(),
@@ -232,15 +235,33 @@ async def gap(db: AsyncIOMotorDatabase, run: UatRun, *, ticket_key: str | None =
         "counts": view["counts"], "total_cases": len(view["cases"]),
         "covered": len(view["cases"]) - len(gaps),
         "gap": gaps,
+        **sets,
+    }
+
+
+def case_sets(gaps: list[dict]) -> dict:
+    """The id lists of a gap payload, from its ``_gap_entry`` entries.
+
+    A ``manual-only`` case is a person's: it stays recordable (``worker_can_try``)
+    but is in ``manual_case_ids``, never ``worker_case_ids`` or
+    ``read_only_case_ids`` (SK-3371 run 292 said "a read-only worker can run 5"
+    of five manual cases).
+    """
+    manual = runner_capabilities.MANUAL_ONLY
+    manual_ids = [g["id"] for g in gaps if g["worker_can_try"] and manual in (g.get("capabilities") or [])]
+    worker_ids = [g["id"] for g in gaps if g["worker_can_try"] and manual not in (g.get("capabilities") or [])]
+    return {
         "worker_case_ids": worker_ids,
-        "capability_buckets": runner_capabilities.buckets(gaps, worker_ids),
+        # Open cases a person runs (manual-only): not a worker's, still recordable.
+        "manual_case_ids": manual_ids,
+        "capability_buckets": runner_capabilities.buckets(gaps, worker_ids + manual_ids),
         "read_only_case_ids": runner_capabilities.read_only_runnable(gaps, worker_ids),
         "blocked_case_ids": [g["id"] for g in gaps if not g["worker_can_try"]],
         # The subset of worker_case_ids a worker fills only with a build proof.
-        "build_proof_case_ids": [g["id"] for g in gaps if g["worker_can_try"] and g["needs_build"]],
+        "build_proof_case_ids": [g["id"] for g in gaps if g["worker_can_try"] and g.get("needs_build")],
         # Blocked cases a worker may still fill with tested_build naming a
         # build proven to hold the fix (waiting_for_build, n61).
-        "build_override_case_ids": [g["id"] for g in gaps if g["build_override"]],
+        "build_override_case_ids": [g["id"] for g in gaps if g.get("build_override")],
     }
 
 

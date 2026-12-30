@@ -1,0 +1,202 @@
+{
+ "_about": "SK-3371 UAT run 292 (plan v1) on 2026-12-30: 9 of 14 cases passed, the 5 left are the open gap below, as uat_runs.run_view cases with the gap worker's Not Run results. Only the tester-facing fields are kept; hosts and URLs are scrubbed to example.com.",
+ "ticket": "SK-3371",
+ "run_id": 292,
+ "status": "awaiting_review",
+ "plan_version": 1,
+ "counts": {
+  "passed": 9,
+  "failed": 0,
+  "not_run": 5,
+  "skipped": 0
+ },
+ "total_cases": 14,
+ "cases": [
+  {
+   "id": "happy_path:0",
+   "section": "happy_path",
+   "title": "Flag off (default): the scheduled poll runs but makes no Pulse call and records nothing",
+   "surface": "manual_only",
+   "repos": [
+    "skyslope/agent-calculator"
+   ],
+   "builds": [],
+   "leg": null,
+   "case": {
+    "title": "Flag off (default): the scheduled poll runs but makes no Pulse call and records nothing",
+    "preconditions": "BLOCKED BY SETUP (rule AF): LD flag isPulseReferralsEnabled exists in integ's LD environment and is off (unconfirmed: Check the LD dashboard; FLAG_DEFAULTS is false (apps/server/src/utils/launchdarkly.ts) if the flag is missing) — run once it exists. Precondition: Build check passed for agent-calculator (see Build check at the top of the plan). Precondition: S1 and S2 passed. isPulseReferralsEnabled is OFF in integ, which is its code default.",
+    "steps": [
+     "In mongosh, run db.agendaJobs.findOne({name: 'pulse-referrals/poll'}). Note lastRunAt and lastFinishedAt.",
+     "Run db.pulseReferrals_pollState.findOne({_id: 'connect-events'}) and note the result: null, or the document's watermark and updatedAt. Run db.pulseReferrals_events.countDocuments() and note the count.",
+     "Wait at least 20 minutes, which is two 10-minute poll intervals.",
+     "Run db.agendaJobs.findOne({name: 'pulse-referrals/poll'}) again and compare lastRunAt.",
+     "Run the pollState query and the events count from step 2 again.",
+     "In Loki, search the integ pod logs for the time window from step 1 to now for any message starting with 'pulse_referrals_'. (Which deployment, rule AJ: cron / job behaviour runs on ss-prod-west (skyslope/skyslope-deployments/skyslope/agent-calculator/ss-prod-west/values.yaml) or staging-east (skyslope/skyslope-deployments/skyslope/agent-calculator/staging-east/values.yaml); read that copy's logs for it.)"
+    ],
+    "expected": "lastRunAt on pulse-referrals/poll has advanced, so the job still ran. The pulseReferrals_pollState result and the pulseReferrals_events count are unchanged from step 2. No pulse_referrals_* log events (completed, failed, not_configured, rate_limited, etc.) appear in the window.",
+    "how_to_verify": "Checked in logs or traces: mongosh: agendaJobs.lastRunAt, pulseReferrals_pollState, pulseReferrals_events count. Loki: query the integ pod logs for messages containing 'pulse_referrals_'. The 'pulse referrals poll skipped: flag off' line is logged at debug level and appears only if debug logging is enabled; do not depend on it.",
+    "credentials": "Read-only Loki and mongosh access to integ (S1). LaunchDarkly read access to confirm the flag is off (S2). The tester needs no Pulse credentials.",
+    "environment": "integ — agent-calculator integ.integ-west pod (app-integ.example.com); the job runs inside this pod",
+    "required_setup": [
+     {
+      "need": "LD flag isPulseReferralsEnabled exists in integ's LD environment and is off",
+      "status": "unconfirmed",
+      "how_to_get": "Check the LD dashboard; FLAG_DEFAULTS is false (apps/server/src/utils/launchdarkly.ts) if the flag is missing"
+     }
+    ],
+    "blocked_by_setup": "LD flag isPulseReferralsEnabled exists in integ's LD environment and is off (unconfirmed: Check the LD dashboard; FLAG_DEFAULTS is false (apps/server/src/utils/launchdarkly.ts) if the flag is missing)",
+    "trigger": "Agenda runs pulse-referrals/poll every 10 minutes (apps/server/src/services/pulse-referrals/agenda-register.ts:17-20, timing.ts pollEvery '10 minutes') → pollPulseReferralsHandler (jobs/poll.ts:12) → getFeatureFlagAnonymous('isPulseReferralsEnabled') returns false → return (jobs/poll.ts:14-16).",
+    "surface": "manual_only"
+   },
+   "result": {
+    "status": "not_run",
+    "source": "gap_runner",
+    "not_run": {
+     "code": "not_automatable",
+     "detail": "Manual-only. Needs integ env with the LaunchDarkly flag off and a look at Pulse call logs/DB; read-only worker cannot toggle flags. Unit coverage exists (poll.db.test.ts L226 'makes no Pulse call while the flag is off', CI green) but not the live check. Close with: someone who can flip the flag in integ and read Loki/Mongo."
+    }
+   }
+  },
+  {
+   "id": "happy_path:1",
+   "section": "happy_path",
+   "title": "Flag on: a poll run authenticates to Pulse UAT with the referral scope, reads ConnectEvents and saves a poll watermark",
+   "surface": "manual_only",
+   "repos": [
+    "skyslope/agent-calculator"
+   ],
+   "builds": [],
+   "leg": null,
+   "case": {
+    "title": "Flag on: a poll run authenticates to Pulse UAT with the referral scope, reads ConnectEvents and saves a poll watermark",
+    "preconditions": "BLOCKED BY SETUP (rule AF): Needs confirmation that the integ pod has the Pulse credentials and that they carry the referral scopes (platform team / FNF Pulse team). — run once it exists. Precondition: Build check passed for agent-calculator (see Build check at the top of the plan). Precondition: S1, S2 and S3 passed. Run this after the flag-off case.",
+    "steps": [
+     "In LaunchDarkly, turn isPulseReferralsEnabled ON for the integ environment using the default/fallthrough rule. Note the time.",
+     "Wait until a run starts after that time: db.agendaJobs.findOne({name: 'pulse-referrals/poll'}).lastRunAt is later than the noted time. Allow up to about 10 minutes.",
+     "In Loki, search the integ pod logs from the noted time for 'pulse_referrals_'. (Which deployment, rule AJ: cron / job behaviour runs on ss-prod-west (skyslope/skyslope-deployments/skyslope/agent-calculator/ss-prod-west/values.yaml) or staging-east (skyslope/skyslope-deployments/skyslope/agent-calculator/staging-east/values.yaml); read that copy's logs for it.)",
+     "In mongosh, run db.pulseReferrals_pollState.findOne({_id: 'connect-events'}).",
+     "Wait for one more run and repeat steps 3-4."
+    ],
+    "expected": "After the flag goes on, the runs log neither pulse_referrals_not_configured nor pulse_referrals_poll_failed. A token failure from the referral scope would show as pulse_referrals_poll_failed with category 'token'. pulseReferrals_pollState has a 'connect-events' document with a watermark Date. Once a pass completes, the document has no 'pass' field. Unverified: whether a pulse_referrals_poll_completed log event appears on success. The constant exists, but the line that emits it is in the part of poll.ts not shown; record whether you see it and its metadata.",
+    "how_to_verify": "Checked in logs or traces: Loki: integ pod logs for 'pulse_referrals_poll_failed' and 'pulse_referrals_not_configured' (should be absent) and 'pulse_referrals_poll_completed' (record). mongosh: pulseReferrals_pollState document 'connect-events'.",
+    "credentials": "Read-only Loki and mongosh access to integ; LaunchDarkly edit rights for the integ environment. Pulse OAuth2 client_credentials (POST https://pulse-uat.example.com/authentication-api/connect/token, scope 'connect.vendor_referral events.vendor_referral') is done by the pod with its Vault-sourced PULSE_CLIENT_ID/SECRET, not by the tester.",
+    "environment": "integ — agent-calculator integ.integ-west pod; Pulse UAT https://pulse-uat.example.com",
+    "required_setup": [
+     {
+      "need": "Integ pod has PULSE_CLIENT_ID/PULSE_CLIENT_SECRET for the vendor client, granted scopes connect.vendor_referral and events.vendor_referral",
+      "status": "unconfirmed",
+      "how_to_get": "Platform/deployments owner checks the pod env (Vault fnf/agent-calculator/integ-west). Pulse client scopes are granted by the FNF Pulse team."
+     }
+    ],
+    "blocked_by_setup": "Needs confirmation that the integ pod has the Pulse credentials and that they carry the referral scopes (platform team / FNF Pulse team).",
+    "trigger": "Flag on → Agenda pulse-referrals/poll (agenda-register.ts:17-20) → jobs/poll.ts:13 flag true → readPulseCredentials (pulse/pulse-config.ts) → pulseReferralsClientFor (client.ts, scope PULSE_REFERRALS_SCOPE) → runPulseReferralsPoll (poll.ts) → passToRun initialises the watermark 7 days back (poll.ts passToRun, timing.ts initialLookbackDays 7).",
+    "surface": "manual_only"
+   },
+   "result": {
+    "status": "not_run",
+    "source": "gap_runner",
+    "not_run": {
+     "code": "permission_denied",
+     "detail": "Manual-only. Needs flag on in integ plus Pulse UAT credentials, and integ Mongo read to see the poll watermark. Read-only: no flag change, no Pulse UAT access, no Mongo. Close with: Ram or dev with LD flag + integ Mongo read."
+    }
+   }
+  },
+  {
+   "id": "happy_path:2",
+   "section": "happy_path",
+   "title": "An update to the sample referral in Pulse UAT is refetched and replaces the stored details",
+   "surface": "manual_only",
+   "repos": [
+    "skyslope/agent-calculator"
+   ],
+   "builds": [],
+   "leg": null,
+   "case": {
+    "title": "An update to the sample referral in Pulse UAT is refetched and replaces the stored details",
+    "preconditions": "BLOCKED BY SETUP (rule AF): Blocked until the FNF Pulse team generates a sample referral in Pulse UAT and can edit it. — run once it exists. Precondition: Build check passed for agent-calculator (see Build check at the top of the plan). Precondition: the end-to-end case passed.",
+    "steps": [
+     "Note the referral's sourceEventId, pulseLastModifiedDate, fetchedAt and one field FNF will change (for example firstName).",
+     "Ask FNF to edit that referral in Pulse UAT, changing the agreed field, and to report the time of the edit.",
+     "Wait for a run that starts after the edit.",
+     "Re-read db.pulseReferrals_referrals.findOne({_id: <clientId>}) and db.pulseReferrals_events.find({clientId: <clientId>})."
+    ],
+    "expected": "The referral shows the new value. Its pulseLastModifiedDate is later than the value noted in step 1, fetchedAt is later, and sourceEventId is the id of the event carrying the update. That may be a new event id, or the same id with a newer lastModifiedDate. The event behind the update has status 'fetched'.",
+    "how_to_verify": "Checked in logs or traces: mongosh: compare the referral document before and after the edit.",
+    "credentials": "Read-only mongosh access to integ",
+    "environment": "integ — agent-calculator integ.integ-west pod",
+    "required_setup": [
+     {
+      "need": "Ingested sample referral that FNF can edit",
+      "status": "missing",
+      "how_to_get": "FNF Pulse team"
+     }
+    ],
+    "blocked_by_setup": "Blocked until the FNF Pulse team generates a sample referral in Pulse UAT and can edit it.",
+    "trigger": "FNF edits the referral → Pulse emits a newer ConnectEvent → recordEvents reopens it to pending (repository.ts:185-188) → fetchReferral → saveReferral updates because the stored pulseLastModifiedDate is <= the new one (repository.ts:289-297).",
+    "surface": "manual_only"
+   },
+   "result": {
+    "status": "not_run",
+    "source": "gap_runner",
+    "not_run": {
+     "code": "permission_denied",
+     "detail": "Manual-only. Needs a write to the sample referral in Pulse UAT, then a poll and Mongo read. Pulse UAT writes forbidden for this worker. Unit coverage: poll.db.test.ts L533 'refetches a referral when Pulse reports it updated'. Close with: Pulse UAT write access + integ Mongo read."
+    }
+   }
+  },
+  {
+   "id": "integration_tests:2",
+   "section": "integration_tests",
+   "title": "Token caching: two consecutive polls inside the token lifetime make only one token request",
+   "surface": "manual_only",
+   "repos": [
+    "skyslope/agent-calculator"
+   ],
+   "builds": [],
+   "leg": null,
+   "case": {
+    "title": "Token caching: two consecutive polls inside the token lifetime make only one token request",
+    "preconditions": "Unverified — assumption (“isPulseReferralsEnabled” not found in the linked code): Precondition: Build check passed for agent-calculator (see Build check at the top of the plan). Flag isPulseReferralsEnabled is ON in integ and the 'Flag on' case passed. The integ pod has not restarted between the two polls (the cache is in memory, per process). The tester can see the pod's outbound requests to Pulse UAT, e.g. via logs or a proxy.",
+    "steps": [
+     "Note the time, then wait for two consecutive pulse-referrals/poll runs (about 20 minutes) without restarting the integ pod.",
+     "Using logs or a proxy, count the POST requests to https://pulse-uat.example.com/authentication-api/connect/token made by the pod in that window. (Which deployment, rule AJ: read the logs of dev.integ-west (skyslope/fnf-deployments/fnf/agent-calculator/dev.integ-west/values.yaml) or integ.integ-west (skyslope/fnf-deployments/fnf/agent-calculator/integ.integ-west/values.yaml) or prod.fnf-prod-west (skyslope/fnf-deployments/fnf/agent-calculator/prod.fnf-prod-west/values.yaml) or staging.staging-west (skyslope/fnf-deployments/fnf/agent-calculator/staging.staging-west/values.yaml) or fnf-prod-west (agent-calculator-admin) (skyslope/fnf-deployments/fnf/agent-calculator-admin/fnf-prod-west/values.yaml) or integ-west (agent-calculator-admin) (skyslope/fnf-deployments/fnf/agent-calculator-admin/integ-west/values.yaml) or staging-west (agent-calculator-admin) (skyslope/fnf-deployments/fnf/agent-calculator-admin/staging-west/values.yaml) or fnf-prod-west (agent-calculator-title-ui) (skyslope/fnf-deployments/fnf/agent-calculator-title-ui/fnf-prod-west/values.yaml) or integ-west (agent-calculator-title-ui) (skyslope/fnf-deployments/fnf/agent-calculator-title-ui/integ-west/values.yaml) or staging-west (agent-calculator-title-ui) (skyslope/fnf-deployments/fnf/agent-calculator-title-ui/staging-west/values.yaml) or fnf-prod-west (agent-calculator-web) (skyslope/fnf-deployments/fnf/agent-calculator-web/fnf-prod-west/values.yaml) or integ-west (agent-calculator-web) (skyslope/fnf-deployments/fnf/agent-calculator-web/integ-west/values.yaml) or staging-west (agent-calculator-web) (skyslope/fnf-deployments/fnf/agent-calculator-web/staging-west/values.yaml), the deployment that serves app-integ.example.com; ss-prod-west (skyslope/skyslope-deployments/skyslope/agent-calculator/ss-prod-west/values.yaml), staging-east (skyslope/skyslope-deployments/skyslope/agent-calculator/staging-east/values.yaml) is internal and no request from this case reaches it.)",
+     "Count the GET requests to /vendor-referrals-gateway/api/v1/e/Events/ConnectEvents in the same window."
+    ],
+    "expected": "There is at most one POST to /authentication-api/connect/token in the window (none if a token was already cached). The token is reused until about 60s before it expires.",
+    "how_to_verify": "How this is checked is not stated (rule AE): say whether it is seen in an HTTP response, the app, logs or traces, or only a unit test. Count token-endpoint requests against ConnectEvents requests across two poll runs.",
+    "test_data": "",
+    "credentials": "Read-only access to integ pod logs or an outbound proxy; the pod uses its Vault-sourced PULSE_CLIENT_ID/PULSE_CLIENT_SECRET.",
+    "trigger": "With the flag on and no pod restart, let two scheduled polls run. Each poll calls tokenProvider.getToken() (client-credentials-token.ts:79), and the second poll reuses the cached token while it is still before refreshAt. Count the POSTs to /authentication-api/connect/token with an egress proxy or packet capture; the app does not log them.",
+    "surface": "manual_only"
+   },
+   "result": {
+    "status": "not_run",
+    "source": "gap_runner",
+    "not_run": {
+     "code": "not_automatable",
+     "detail": "Manual-only. Needs two consecutive live polls and a count of token requests in Pulse/auth logs, with the flag on. Not doable read-only. Related unit tests: client.test.ts L185/L242 cover refresh and token failure, but no cached-token-across-polls test was found. Close with: flag on in integ plus log access for two polls."
+    }
+   }
+  },
+  {
+   "id": "regression_checklist:0",
+   "section": "regression_checklist",
+   "title": "🟡 Precondition: Build check passed (top of plan). Index sync at server boot includes the new pending-event index — at risk via apps/server/src/db/indexes/index.ts:16 (allIndexPlans gained pulseReferralsIndexPlans). Chain: server boot → db/indexes/index.ts syncIndexes(allIndexPlans) → db/indexes/pulse-referrals.ts:5-14. Steps: 1. In integ mongosh, run db.pulseReferrals_events.getIndexes(). Expected: an index named 'pending_nextAttemptAt_idx' with keys {status: 1, nextAttemptAt: 1} and partialFilterExpression {status: 'pending'}. Check: getIndexes output.",
+   "surface": null,
+   "repos": [
+    "skyslope/agent-calculator"
+   ],
+   "builds": [],
+   "leg": "agent-calculator",
+   "case": "🟡 Precondition: Build check passed (top of plan). Index sync at server boot includes the new pending-event index — at risk via apps/server/src/db/indexes/index.ts:16 (allIndexPlans gained pulseReferralsIndexPlans). Chain: server boot → db/indexes/index.ts syncIndexes(allIndexPlans) → db/indexes/pulse-referrals.ts:5-14. Steps: 1. In integ mongosh, run db.pulseReferrals_events.getIndexes(). Expected: an index named 'pending_nextAttemptAt_idx' with keys {status: 1, nextAttemptAt: 1} and partialFilterExpression {status: 'pending'}. Check: getIndexes output.",
+   "result": {
+    "status": "not_run",
+    "source": "gap_runner",
+    "not_run": {
+     "code": "permission_denied",
+     "detail": "Needs db.pulseReferrals_events.getIndexes() on integ Mongo; no Mongo access here. Code: db/indexes/pulse-referrals.ts:5-14 and index.ts:16 (PR #1552). Integ boot logged index-sync complete (per prior Loki note) but not the index spec. Close with: integ Mongo read (mongosh)."
+    }
+   }
+  }
+ ]
+}
