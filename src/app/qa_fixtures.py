@@ -213,11 +213,30 @@ def _orders(items: list) -> list | None:
         kind = str(it.get("type") or it.get("recipientType") or it.get("role") or "").lower()
         if kind and any(w in kind for w in ("cc", "carbon", "viewer", "copy")):
             continue
-        for k in _ORDER_KEYS:
-            if isinstance(it.get(k), (int, float)) and not isinstance(it.get(k), bool):
-                found.append(int(it[k]))
+        # DigiSign's v2 envelope recipients nest the order in the signing group: {"group": {"order": 0}}.
+        for src in (it, it.get("group") if isinstance(it.get("group"), dict) else {}):
+            k = next((k for k in _ORDER_KEYS if isinstance(src.get(k), (int, float))
+                      and not isinstance(src.get(k), bool)), None)
+            if k:
+                found.append(int(src[k]))
                 break
     return found or None
+
+
+_SIGNER_ROLES = {"signer", "signers"}
+_NON_SIGNER_ROLES = {"cc", "carboncopy", "viewer", "viewers", "copy", "inpersonviewer"}
+
+
+def _signer_roles(items: list) -> int | None:
+    """Signer count from a role field ({"role": "Signer"}); None when any entry's role is unrecognised."""
+    n = 0
+    for it in items:
+        role = re.sub(r"[\s_-]", "", str(it.get("role") or "").lower()) if isinstance(it, dict) else ""
+        if role in _SIGNER_ROLES:
+            n += 1
+        elif role not in _NON_SIGNER_ROLES:
+            return None
+    return n
 
 
 _IN_PROGRESS = {"sent", "inprogress", "delivered", "partiallysigned", "outforsignature", "pending", "waiting"}
@@ -231,10 +250,10 @@ class _Http:
         self.client = httpx.Client(timeout=HTTP_TIMEOUT, transport=transport, follow_redirects=False,
                                    headers={"authorization": f"Bearer {token}", "accept": "application/json"})
 
-    def get(self, path: str) -> tuple[int | None, object, str]:
+    def get(self, path: str, params: dict | None = None) -> tuple[int | None, object, str]:
         """(status or None, JSON body or None, why). GET only; never raises."""
         try:
-            r = self.client.get(self.base + path)
+            r = self.client.get(self.base + path, params=params)
         except httpx.HTTPError as e:
             return None, None, f"{type(e).__name__}"
         try:
@@ -315,7 +334,15 @@ def _template_state(http: _Http, tid: str, count: int) -> tuple[str, str]:
         return UNKNOWN, f"roles of {tid}: unparsed answer"
     orders = _orders(items)
     if orders is None:
-        return UNKNOWN, f"{tid} has {len(items)} role(s) but no signing order field was found"
+        # DigiSign's template recipients carry {"role": "Signer"} and no order at all: the order is
+        # set per envelope (signing groups), which the envelope check reads.
+        signers = _signer_roles(items)
+        if signers is None:
+            return UNKNOWN, f"{tid} has {len(items)} role(s) with no signing order and no recognised role type"
+        if signers >= 2:
+            return PRESENT, (f"{tid}: {signers} signer roles (the template API returns no signing order; "
+                             "orders are checked on the envelope)")
+        return MISSING, f"{tid}: {signers} signer role(s); needs 2 signer roles"
     if len(orders) >= 2 and len(set(orders)) >= 2:
         return PRESENT, f"{tid}: {len(orders)} signer roles in orders {sorted(set(orders))}"
     return MISSING, f"{tid}: {len(orders)} signer role(s) in orders {sorted(set(orders))}; needs 2 roles in 2 orders"
@@ -329,13 +356,16 @@ def _envelope_state(http: _Http, eid: str) -> tuple[str, str]:
         return MISSING, f"{eid} not found on the account"
     if st != 200 or not isinstance(body, dict):
         return UNKNOWN, (_status_reason(f"envelope {eid}", st, why) if st != 200 else f"envelope {eid}: unparsed answer")
+    if isinstance(body.get("result"), dict):  # DigiSign wraps it: {"result": {...}, "success": true}
+        body = body["result"]
     raw = str(body.get("status") or body.get("envelopeStatus") or body.get("state") or "")
     norm = re.sub(r"[\s_-]", "", raw.lower())
     if norm in _NOT_IN_PROGRESS:
         return MISSING, f"{eid} is {raw}; a progress case needs one that is sent and not finished"
     if norm not in _IN_PROGRESS:
         return UNKNOWN, f"{eid} status {raw or 'absent'} not recognised"
-    rst, rbody, rwhy = http.get(f"/envelopes/{quote(eid, safe='')}/recipients")
+    # The v1 default answers 400 UnsupportedApiVersion on this route; v2 lists recipients with group.order.
+    rst, rbody, rwhy = http.get(f"/envelopes/{quote(eid, safe='')}/recipients", params={"api-version": "2.0"})
     if rst != 200:
         return UNKNOWN, _status_reason(f"recipients of {eid}", rst, rwhy)
     orders = _orders(_items(rbody) or [])

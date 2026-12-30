@@ -1,0 +1,340 @@
+{
+ "_note": "n75: key/type skeletons of integ DigiSign answers read 2026-12-30 (GET only). Every string value is a placeholder except enum values (status, role, blockType) and the two fixture ids.",
+ "templates": [
+  {
+   "id": "6b353ef926226fa443f4a4ce",
+   "name": "<redacted>",
+   "links": {
+    "update": {
+     "href": "<redacted>",
+     "doc": "<redacted>",
+     "rel": "<redacted>",
+     "method": "<redacted>"
+    },
+    "read": {
+     "href": "<redacted>",
+     "doc": "<redacted>",
+     "rel": "<redacted>",
+     "method": "<redacted>"
+    },
+    "fetchRecipients": {
+     "href": "<redacted>",
+     "doc": "<redacted>",
+     "rel": "<redacted>",
+     "method": "<redacted>"
+    },
+    "fetchDocuments": {
+     "href": "<redacted>",
+     "doc": "<redacted>",
+     "rel": "<redacted>",
+     "method": "<redacted>"
+    }
+   },
+   "orderedDocumentIds": [
+    "<redacted>"
+   ],
+   "metadata": {
+    "numberOfSigners": 2
+   },
+   "tags": [],
+   "createdByName": "<redacted>",
+   "templateOwner": "<redacted>",
+   "createdDate": "<redacted>",
+   "createdBy": "<redacted>"
+  }
+ ],
+ "template_recipients": [
+  {
+   "id": "<redacted>",
+   "templateId": "6b353ef926226fa443f4a4ce",
+   "recipientTitle": "<redacted>",
+   "role": "Signer",
+   "createdBy": "<redacted>",
+   "links": {
+    "remove": {
+     "href": "<redacted>",
+     "rel": "<redacted>",
+     "doc": "<redacted>",
+     "method": "<redacted>"
+    },
+    "edit": {
+     "href": "<redacted>",
+     "rel": "<redacted>",
+     "doc": "<redacted>",
+     "method": "<redacted>"
+    }
+   }
+  },
+  {
+   "id": "<redacted>",
+   "templateId": "6b353ef926226fa443f4a4ce",
+   "recipientTitle": "<redacted>",
+   "role": "Signer",
+   "createdBy": "<redacted>",
+   "links": {
+    "remove": {
+     "href": "<redacted>",
+     "rel": "<redacted>",
+     "doc": "<redacted>",
+     "method": "<redacted>"
+    },
+    "edit": {
+     "href": "<redacted>",
+     "rel": "<redacted>",
+     "doc": "<redacted>",
+     "method": "<redacted>"
+    }
+   }
+  }
+ ],
+ "envelope": {
+  "result": {
+   "accountId": "<redacted>",
+   "envelopeId": "d163ca7f-0e93-4d33-861e-f711ce53e8ca",
+   "expiration": "<redacted>",
+   "sentDate": "<redacted>",
+   "status": "InProgress",
+   "documents": [
+    {
+     "fileName": "<redacted>",
+     "url": "<redacted>",
+     "documentId": "<redacted>",
+     "numberOfPages": 1,
+     "uploadStatus": "Uploaded",
+     "pages": [
+      {
+       "width": 1.0,
+       "height": 1.0
+      }
+     ],
+     "blocks": [
+      {
+       "defaultValue": null,
+       "value": null,
+       "blockId": "<redacted>",
+       "documentId": "<redacted>",
+       "groupId": null,
+       "assignedTo": "<redacted>",
+       "blockType": "Signature",
+       "status": "Pending",
+       "pageNumber": 1,
+       "x": 1.0,
+       "y": 1.0,
+       "width": 1.0,
+       "height": 1.0,
+       "fontSize": 1.0,
+       "required": false,
+       "readOnly": false,
+       "isEditingDisabled": false,
+       "color": null,
+       "bgColor": null,
+       "opacity": null,
+       "strikeType": null,
+       "strikeShape": null,
+       "allowOptionalOverride": false,
+       "createdDate": "<redacted>",
+       "updateDate": "<redacted>"
+      },
+      {
+       "defaultValue": null,
+       "value": "<redacted>",
+       "blockId": "<redacted>",
+       "documentId": "<redacted>",
+       "groupId": null,
+       "assignedTo": "<redacted>",
+       "blockType": "Signature",
+       "status": "Pending",
+       "pageNumber": 1,
+       "x": 1.0,
+       "y": 1.0,
+       "width": 1.0,
+       "height": 1.0,
+       "fontSize": 1.0,
+       "required": false,
+       "readOnly": false,
+       "isEditingDisabled": false,
+       "color": null,
+       "bgColor": null,
+       "opacity": null,
+       "strikeType": null,
+       "strikeShape": null,
+       "allowOptionalOverride": false,
+       "createdDate": "<redacted>",
+       "updateDate": "<redacted>"
+      }
+     ],
+     "blockGroups": [],
+     "presignedURL": "<redacted>",
+     "metadata": {}
+    }
+   ],
+   "signingGroups": [
+    {
+     "id": "group-0",
+     "name": "<redacted>",
+     "order": 0
+    },
+    {
+     "id": "group-1",
+     "name": "<redacted>",
+     "order": 1
+    }
+   ],
+   "carbonCopy": [],
+   "signers": [
+    {
+     "signerId": "<redacted>",
+     "email": "<redacted>",
+     "firstName": "<redacted>",
+     "middleName": null,
+     "lastName": "<redacted>",
+     "signingStatus": "Complete",
+     "recipientColorCounter": 1,
+     "signingGroup": "group-0"
+    },
+    {
+     "signerId": "<redacted>",
+     "email": "<redacted>",
+     "firstName": "<redacted>",
+     "middleName": null,
+     "lastName": "<redacted>",
+     "signingStatus": "InProgress",
+     "recipientColorCounter": 1,
+     "signingGroup": "group-1"
+    }
+   ],
+   "viewers": [],
+   "config": {
+    "eSignAgreementUrl": "<redacted>",
+    "senderUi": {
+     "sendRedirectUrl": null,
+     "envelopePathPrefix": null,
+     "isBackButtonVisible": false,
+     "infoBox": null
+    },
+    "areLegalLinksVisible": false,
+    "automatedRemindersEnabled": false,
+    "dateFormat": "<redacted>"
+   },
+   "emailConfig": {
+    "subject": "<redacted>",
+    "body": "<redacted>"
+   },
+   "userFirstName": "<redacted>",
+   "userMiddleName": "<redacted>",
+   "userLastName": "<redacted>",
+   "userEmail": "<redacted>",
+   "recipientColorCounter": 1,
+   "metadata": {
+    "primeUserId": "<redacted>",
+    "listingGuid": null,
+    "saleGuid": null,
+    "ownerSubscriberId": "<redacted>",
+    "ownerUserId": null,
+    "ownerRegionCountries": "<redacted>",
+    "isSellersShieldOptedIn": null,
+    "isHslpPurchased": null,
+    "fileStreetAddress": null,
+    "fileCity": null,
+    "fileState": null,
+    "fileZip": null,
+    "signerPhoneNumbers": null,
+    "representationType": null,
+    "formsFileId": null,
+    "suppressAutoEnvelopeCompletedEmailForSender": null
+   }
+  },
+  "success": true,
+  "statusCode": 200,
+  "errors": []
+ },
+ "envelope_recipients_v2": [
+  {
+   "group": {
+    "id": "group-0",
+    "name": "<redacted>",
+    "order": 0
+   },
+   "status": "Complete",
+   "id": "<redacted>",
+   "envelopeId": "d163ca7f-0e93-4d33-861e-f711ce53e8ca",
+   "role": "Signer",
+   "links": [
+    {
+     "href": "<redacted>",
+     "method": "<redacted>",
+     "rel": "<redacted>",
+     "description": "<redacted>"
+    },
+    {
+     "href": "<redacted>",
+     "method": "<redacted>",
+     "rel": "<redacted>",
+     "description": "<redacted>"
+    },
+    {
+     "href": "<redacted>",
+     "method": "<redacted>",
+     "rel": "<redacted>",
+     "description": "<redacted>"
+    }
+   ],
+   "metadata": null,
+   "title": "<redacted>",
+   "isPlaceholder": false,
+   "isActive": false,
+   "recipientColorCounter": 1,
+   "firstName": "<redacted>",
+   "middleName": null,
+   "lastName": "<redacted>",
+   "email": "<redacted>"
+  },
+  {
+   "group": {
+    "id": "group-1",
+    "name": "<redacted>",
+    "order": 1
+   },
+   "status": "InProgress",
+   "id": "<redacted>",
+   "envelopeId": "d163ca7f-0e93-4d33-861e-f711ce53e8ca",
+   "role": "Signer",
+   "links": [
+    {
+     "href": "<redacted>",
+     "method": "<redacted>",
+     "rel": "<redacted>",
+     "description": "<redacted>"
+    },
+    {
+     "href": "<redacted>",
+     "method": "<redacted>",
+     "rel": "<redacted>",
+     "description": "<redacted>"
+    },
+    {
+     "href": "<redacted>",
+     "method": "<redacted>",
+     "rel": "<redacted>",
+     "description": "<redacted>"
+    }
+   ],
+   "metadata": null,
+   "title": "<redacted>",
+   "isPlaceholder": false,
+   "isActive": false,
+   "recipientColorCounter": 1,
+   "firstName": "<redacted>",
+   "middleName": null,
+   "lastName": "<redacted>",
+   "email": "<redacted>"
+  }
+ ],
+ "envelope_recipients_v1_error": {
+  "error": {
+   "code": "UnsupportedApiVersion",
+   "message": "<redacted>",
+   "innerError": null
+  }
+ }
+}
