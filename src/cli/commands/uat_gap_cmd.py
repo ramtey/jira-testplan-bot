@@ -214,6 +214,7 @@ def sentry_check_cmd(
     until: Annotated[Optional[str], typer.Option("--until", help="Window end (same forms). Default: now.")] = None,
     environment: Annotated[Optional[str], typer.Option("--environment", "-e", help="Sentry environment, e.g. integ.")] = None,
     new_only: Annotated[bool, typer.Option("--new", help="Only issues first seen in the window (\"no new Sentry issue after X\").")] = False,
+    control: Annotated[bool, typer.Option("--control", help="Also run one control search (any issue, no query filter, limit 5) in the same project and window, to show whether the project is ingesting at all. --query only. Never changes the exit code.")] = False,
     as_json: Annotated[bool, typer.Option("--json", help="Print the result as JSON.")] = False,
 ):
     """
@@ -228,16 +229,25 @@ def sentry_check_cmd(
     path, Sentry 401/403/404/429/5xx, timeout): never read that as "none";
     2 bad arguments.
 
+    --control adds one line (and a "control" object in --json): "N issue(s)
+    seen in window" means the project is ingesting, so "none found" is a real
+    no-match; "0 issues in window (ingestion unverified)"; or "not checked
+    (<reason>)" when the control read failed (never read as 0). The exit code
+    comes from the main search only, so it means the same with or without
+    --control.
+
     Examples:
         testplan sentry-check --project ios-app --query 'Age verification eligibility check timed out' --since 2026-12-29T14:05
         testplan sentry-check --project ios-app --query 'is:unresolved' --new --since 2h
         testplan sentry-check --issue IOS-1A2 --since 2026-12-29T09:00-08:00
+        testplan sentry-check --project ios-app --query 'Age verification eligibility check timed out' --since 2h --control
     """
     from ...app import sentry_check
 
     try:
         out = sentry_check.check(query=query, issue=issue, project=project, since=since, until=until,
-                                 environment=environment, new_only=new_only)
+                                 environment=environment, new_only=new_only,
+                                 control=control)
     except ValueError as e:
         typer.echo(str(e), err=True)
         raise typer.Exit(2)
@@ -248,5 +258,7 @@ def sentry_check_cmd(
         for i in out.get("issues") or []:
             print(f"  {i.get('short_id') or i.get('id')} · {i.get('title')} · first seen {i.get('first_seen')} "
                   f"· last seen {i.get('last_seen')} · {i.get('count')} event(s) · {i.get('permalink') or ''}".rstrip(" ·"))
+        if out.get("control"):
+            print(out["control"]["line"])
     if out["state"] == sentry_check.UNKNOWN:
         raise typer.Exit(4)

@@ -424,3 +424,150 @@ def test_cli_gap_prints_the_command_and_the_owner_after_preflight(cfg, monkeypat
     assert f"        {note}" in r.output
     assert r.output.strip().splitlines()[-1].endswith(f"sentry: needed (1), {note}")
     assert FAKE not in r.output
+
+
+# --- --control: is the project ingesting at all? (SK-3033) -------------------------
+
+
+def _issues_route(main, control):
+    """The org issue search: the main query vs the control (empty query, limit 5)."""
+    def answer(request):
+        q = request.url.params
+        is_control = q.get("query") == "" and q.get("limit") == str(sc.CONTROL_LIMIT)
+        r = control if is_control else main
+        return r(request) if callable(r) else r
+    return answer
+
+
+def _ctl(cfg, main, control, **kw):
+    s = Sentry({**PROJECT, "/api/0/organizations/acme/issues/": _issues_route(main, control)})
+    return _check(cfg, s, control=True, **kw), s
+
+
+def test_control_above_zero_makes_none_found_meaningful(cfg):
+    out, s = _ctl(cfg, httpx.Response(200, json=[]), httpx.Response(200, json=[ISSUE, ISSUE]),
+                  environment="integ", new_only=True)
+    assert out["state"] == sc.NONE_FOUND
+    assert out["control"] == {
+        "checked": True, "issues_seen": 2, "capped": False, "reason": None,
+        "line": ('control: 2 issue(s) seen in window (project ios-app, integ, no query filter): the project '
+                 'is ingesting, so "none found" is a real no-match')}
+    ctl = s.requests[-1].url.params
+    assert ctl["query"] == "" and ctl["limit"] == "5" and ctl["project"] == "42" and ctl["sort"] == "date"
+    assert ctl["start"] == "2026-12-29T20:00:00" and ctl["end"] == "2026-12-29T22:00:00"
+    assert ctl["environment"] == "integ"
+    # One project lookup shared by both searches; GET only.
+    assert [r.url.path for r in s.requests].count("/api/0/projects/acme/ios-app/") == 1
+    assert all(r.method == "GET" for r in s.requests)
+
+
+def test_control_zero_is_ingestion_unverified(cfg):
+    out, _ = _ctl(cfg, httpx.Response(200, json=[]), httpx.Response(200, json=[]))
+    assert out["state"] == sc.NONE_FOUND
+    assert out["control"]["checked"] is True and out["control"]["issues_seen"] == 0
+    assert out["control"]["line"].startswith("control: 0 issues in window (ingestion unverified)")
+    assert "cannot tell no match from a build that sends nothing" in out["control"]["line"]
+
+
+def test_control_capped_says_n_plus(cfg):
+    out, _ = _ctl(cfg, httpx.Response(200, json=[ISSUE]), httpx.Response(200, json=[ISSUE] * 5))
+    assert out["state"] == sc.FOUND
+    assert out["control"]["capped"] is True and out["control"]["issues_seen"] == 5
+    assert out["control"]["line"] == "control: 5+ issue(s) seen in window (project ios-app, no query filter)"
+
+
+@pytest.mark.parametrize("resp,reason", [
+    (httpx.Response(401), "Sentry refused the token (401: expired, revoked or wrong)"),
+    (httpx.Response(403), "Sentry denied access to the control issue search (403: the token lacks the scope)"),
+    (httpx.Response(503), "Sentry error (503)"),
+])
+def test_a_failed_control_is_not_checked_never_zero(cfg, resp, reason):
+    out, _ = _ctl(cfg, httpx.Response(200, json=[]), resp)
+    assert out["state"] == sc.NONE_FOUND  # the main answer stands
+    assert out["control"] == {"checked": False, "issues_seen": None, "capped": False, "reason": reason,
+                              "line": f"control: not checked ({reason}): ingestion unverified"}
+    assert "0 issues" not in out["control"]["line"]
+
+
+def test_control_timeout_and_unchecked_token(cfg):
+    def slow(request):
+        raise httpx.ReadTimeout("read timed out", request=request)
+
+    out, _ = _ctl(cfg, httpx.Response(200, json=[]), slow)
+    assert out["control"]["line"] == "control: not checked (Sentry did not answer within 5s): ingestion unverified"
+
+    _restub(cfg, check_rc=3)
+    out, s = _ctl(cfg, httpx.Response(200, json=[]), httpx.Response(200, json=[ISSUE]))
+    assert out["state"] == sc.UNKNOWN and s.requests == []
+    assert out["control"]["checked"] is False
+    assert out["control"]["reason"].startswith("Vault npe token expired or missing")
+
+
+def test_control_needs_a_query(cfg):
+    with pytest.raises(ValueError, match="--control works with --query"):
+        sc.check(issue="IOS-1A2", since="2h", control=True)
+
+
+_REAL_CLIENT = httpx.Client
+
+
+def _cli(monkeypatch, routes, *args):
+    s = Sentry(routes)
+    monkeypatch.setattr(httpx, "Client", lambda **kw: _REAL_CLIENT(**{**kw, "transport": s.transport}))
+    from src.cli.main import app
+
+    r = CliRunner().invoke(app, ["sentry-check", "--project", "ios-app", "--query", "x",
+                                 "--since", "2026-12-29T20:00:00Z", "--until", "2026-12-29T22:00:00Z", *args])
+    return r, s
+
+
+def test_cli_control_human_and_json(cfg, monkeypatch):
+    routes = {**PROJECT, "/api/0/organizations/acme/issues/":
+              _issues_route(httpx.Response(200, json=[]), httpx.Response(200, json=[ISSUE] * 3))}
+    r, _ = _cli(monkeypatch, routes, "--control")
+    assert r.exit_code == 0, r.output
+    assert r.output == (
+        "sentry: none found: 0 issues matching 'x' in project ios-app from 2026-12-29T20:00:00 to "
+        "2026-12-29T22:00:00 UTC\n"
+        'control: 3 issue(s) seen in window (project ios-app, no query filter): the project is ingesting, '
+        'so "none found" is a real no-match\n')
+
+    r, _ = _cli(monkeypatch, routes, "--control", "--json")
+    assert r.exit_code == 0, r.output
+    data = json.loads(r.output)
+    assert data["state"] == sc.NONE_FOUND
+    assert {k: data["control"][k] for k in ("checked", "issues_seen", "capped", "reason")} == {
+        "checked": True, "issues_seen": 3, "capped": False, "reason": None}
+
+    # A failed control keeps the main exit code (0 here); a failed main keeps 4.
+    routes = {**PROJECT, "/api/0/organizations/acme/issues/":
+              _issues_route(httpx.Response(200, json=[]), httpx.Response(502))}
+    r, _ = _cli(monkeypatch, routes, "--control")
+    assert r.exit_code == 0 and "control: not checked (Sentry error (502))" in r.output
+    routes = {**PROJECT, "/api/0/organizations/acme/issues/":
+              _issues_route(httpx.Response(502), httpx.Response(200, json=[ISSUE]))}
+    r, _ = _cli(monkeypatch, routes, "--control", "--json")
+    assert r.exit_code == 4
+    assert json.loads(r.output)["control"]["issues_seen"] == 1
+
+
+def test_without_control_output_is_unchanged(cfg, monkeypatch):
+    routes = {**PROJECT, "/api/0/organizations/acme/issues/": httpx.Response(200, json=[])}
+    r, s = _cli(monkeypatch, routes)
+    assert r.exit_code == 0
+    assert r.output == ("sentry: none found: 0 issues matching 'x' in project ios-app from 2026-12-29T20:00:00 "
+                        "to 2026-12-29T22:00:00 UTC\n")
+    assert len(s.requests) == 2  # project + the one search; no control read
+
+    r, _ = _cli(monkeypatch, routes, "--json")
+    assert r.exit_code == 0
+    assert r.output == json.dumps({
+        "state": "none_found",
+        "line": ("sentry: none found: 0 issues matching 'x' in project ios-app from 2026-12-29T20:00:00 to "
+                 "2026-12-29T22:00:00 UTC"),
+        "count": 0, "at_least": False, "issues": [], "query": "x", "project": "ios-app",
+        "start": "2026-12-29T20:00:00", "end": "2026-12-29T22:00:00"}, indent=2) + "\n"
+
+    routes = {**PROJECT, "/api/0/organizations/acme/issues/": httpx.Response(502)}
+    r, _ = _cli(monkeypatch, routes, "--json")
+    assert r.exit_code == 4 and "control" not in json.loads(r.output)

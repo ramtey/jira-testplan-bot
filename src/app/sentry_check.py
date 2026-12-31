@@ -27,6 +27,14 @@ stated as a fact). Vault token expired, Vault unreachable, no token at the
 path, Sentry 401/403/404/429/5xx, a timeout, an unparsed answer: the state is
 ``unknown`` and the line says "unknown, not checked: <reason>". Only a
 successful query with no results is ``none_found``.
+
+**Control** (``--control``). ``none_found`` alone cannot tell "no matching
+error" from "this build sends nothing to Sentry" (SK-3033). With
+``control=True`` one more GET asks for any issue (no query filter, limit
+:data:`CONTROL_LIMIT`) in the same project, environment and window. A count
+above 0 shows the project is ingesting, so "none found" is a real no-match; 0
+leaves ingestion unverified; a failed control read is "not checked", never 0.
+The control never changes ``state`` (or the CLI exit code).
 """
 
 from __future__ import annotations
@@ -59,6 +67,7 @@ TOKEN_UNKNOWN = "unknown"                # expired, unreachable, timed out, odd 
 OWNER_STATES = frozenset({TOKEN_NOT_CONFIGURED, TOKEN_MISSING, TOKEN_DENIED})
 
 ISSUES_PAGE = 100
+CONTROL_LIMIT = 5
 MAX_EVENT_PAGES = 10
 _ENV_VAR = "TPB_SENTRY_TOKEN"
 _PATH_OK = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+$")
@@ -351,6 +360,18 @@ def _issue_row(raw: dict) -> dict:
             "count": raw.get("count"), "status": raw.get("status"), "permalink": raw.get("permalink")}
 
 
+def _project_id(client: ReadOnlyClient, org: str, project: str) -> str:
+    """The numeric id of a project slug (one GET per client; the control reuses it)."""
+    cache = client.__dict__.setdefault("_project_ids", {})
+    if project not in cache:
+        data, _ = _get_json(client, f"/api/0/projects/{quote(org)}/{quote(project)}/", f"project {project}")
+        pid = data.get("id") if isinstance(data, dict) else None
+        if not pid:
+            raise _Unknown(f"Sentry's answer for project {project} had no id")
+        cache[project] = pid
+    return cache[project]
+
+
 def search_issues(client: ReadOnlyClient, *, org: str, query: str, start: datetime, end: datetime,
                   project: str | None = None, environment: str | None = None,
                   new_only: bool = False) -> dict:
@@ -362,11 +383,7 @@ def search_issues(client: ReadOnlyClient, *, org: str, query: str, start: dateti
     if environment:
         params["environment"] = environment
     if project:
-        data, _ = _get_json(client, f"/api/0/projects/{quote(org)}/{quote(project)}/", f"project {project}")
-        pid = data.get("id") if isinstance(data, dict) else None
-        if not pid:
-            raise _Unknown(f"Sentry's answer for project {project} had no id")
-        params["project"] = pid
+        params["project"] = _project_id(client, org, project)
     data, resp = _get_json(client, f"/api/0/organizations/{quote(org)}/issues/", "the issue search", params)
     if not isinstance(data, list):
         raise _Unknown("Sentry's issue search answer was not a list")
@@ -386,6 +403,50 @@ def search_issues(client: ReadOnlyClient, *, org: str, query: str, start: dateti
     plus = "+" if more else ""
     return _result(FOUND, f"sentry: found {n}{plus} issue(s) {desc}", count=n, at_least=more,
                    issues=rows, query=query, project=project, start=_iso(start), end=_iso(end))
+
+
+def _control_not_checked(reason: str) -> dict:
+    return {"checked": False, "issues_seen": None, "capped": False, "reason": reason,
+            "line": f"control: not checked ({reason}): ingestion unverified"}
+
+
+def control_issues(client: ReadOnlyClient, *, org: str, start: datetime, end: datetime,
+                   project: str | None = None, environment: str | None = None,
+                   main_state: str | None = None) -> dict:
+    """Is the project sending anything at all? Any issue seen in the window, no query
+    filter, at most :data:`CONTROL_LIMIT` rows. Never raises; a failed read is
+    ``checked: False`` with the reason, never 0."""
+    scope = f"project {project}" if project else "all projects"
+    if environment:
+        scope += f", {environment}"
+    try:
+        params: dict[str, Any] = {"query": "", "start": _iso(start), "end": _iso(end),
+                                  "limit": CONTROL_LIMIT, "sort": "date"}
+        if environment:
+            params["environment"] = environment
+        if project:
+            params["project"] = _project_id(client, org, project)
+        data, resp = _get_json(client, f"/api/0/organizations/{quote(org)}/issues/",
+                               "the control issue search", params)
+        if not isinstance(data, list):
+            raise _Unknown("Sentry's control issue search answer was not a list")
+    except _Unknown as e:
+        return _control_not_checked(redact(e, client.token))
+    except SentryWriteRefused:
+        raise
+    except Exception as e:  # noqa: BLE001 — never lose the main answer to the control
+        return _control_not_checked(redact(f"unexpected {type(e).__name__}: {e}", client.token))
+    n = sum(1 for i in data if isinstance(i, dict))
+    capped = n >= CONTROL_LIMIT or _next_url(resp) is not None
+    if n == 0:
+        line = f"control: 0 issues in window (ingestion unverified): {scope} had no issues at all"
+        if main_state == NONE_FOUND:
+            line += ', so "none found" cannot tell no match from a build that sends nothing to Sentry'
+        return {"checked": True, "issues_seen": 0, "capped": False, "reason": None, "line": line}
+    line = f"control: {n}{'+' if capped else ''} issue(s) seen in window ({scope}, no query filter)"
+    if main_state == NONE_FOUND:
+        line += ': the project is ingesting, so "none found" is a real no-match'
+    return {"checked": True, "issues_seen": n, "capped": capped, "reason": None, "line": line}
 
 
 def issue_events(client: ReadOnlyClient, *, org: str, issue: str, start: datetime, end: datetime,
@@ -421,12 +482,18 @@ def issue_events(client: ReadOnlyClient, *, org: str, issue: str, start: datetim
 
 def check(*, query: str | None = None, issue: str | None = None, project: str | None = None,
           since: str = "24h", until: str | None = None, environment: str | None = None,
-          new_only: bool = False, runner: Runner | None = None,
+          new_only: bool = False, control: bool = False, runner: Runner | None = None,
           transport: httpx.BaseTransport | None = None, now: datetime | None = None) -> dict:
     """One read-only Sentry lookup. Never raises (bad arguments aside, which are
-    ValueError before anything is read); every failure is ``unknown``."""
+    ValueError before anything is read); every failure is ``unknown``.
+
+    ``control=True`` (with ``query``) adds a ``control`` dict: one more GET for
+    any issue in the same project and window (see :func:`control_issues`). It
+    never changes ``state``. Without it the result is exactly as before."""
     if (query is None) == (issue is None):
         raise ValueError("give --query or --issue (one of them)")
+    if control and issue is not None:
+        raise ValueError("--control works with --query (it checks the project the search ran in)")
     if project is not None and not _SLUG_OK.match(project):
         raise ValueError(f"--project {project!r} is not a slug")
     if issue is not None and not _ISSUE_OK.match(issue):
@@ -439,7 +506,10 @@ def check(*, query: str | None = None, issue: str | None = None, project: str | 
     tok = read_token(runner=runner)
     if tok.state != TOKEN_OK or tok.token is None:
         prefix = f"needs-sentry ({owner()}): " if tok.state in OWNER_STATES else ""
-        return _unknown(prefix + tok.reason, token_state=tok.state)
+        out = _unknown(prefix + tok.reason, token_state=tok.state)
+        if control:
+            out["control"] = _control_not_checked(prefix + tok.reason)
+        return out
     token = tok.token
     try:
         with ReadOnlyClient(settings.sentry_base_url, token, timeout=settings.sentry_timeout_seconds,
@@ -448,14 +518,24 @@ def check(*, query: str | None = None, issue: str | None = None, project: str | 
             if issue is not None:
                 return issue_events(client, org=org, issue=issue, start=start, end=end,
                                     environment=environment)
-            return search_issues(client, org=org, query=query or "", start=start, end=end,
-                                 project=project, environment=environment, new_only=new_only)
+            try:
+                out = search_issues(client, org=org, query=query or "", start=start, end=end,
+                                    project=project, environment=environment, new_only=new_only)
+            except _Unknown as e:
+                out = _unknown(redact(e, token), token_state=TOKEN_OK)
+            if control:
+                out["control"] = control_issues(client, org=org, start=start, end=end, project=project,
+                                                environment=environment, main_state=out["state"])
+            return out
     except _Unknown as e:
         return _unknown(redact(e, token), token_state=TOKEN_OK)
     except SentryWriteRefused:
         raise
     except Exception as e:  # noqa: BLE001 — an unexpected failure is still only "unknown"
-        return _unknown(redact(f"unexpected {type(e).__name__}: {e}", token), token_state=TOKEN_OK)
+        out = _unknown(redact(f"unexpected {type(e).__name__}: {e}", token), token_state=TOKEN_OK)
+        if control and issue is None:
+            out["control"] = _control_not_checked(out["reason"])
+        return out
     finally:
         del token
 
