@@ -90,8 +90,12 @@ On macOS you can run both always-on instead: `ops/launchd/install-servers.sh`
 installs LaunchAgents that start them at login and restart them on a crash,
 plus a once-a-minute health check that sends a macOS notification when either
 goes down or recovers (with times in `~/Library/Logs/jira-testplan-health.log`).
-Restart after `uv sync` / `npm install` with `ops/launchd/restart-servers.sh`;
-undo with `ops/launchd/uninstall-servers.sh`.
+Restart after a push, `uv sync` or `npm install` with
+`ops/launchd/restart-servers.sh`: it fast-forwards the served checkout to
+`origin/main` first and refuses (exit 3) when it can't confirm that checkout is
+current, or (exit 4) while a UAT run is live. `--allow-stale` restarts anyway,
+`--no-pull` skips the fetch for an emergency restart. Undo with
+`ops/launchd/uninstall-servers.sh`.
 
 → Every setting, including the four that describe your team:
 **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)**
