@@ -31,7 +31,7 @@ from glob import glob
 from pathlib import Path
 from typing import Any
 
-from .swarm_radar import _e
+from .swarm_radar import _e, _incidental
 
 # Panel states, worst first for the overall roll-up.
 OK, ATTENTION, ALERT, PARTIAL, UNKNOWN, STALE = "ok", "attention", "alert", "partial", "unknown", "stale"
@@ -487,6 +487,8 @@ def _hotspot(prs: list) -> dict | None:
         ov = pr.get("overlap") or {}
         for o in ov.get("with") or []:
             for f in (o or {}).get("shared") or []:
+                if _incidental(str(f)):  # docs/manifests: the radar's own "incidental" rule
+                    continue
                 touch.setdefault((str(pr.get("repo")), str(f)), set()).update({pr.get("url"), o.get("url")})
     if not touch:
         return None
