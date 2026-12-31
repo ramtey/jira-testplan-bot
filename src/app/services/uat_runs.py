@@ -414,6 +414,11 @@ async def read_ticket_builds(ticket_key: str, *, jira: JiraClient | None = None,
     deploy_state = await plan_service._read_deploy_state(dev, deployments)
     targets = build_targets(prs, None, deploy_state,
                             deployments.get("deployments_repos") or settings.deployments_repos)
+    # Which part of each change is a mobile app (SK-3488): the sign-off
+    # deploy check notes a mobile-only change instead of reading a deploy.
+    from .. import mobile_build
+
+    await mobile_build.annotate_mobile_apps(targets)
     # Why a repo may show no deploy entry although it has a source: discovery
     # could not read a deployments repo, or the read itself failed (the reader
     # returns [] then). Said, so "no source" is never read as "nothing to check".

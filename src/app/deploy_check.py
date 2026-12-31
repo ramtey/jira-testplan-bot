@@ -21,7 +21,9 @@ never from a comment. Per repo it is one of:
   environment. Said in the row, but not a warning: the bot has nothing to
   read, and most mobile repos are in this state on every ticket;
 * ``not_applicable``: app-store builds (ios, android) are not deployed to an
-  environment;
+  environment, and neither is a monorepo's Expo/React Native app: a change
+  only in one (``target["mobile_app"]``, SK-3488) is noted as a
+  local/TestFlight mobile build, while a mixed change still checks the rest;
 * ``wrong_build`` (uat on integ only, n30): the fix may be there, but integ
   runs a build from another branch line (``featureforms-reskin-climb-c78477f``,
   not ``dev-…``), so results may not reflect the fix (``build_line``). A tag
@@ -146,6 +148,10 @@ def _unknown_reason(copies: list[dict]) -> str:
     return "; ".join(reasons)
 
 
+def _dirs(mobile: dict) -> str:
+    return ", ".join(d or "the repo root" for d in mobile.get("dirs") or []) or "a mobile app"
+
+
 def _pr_why(p: dict) -> str:
     if p.get("reason"):
         return p["reason"]
@@ -206,6 +212,17 @@ def _repo_entry(target: dict, build: dict | None, families: list[str], step: str
     if not matched and (target.get("gate") or {}).get("set_aside"):
         return done("not_checked", f"{name}: no linked PR is this ticket's change, so its deploy "
                                    "was not checked")
+    mobile = target.get("mobile_app") or {}
+    if mobile.get("only"):
+        # SK-3488: an Expo/React Native app inside a monorepo (apps/agent-coach)
+        # reaches testers as a local or TestFlight build; the repo's container
+        # deploys never carry it.
+        return done("not_applicable", f"{name}: the change is only in the mobile app "
+                                      f"({_dirs(mobile)}), which ships as a local/TestFlight mobile "
+                                      "build, not a deploy, so no deploy was checked")
+    if mobile.get("changed"):
+        out["notes"].append(f"{name}: the mobile app part of the change ({_dirs(mobile)}) ships as a "
+                            "local/TestFlight mobile build; the deploy check covers the rest")
     if not commit:
         return done("unconfirmed", f"couldn't confirm deploy of {name}: no merge commit to look for")
 

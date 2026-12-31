@@ -1,0 +1,491 @@
+{
+ "read_at": "2026-12-31",
+ "deploy_state": [
+  {
+   "repo": "example-org/agent-coach",
+   "env": "integ-west (agent-coach-api)",
+   "source": "example-org/app-deployments/mobile/agent-coach-api/integ-west/values.yaml",
+   "tag": "main-ba24f79",
+   "deployed_commit": "ba24f79",
+   "error": null,
+   "prs": [
+    {
+     "number": 220,
+     "url": "https://github.com/example-org/agent-coach/pull/220",
+     "included": false,
+     "detail": "",
+     "ships": null
+    },
+    {
+     "number": 219,
+     "url": "https://github.com/example-org/agent-coach/pull/219",
+     "included": false,
+     "detail": "",
+     "ships": null
+    },
+    {
+     "number": 215,
+     "url": "https://github.com/example-org/agent-coach/pull/215",
+     "included": false,
+     "detail": "",
+     "ships": null
+    },
+    {
+     "number": 213,
+     "url": "https://github.com/example-org/agent-coach/pull/213",
+     "included": false,
+     "detail": "",
+     "ships": null
+    }
+   ],
+   "role": "serving",
+   "hosts": [
+    "integ-agent-coach.example.com"
+   ],
+   "signals": [
+    "line 18: host: integ-agent-coach.example.com"
+   ],
+   "service": null,
+   "kind": null,
+   "context": null,
+   "dockerfile": null,
+   "ships": null,
+   "source_commit": {
+    "sha": "6e51412b87f97c816d076aef87b57cc8c68845ef",
+    "date": "2026-12-14T21:36:26Z"
+   }
+  },
+  {
+   "repo": "example-org/agent-coach",
+   "env": "staging-west (agent-coach-api)",
+   "source": "example-org/app-deployments/mobile/agent-coach-api/staging-west/values.yaml",
+   "tag": "main-ba24f79",
+   "deployed_commit": "ba24f79",
+   "error": null,
+   "prs": [
+    {
+     "number": 220,
+     "url": "https://github.com/example-org/agent-coach/pull/220",
+     "included": false,
+     "detail": "",
+     "ships": null
+    },
+    {
+     "number": 219,
+     "url": "https://github.com/example-org/agent-coach/pull/219",
+     "included": false,
+     "detail": "",
+     "ships": null
+    },
+    {
+     "number": 215,
+     "url": "https://github.com/example-org/agent-coach/pull/215",
+     "included": false,
+     "detail": "",
+     "ships": null
+    },
+    {
+     "number": 213,
+     "url": "https://github.com/example-org/agent-coach/pull/213",
+     "included": false,
+     "detail": "",
+     "ships": null
+    }
+   ],
+   "role": "serving",
+   "hosts": [
+    "staging-agent-coach.example.com"
+   ],
+   "signals": [
+    "line 16: host: staging-agent-coach.example.com"
+   ],
+   "service": null,
+   "kind": null,
+   "context": null,
+   "dockerfile": null,
+   "ships": null,
+   "source_commit": {
+    "sha": "40a28d577b8f6c0cf4ea66406a0d68f84692263a",
+    "date": "2026-12-14T21:39:32Z"
+   }
+  },
+  {
+   "repo": "example-org/agent-coach",
+   "env": "prod-west (agent-coach-api)",
+   "source": "example-org/app-deployments/mobile/agent-coach-api/prod-west/values.yaml",
+   "tag": "main-3bf90fa",
+   "deployed_commit": "3bf90fa",
+   "error": null,
+   "prs": [
+    {
+     "number": 220,
+     "url": "https://github.com/example-org/agent-coach/pull/220",
+     "included": false,
+     "detail": "",
+     "ships": null
+    },
+    {
+     "number": 219,
+     "url": "https://github.com/example-org/agent-coach/pull/219",
+     "included": false,
+     "detail": "",
+     "ships": null
+    },
+    {
+     "number": 215,
+     "url": "https://github.com/example-org/agent-coach/pull/215",
+     "included": false,
+     "detail": "",
+     "ships": null
+    },
+    {
+     "number": 213,
+     "url": "https://github.com/example-org/agent-coach/pull/213",
+     "included": false,
+     "detail": "",
+     "ships": null
+    }
+   ],
+   "role": "serving",
+   "hosts": [
+    "agent-coach.example.com"
+   ],
+   "signals": [
+    "line 31: host: agent-coach.example.com"
+   ],
+   "service": null,
+   "kind": null,
+   "context": null,
+   "dockerfile": null,
+   "ships": null,
+   "source_commit": {
+    "sha": "16df6d6247cb2f1d8da4e236cb3b9baf5e1baabd",
+    "date": "2026-12-04T18:38:35Z"
+   }
+  },
+  {
+   "repo": "example-org/agent-coach",
+   "env": "integ-west (agent-coach-admin-ui)",
+   "source": "example-org/app-deployments/mobile/agent-coach-admin-ui/integ-west/values.yaml",
+   "tag": "main-ba24f79",
+   "deployed_commit": "ba24f79",
+   "error": null,
+   "prs": [
+    {
+     "number": 220,
+     "url": "https://github.com/example-org/agent-coach/pull/220",
+     "included": false,
+     "detail": "",
+     "ships": null
+    },
+    {
+     "number": 219,
+     "url": "https://github.com/example-org/agent-coach/pull/219",
+     "included": false,
+     "detail": "",
+     "ships": null
+    },
+    {
+     "number": 215,
+     "url": "https://github.com/example-org/agent-coach/pull/215",
+     "included": false,
+     "detail": "",
+     "ships": null
+    },
+    {
+     "number": 213,
+     "url": "https://github.com/example-org/agent-coach/pull/213",
+     "included": false,
+     "detail": "",
+     "ships": null
+    }
+   ],
+   "role": "serving",
+   "hosts": [
+    "agent-coach-admin-integ.example.com"
+   ],
+   "signals": [
+    "line 30: host: agent-coach-admin-integ.example.com"
+   ],
+   "service": null,
+   "kind": null,
+   "context": null,
+   "dockerfile": null,
+   "ships": null,
+   "source_commit": {
+    "sha": "a0e8db7d9a24f909bc08efc741ac4089bd838662",
+    "date": "2026-12-14T21:35:59Z"
+   }
+  },
+  {
+   "repo": "example-org/agent-coach",
+   "env": "staging-west (agent-coach-admin-ui)",
+   "source": "example-org/app-deployments/mobile/agent-coach-admin-ui/staging-west/values.yaml",
+   "tag": "main-ba24f79",
+   "deployed_commit": "ba24f79",
+   "error": null,
+   "prs": [
+    {
+     "number": 220,
+     "url": "https://github.com/example-org/agent-coach/pull/220",
+     "included": false,
+     "detail": "",
+     "ships": null
+    },
+    {
+     "number": 219,
+     "url": "https://github.com/example-org/agent-coach/pull/219",
+     "included": false,
+     "detail": "",
+     "ships": null
+    },
+    {
+     "number": 215,
+     "url": "https://github.com/example-org/agent-coach/pull/215",
+     "included": false,
+     "detail": "",
+     "ships": null
+    },
+    {
+     "number": 213,
+     "url": "https://github.com/example-org/agent-coach/pull/213",
+     "included": false,
+     "detail": "",
+     "ships": null
+    }
+   ],
+   "role": "serving",
+   "hosts": [
+    "agent-coach-admin-staging.example.com"
+   ],
+   "signals": [
+    "line 30: host: agent-coach-admin-staging.example.com"
+   ],
+   "service": null,
+   "kind": null,
+   "context": null,
+   "dockerfile": null,
+   "ships": null,
+   "source_commit": {
+    "sha": "67de04f0f51f77f2e0f9f40a3dd12b36d05324d1",
+    "date": "2026-12-14T21:37:59Z"
+   }
+  },
+  {
+   "repo": "example-org/agent-coach",
+   "env": "prod-west (agent-coach-admin-ui)",
+   "source": "example-org/app-deployments/mobile/agent-coach-admin-ui/prod-west/values.yaml",
+   "tag": "main-3bf90fa",
+   "deployed_commit": "3bf90fa",
+   "error": null,
+   "prs": [
+    {
+     "number": 220,
+     "url": "https://github.com/example-org/agent-coach/pull/220",
+     "included": false,
+     "detail": "",
+     "ships": null
+    },
+    {
+     "number": 219,
+     "url": "https://github.com/example-org/agent-coach/pull/219",
+     "included": false,
+     "detail": "",
+     "ships": null
+    },
+    {
+     "number": 215,
+     "url": "https://github.com/example-org/agent-coach/pull/215",
+     "included": false,
+     "detail": "",
+     "ships": null
+    },
+    {
+     "number": 213,
+     "url": "https://github.com/example-org/agent-coach/pull/213",
+     "included": false,
+     "detail": "",
+     "ships": null
+    }
+   ],
+   "role": "serving",
+   "hosts": [
+    "agent-coach-admin.example.com"
+   ],
+   "signals": [
+    "line 33: host: agent-coach-admin.example.com"
+   ],
+   "service": null,
+   "kind": null,
+   "context": null,
+   "dockerfile": null,
+   "ships": null,
+   "source_commit": {
+    "sha": "0b3c53fad2e9e4e80fdd83244c87bce3e5e6918a",
+    "date": "2026-12-04T18:38:43Z"
+   }
+  },
+  {
+   "repo": "example-org/agent-coach",
+   "env": "integ-west (ayce-public-ui)",
+   "source": "example-org/app-deployments/mobile/ayce-public-ui/integ-west/values.yaml",
+   "tag": "main-ba24f79",
+   "deployed_commit": "ba24f79",
+   "error": null,
+   "prs": [
+    {
+     "number": 220,
+     "url": "https://github.com/example-org/agent-coach/pull/220",
+     "included": false,
+     "detail": "",
+     "ships": null
+    },
+    {
+     "number": 219,
+     "url": "https://github.com/example-org/agent-coach/pull/219",
+     "included": false,
+     "detail": "",
+     "ships": null
+    },
+    {
+     "number": 215,
+     "url": "https://github.com/example-org/agent-coach/pull/215",
+     "included": false,
+     "detail": "",
+     "ships": null
+    },
+    {
+     "number": 213,
+     "url": "https://github.com/example-org/agent-coach/pull/213",
+     "included": false,
+     "detail": "",
+     "ships": null
+    }
+   ],
+   "role": "serving",
+   "hosts": [
+    "integ-ayce.example.com"
+   ],
+   "signals": [
+    "line 21: host: integ-ayce.example.com"
+   ],
+   "service": null,
+   "kind": null,
+   "context": null,
+   "dockerfile": null,
+   "ships": null,
+   "source_commit": {
+    "sha": "fd1bafac23c0e491e7cb080b5d40a859e4ec672d",
+    "date": "2026-12-14T21:36:21Z"
+   }
+  },
+  {
+   "repo": "example-org/agent-coach",
+   "env": "staging-west (ayce-public-ui)",
+   "source": "example-org/app-deployments/mobile/ayce-public-ui/staging-west/values.yaml",
+   "tag": "main-ba24f79",
+   "deployed_commit": "ba24f79",
+   "error": null,
+   "prs": [
+    {
+     "number": 220,
+     "url": "https://github.com/example-org/agent-coach/pull/220",
+     "included": false,
+     "detail": "",
+     "ships": null
+    },
+    {
+     "number": 219,
+     "url": "https://github.com/example-org/agent-coach/pull/219",
+     "included": false,
+     "detail": "",
+     "ships": null
+    },
+    {
+     "number": 215,
+     "url": "https://github.com/example-org/agent-coach/pull/215",
+     "included": false,
+     "detail": "",
+     "ships": null
+    },
+    {
+     "number": 213,
+     "url": "https://github.com/example-org/agent-coach/pull/213",
+     "included": false,
+     "detail": "",
+     "ships": null
+    }
+   ],
+   "role": "serving",
+   "hosts": [
+    "staging-ayce.example.com"
+   ],
+   "signals": [
+    "line 21: host: staging-ayce.example.com"
+   ],
+   "service": null,
+   "kind": null,
+   "context": null,
+   "dockerfile": null,
+   "ships": null,
+   "source_commit": {
+    "sha": "32e81891a147d5fb9655c755fa9bea2942911677",
+    "date": "2026-12-14T21:39:01Z"
+   }
+  },
+  {
+   "repo": "example-org/agent-coach",
+   "env": "prod-west (ayce-public-ui)",
+   "source": "example-org/app-deployments/mobile/ayce-public-ui/prod-west/values.yaml",
+   "tag": "main-3bf90fa",
+   "deployed_commit": "3bf90fa",
+   "error": null,
+   "prs": [
+    {
+     "number": 220,
+     "url": "https://github.com/example-org/agent-coach/pull/220",
+     "included": false,
+     "detail": "",
+     "ships": null
+    },
+    {
+     "number": 219,
+     "url": "https://github.com/example-org/agent-coach/pull/219",
+     "included": false,
+     "detail": "",
+     "ships": null
+    },
+    {
+     "number": 215,
+     "url": "https://github.com/example-org/agent-coach/pull/215",
+     "included": false,
+     "detail": "",
+     "ships": null
+    },
+    {
+     "number": 213,
+     "url": "https://github.com/example-org/agent-coach/pull/213",
+     "included": false,
+     "detail": "",
+     "ships": null
+    }
+   ],
+   "role": "serving",
+   "hosts": [
+    "ayce.example.com"
+   ],
+   "signals": [
+    "line 25: host: ayce.example.com"
+   ],
+   "service": null,
+   "kind": null,
+   "context": null,
+   "dockerfile": null,
+   "ships": null,
+   "source_commit": {
+    "sha": "d603f4c96d3ec7480b8f2bd7774e2b42d895332f",
+    "date": "2026-12-04T18:38:49Z"
+   }
+  }
+ ]
+}

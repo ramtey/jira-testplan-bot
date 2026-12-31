@@ -381,6 +381,14 @@ def no_live_deploy_reads(monkeypatch: pytest.MonkeyPatch):
                 "targets": [], "builds": [], "pr_count": 0, "deploy_errors": []}
 
     monkeypatch.setattr(uat_runs, "read_ticket_builds", _no_prs)
+    # The real read (tests that restore it) lists each repo's tree to find
+    # mobile apps (SK-3488). None = could not read: the path-name fallback.
+    from src.app import mobile_build
+
+    async def _no_tree(repo, ref):
+        return None
+
+    monkeypatch.setattr(mobile_build, "_read_app_tree", _no_tree)
     deploy_check.clear_cache()
     yield
     deploy_check.clear_cache()

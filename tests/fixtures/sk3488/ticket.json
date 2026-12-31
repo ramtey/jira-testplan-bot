@@ -1,0 +1,180 @@
+{
+ "ticket_key": "SK-3488",
+ "note": "Read 2026-12-31 from Jira dev info + GitHub; org renamed, PR bodies/comments/authors dropped.",
+ "pull_requests": [
+  {
+   "number": 220,
+   "repository": "example-org/agent-coach",
+   "status": "MERGED",
+   "url": "https://github.com/example-org/agent-coach/pull/220",
+   "title": "ci(api): run agent-coach-api tests in GitHub Actions and add FeedbackContext relaunch test",
+   "source_branch": "ci/n76a-api-tests-and-feedback-relaunch-regression",
+   "destination_branch": "main",
+   "merge_commit_sha": "4187b10ea765bd22e5c4244ab4b38c0eeed783a2",
+   "merged_at": "2026-12-29T21:37:08Z",
+   "head_sha": "44a39b1b5086d7b49b53d90b966fbc0158bb71cd",
+   "base_sha": "5c87631478dce85686cc9a500c84df8f122c1138",
+   "ticket_keys": [
+    "SK-3488"
+   ],
+   "ticket_match": "none",
+   "ticket_match_reason": "neither its branch, title nor commits name SK-3488",
+   "files_changed": [
+    {
+     "filename": ".github/workflows/api-tests.yml"
+    },
+    {
+     "filename": "apps/agent-coach/context/FeedbackContext.relaunch.test.tsx"
+    }
+   ]
+  },
+  {
+   "number": 219,
+   "repository": "example-org/agent-coach",
+   "status": "MERGED",
+   "url": "https://github.com/example-org/agent-coach/pull/219",
+   "title": "fix(feedback): wait for submitted feedback query before showing modal on relaunch (SK-3488)",
+   "source_branch": "fix/sk-3488-feedback-relaunch",
+   "destination_branch": "main",
+   "merge_commit_sha": "5c87631478dce85686cc9a500c84df8f122c1138",
+   "merged_at": "2026-12-29T16:52:44Z",
+   "head_sha": "d651337b9e9f615c91363db2a398c4fafe39927e",
+   "base_sha": "c6f5f48c760b3a340fe397337c5b614e6e885b30",
+   "ticket_keys": [
+    "SK-3488"
+   ],
+   "ticket_match": "branch",
+   "ticket_match_reason": "branch starts with SK-3488",
+   "files_changed": [
+    {
+     "filename": "apps/agent-coach/context/FeedbackContext.test.tsx"
+    },
+    {
+     "filename": "apps/agent-coach/context/FeedbackContext.tsx"
+    },
+    {
+     "filename": "apps/agent-coach/hooks/db/feedback/useGetSubmittedFeedback.ts"
+    },
+    {
+     "filename": "apps/agent-coach/hooks/db/feedback/useSubmitFeedback.test.tsx"
+    },
+    {
+     "filename": "apps/agent-coach/hooks/db/feedback/useSubmitFeedback.ts"
+    }
+   ]
+  },
+  {
+   "number": 215,
+   "repository": "example-org/agent-coach",
+   "status": "MERGED",
+   "url": "https://github.com/example-org/agent-coach/pull/215",
+   "title": "SK-3488 test: cover the feedback sheet without the LaunchDarkly rollout flag",
+   "source_branch": "test/sk-3488-feedback-context-no-ld-gate",
+   "destination_branch": "main",
+   "merge_commit_sha": "e55b15b204c6875c0eddcb218a822cd38486f6fa",
+   "merged_at": "2026-12-21T22:23:33Z",
+   "head_sha": "376b25360705d300b640ca72b7c98bafcbf1234a",
+   "base_sha": "e1d8f5270a28768eff09f32023b8147d5313c434",
+   "ticket_keys": [
+    "SK-3488"
+   ],
+   "ticket_match": "branch",
+   "ticket_match_reason": "branch starts with SK-3488",
+   "files_changed": [
+    {
+     "filename": "apps/agent-coach/config/launchdarkly.test.ts"
+    },
+    {
+     "filename": "apps/agent-coach/context/FeedbackContext.test.tsx"
+    }
+   ]
+  },
+  {
+   "number": 213,
+   "repository": "example-org/agent-coach",
+   "status": "MERGED",
+   "url": "https://github.com/example-org/agent-coach/pull/213",
+   "title": "SK-3488 chore: remove the Coach feedback rollout flag",
+   "source_branch": "chore/ld-cleanup-agent-coach",
+   "destination_branch": "main",
+   "merge_commit_sha": "e1d8f5270a28768eff09f32023b8147d5313c434",
+   "merged_at": "2026-12-18T23:30:59Z",
+   "head_sha": "9b369b76e9c8ed11f6dcd56011b9928fd933ef95",
+   "base_sha": "be50a55b6a786a4bf9fdd4881e533ded4c56cdda",
+   "ticket_keys": [
+    "SK-3488"
+   ],
+   "ticket_match": "title",
+   "ticket_match_reason": "title starts with SK-3488",
+   "files_changed": [
+    {
+     "filename": "apps/agent-coach/config/launchdarkly.ts"
+    },
+    {
+     "filename": "apps/agent-coach/context/FeedbackContext.tsx"
+    }
+   ]
+  },
+  {
+   "number": 168,
+   "repository": "example-org/infra-aws",
+   "status": "MERGED",
+   "url": "https://github.com/example-org/infra-aws/pull/168",
+   "title": "fix(iam): add a log-upload role for Agent Coach's verify-release-commit step",
+   "source_branch": "fix/argo-agent-coach-verify-logs",
+   "destination_branch": "master",
+   "merge_commit_sha": "84b5ae7c6ad9c712a1440808781422c203261305",
+   "merged_at": "2026-12-29T18:28:51Z",
+   "head_sha": "9d3359cf12caa8fb9c9b2b172f7c897a687c1931",
+   "base_sha": "5bafbda89970f9d1c99f0e8f5568356aa312cd9e",
+   "ticket_keys": [
+    "SK-3488"
+   ],
+   "ticket_match": "none",
+   "ticket_match_reason": "neither its branch, title nor commits name SK-3488",
+   "files_changed": [
+    {
+     "filename": "docs/threat-model.md"
+    },
+    {
+     "filename": "env/ops/argo.tf"
+    }
+   ]
+  },
+  {
+   "number": 635,
+   "repository": "example-org/app-deployments",
+   "status": "MERGED",
+   "url": "https://github.com/example-org/app-deployments/pull/635",
+   "title": "fix(mobile): give Agent Coach's verify-release-commit step its own log role",
+   "source_branch": "fix/mobile-agent-coach-verify-log-role",
+   "destination_branch": "master",
+   "merge_commit_sha": "2252dc8d20b6b6ae3691e78cdcd0d84459fae50c",
+   "merged_at": "2026-12-29T19:26:17Z",
+   "head_sha": "e9dc0d52701f6ba70290beb755511f20bbff7078",
+   "base_sha": "491b5166cdf579f1475756d65002b449145df15c",
+   "ticket_keys": [
+    "SK-3488"
+   ],
+   "ticket_match": "none",
+   "ticket_match_reason": "neither its branch, title nor commits name SK-3488",
+   "files_changed": [
+    {
+     "filename": "docs/threat-model.md"
+    },
+    {
+     "filename": "mobile/pipelines/agent-coach-admin-ui/values.yaml"
+    },
+    {
+     "filename": "mobile/pipelines/agent-coach-api/values.yaml"
+    },
+    {
+     "filename": "mobile/pipelines/ayce-public-ui/values.yaml"
+    },
+    {
+     "filename": "mobile/pipelines/values.yaml"
+    }
+   ]
+  }
+ ]
+}

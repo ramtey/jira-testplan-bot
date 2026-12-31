@@ -138,6 +138,104 @@ def is_mobile_case(case: dict, cfg: dict | None) -> bool:
     return bool(re.search(r"(?<![\w-])(?:expo|mobile|react-native)/[\w(]", text))
 
 
+# ---------------------------------------------------------------------------
+# Which part of a change is a mobile app (sign-off deploy check)
+# ---------------------------------------------------------------------------
+#
+# SK-3488: agent-coach is a monorepo. Its Expo app lives in ``apps/agent-coach``
+# beside the API and web apps that deploy to integ as containers. The change
+# touched only the Expo app, but its ``.tsx`` files made the repo read as
+# ``web`` and ``apps/agent-coach`` is no ``_MOBILE_DIRS`` name, so the deploy
+# check compared it with the API and admin-ui deploys and asked for a
+# "proceed anyway". The app's own files say what it is: an Expo/React Native
+# project has ``eas.json``, ``app.config.*`` or ``metro.config.*`` in its root.
+
+_APP_MARKER = re.compile(r"^(eas\.json|app\.config\.[cm]?[jt]s|metro\.config\.[cm]?[jt]s)$")
+_CODE_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".json")
+
+
+def app_dirs_from_tree(tree: list[str]) -> list[str]:
+    """Root directories of the Expo/React Native apps in a repo tree.
+
+    The repo root (``""``) counts only when no nested app is found: a
+    monorepo's root ``eas.json`` configures its apps, it is not one.
+    """
+    dirs = set()
+    for p in tree or []:
+        if "node_modules/" in p or not _APP_MARKER.match(posixpath.basename(p)):
+            continue
+        dirs.add(posixpath.dirname(p))
+    nested = sorted(d for d in dirs if d)
+    return nested or ([""] if "" in dirs else [])
+
+
+def app_dirs_from_paths(paths: list[str]) -> list[str]:
+    """The fallback when the tree cannot be read: each changed path's prefix up
+    to its first ``_MOBILE_DIRS`` directory (``apps/expo``, ``mobile``)."""
+    dirs = []
+    for p in paths or []:
+        parts = posixpath.dirname(p).split("/")
+        for i, part in enumerate(parts):
+            if part in _MOBILE_DIRS:
+                d = "/".join(parts[:i + 1])
+                if d not in dirs:
+                    dirs.append(d)
+                break
+    return dirs
+
+
+def _in_dir(path: str, d: str) -> bool:
+    return d == "" or path == d or path.startswith(d.rstrip("/") + "/")
+
+
+def classify_change(changed: list[str], dirs: list[str]) -> dict:
+    """Which of a repo's changed files are in a mobile app.
+
+    ``only`` is true when every file that ships is in one: then no deploy of
+    the repo carries the change. Files that ship in nothing (``.github/``,
+    docs, tests outside the app) are left out of both sides, so a CI workflow
+    beside an app change does not make it mixed. A file of any other part of
+    the repo makes it mixed, and that part's deploy is still checked.
+    """
+    from .build_targets import _NON_SHIPPING, is_test_or_doc_path
+
+    shipping = [f for f in changed or [] if f and not _NON_SHIPPING.search(f)]
+    mobile = [f for f in shipping if any(_in_dir(f, d) for d in dirs)]
+    other = [f for f in shipping if f not in mobile and not is_test_or_doc_path(f)]
+    hit = [d for d in dirs if any(_in_dir(f, d) for f in mobile)]
+    return {"dirs": hit, "changed": mobile, "other": other, "only": bool(mobile) and not other}
+
+
+async def _read_app_tree(repo: str, ref: str) -> list[str] | None:
+    """The repo tree at `ref`, or None when it could not be read. One place,
+    so tests keep it off GitHub (``tests/conftest.py``)."""
+    from .github_client import GitHubClient
+
+    return await GitHubClient().list_tree(repo, ref)
+
+
+async def annotate_mobile_apps(targets: list[dict]) -> None:
+    """Set ``target["mobile_app"]`` (``classify_change`` plus ``source``) on
+    every non-native target whose change could be in a JS/TS mobile app.
+
+    ``source`` is ``tree`` when the app roots came from the repo tree, else
+    ``paths`` (the tree could not be read; only ``_MOBILE_DIRS`` names count,
+    so an unread tree never makes a change read as mobile-only by guess).
+    Never raises.
+    """
+    for t in targets or []:
+        changed = list(t.get("changed") or [])
+        if t.get("platform") in APP_PLATFORMS or not any(f.endswith(_CODE_EXTS) for f in changed):
+            continue
+        tree = None
+        try:
+            tree = await _read_app_tree(t.get("repo") or "", t.get("commit") or "HEAD")
+        except Exception as e:  # a failed read falls back to path names
+            logger.warning("app tree read failed for %s: %s", t.get("repo"), e)
+        dirs = app_dirs_from_tree(tree) if tree else app_dirs_from_paths(changed)
+        t["mobile_app"] = {**classify_change(changed, dirs), "source": "tree" if tree else "paths"}
+
+
 def fix_commits(target: dict) -> list[str]:
     """Every merged commit of the ticket's change in this repo."""
     gate = (target.get("gate") or {}).get("prs") or []
