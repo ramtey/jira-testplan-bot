@@ -26,7 +26,13 @@
 #
 # RESTART_SERVERS_REPO overrides the served checkout (tests);
 # RESTART_SERVERS_HEALTH_TIMEOUT is the health wait in seconds (default 90).
+# RESTART_SERVERS_REEXECED is set by the script itself: when step 2's
+# fast-forward rewrites this file, the shell would carry on with the OLD text,
+# so it re-runs the updated file once, with that guard set so it never loops.
 set -eu
+
+# Fingerprint of this file before step 2 can rewrite it.
+SELF_SUM=$(cksum < "$0" 2>/dev/null) || SELF_SUM=""
 
 ALLOW_STALE=0
 NO_PULL=0
@@ -34,7 +40,7 @@ for a in "$@"; do
   case "$a" in
     --allow-stale) ALLOW_STALE=1 ;;
     --no-pull) NO_PULL=1 ;;
-    -h|--help) sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "usage: restart-servers.sh [--allow-stale] [--no-pull]" >&2; exit 2 ;;
   esac
 done
@@ -123,6 +129,12 @@ else
         changed=$(g diff --name-only "$old" "$new" -- uv.lock frontend/package-lock.json)
         if [ -n "$changed" ]; then
           warn "dependencies changed ($(echo "$changed" | tr '\n' ' ' | sed 's/ $//')): run uv sync --frozen and/or npm --prefix frontend ci in $REPO, then restart again."
+        fi
+        now_sum=$(cksum < "$0" 2>/dev/null) || now_sum=""
+        if [ -z "${RESTART_SERVERS_REEXECED:-}" ] && [ -n "$SELF_SUM" ] && [ "$now_sum" != "$SELF_SUM" ]; then
+          say "the fast-forward changed this script; re-running the updated $0"
+          RESTART_SERVERS_REEXECED=1; export RESTART_SERVERS_REEXECED
+          exec sh "$0" "$@"
         fi
       else
         first=$(printf '%s\n' "$merge_err" | sed -n '/./{p;q;}')

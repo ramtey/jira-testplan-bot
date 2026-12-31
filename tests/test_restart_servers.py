@@ -304,3 +304,58 @@ def test_health_probes_use_localhost_not_ipv4_literal():
     assert "healthy http://localhost:5173/" in text
     assert "healthy http://localhost:8000/health" in text
     assert "127.0.0.1:5173" not in text
+
+
+# --- re-exec after the fast-forward rewrites the script -----------------------
+# The shell keeps running the text it started with, so a pull that changes
+# restart-servers.sh itself would otherwise run the old logic to the end.
+_MARKER = "echo 'restart-servers: NEW-SCRIPT-RAN'\n"
+
+
+def _served_script(env: dict) -> Path:
+    """Commit the real script into the repo and fast-forward the served clone to it."""
+    rel = "ops/launchd/restart-servers.sh"
+    (env["dev"] / rel).parent.mkdir(parents=True, exist_ok=True)
+    _commit(env["dev"], rel, SCRIPT.read_text())
+    _git(env["dev"], "push", "-q", "origin", "main")
+    _git(env["served"], "pull", "-q", "--ff-only", "origin", "main")
+    return env["served"] / rel
+
+
+def _run_served(env: dict, path: Path, *args: str, **extra: str) -> subprocess.CompletedProcess:
+    e = {**env["env"], **extra}
+    return subprocess.run(["sh", str(path), *args], capture_output=True, text=True, timeout=60, env=e)
+
+
+def test_fast_forward_that_changes_the_script_reexecs_it_once(env):
+    served = _served_script(env)
+    _commit(env["dev"], "ops/launchd/restart-servers.sh", SCRIPT.read_text() + _MARKER)
+    _git(env["dev"], "push", "-q", "origin", "main")
+    r = _run_served(env, served, "--allow-stale")
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.count("the fast-forward changed this script; re-running") == 1
+    assert r.stdout.count("NEW-SCRIPT-RAN") == 1
+    # the re-run keeps the args (--allow-stale is accepted) and finds the checkout current
+    assert "main is up to date with origin/main" in r.stdout
+    assert len(_restarted(env)) == 2
+
+
+def test_reexec_guard_set_means_no_reexec(env):
+    served = _served_script(env)
+    _commit(env["dev"], "ops/launchd/restart-servers.sh", SCRIPT.read_text() + _MARKER)
+    _git(env["dev"], "push", "-q", "origin", "main")
+    r = _run_served(env, served, RESTART_SERVERS_REEXECED="1")
+    assert r.returncode == 0, r.stderr
+    assert "re-running" not in r.stdout
+    assert "NEW-SCRIPT-RAN" not in r.stdout
+    assert len(_restarted(env)) == 2
+
+
+def test_fast_forward_that_leaves_the_script_alone_does_not_reexec(env):
+    served = _served_script(env)
+    _push(env)
+    r = _run_served(env, served)
+    assert r.returncode == 0, r.stderr
+    assert "fast-forwarded main" in r.stdout
+    assert "re-running" not in r.stdout
+    assert len(_restarted(env)) == 2
