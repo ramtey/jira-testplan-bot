@@ -96,7 +96,8 @@ def patterns() -> list[re.Pattern]:
 
 def protected_ids() -> set[str]:
     ids = {str(x) for x in settings.qa_cleanup_protected_ids}
-    for v in (settings.qa_fixture_digisign_template_id, settings.qa_fixture_digisign_envelope_id):
+    for v in (settings.qa_fixture_digisign_template_id, settings.qa_fixture_digisign_envelope_id,
+              settings.qa_fixture_digisign_mint_template_id, settings.qa_fixture_digisign_mint_envelope_id):
         if v.strip():
             ids.add(v.strip())
     return ids

@@ -437,8 +437,8 @@ MCP_LIST = {"mode": "list", "truncated": False, "templates": [
     {"templateId": MINT_TID, "name": "QA Fixture 2-role", "documentCount": 1, "signerRoleCount": 2,
      "createdDate": "2026-12-30T00:00:00Z"}]}
 MCP_DETAIL = {"mode": "detail", "templateId": MINT_TID, "name": "QA Fixture 2-role", "documents": [],
-              "roles": [{"position": 1, "role": "Seller", "title": "", "fieldCount": 1},
-                        {"position": 2, "role": "Buyer", "title": "", "fieldCount": 1}],
+              "roles": [{"position": 1, "role": "Signer", "title": "Seller/Landlord", "fieldCount": 1},
+                        {"position": 2, "role": "Signer", "title": "Buyer/Tenant", "fieldCount": 1}],
               "fieldsByType": [], "unassignedFieldCount": 0,
               "totals": {"documents": 1, "pages": 1, "roles": 2, "fields": 2}}
 MCP_ENVELOPE = {"envelopeId": MINT_EID, "status": "InProgress",
@@ -577,6 +577,17 @@ def test_minted_template_found_by_detail_counts_its_roles(minting):
         {"digisign_find_templates": lambda a: MCP_DETAIL if a.get("templateId") else trunc,
          "digisign_list_envelopes": {"envelopes": []}}, [])))["digisign-fixtures"]
     assert any(d.startswith("template: ") and f"{MINT_TID}: 2 signer roles" in d for d in fx["details"]), fx
+
+
+def test_minted_template_detail_does_not_count_copy_roles(minting):
+    trunc = {**MCP_LIST, "truncated": True, "templates": []}
+    one_signer = {**MCP_DETAIL, "roles": [MCP_DETAIL["roles"][0],
+                                          {"position": 2, "role": "Copy", "title": "Agent", "fieldCount": 0}]}
+    fx = _by_id(qf.check_all(["digisign-fixtures"], runner=MintStub(), transport=_mcp_transport(
+        {"digisign_find_templates": lambda a: one_signer if a.get("templateId") else trunc,
+         "digisign_list_envelopes": {"envelopes": []}}, [])))["digisign-fixtures"]
+    assert fx["state"] == "missing", fx
+    assert f"{MINT_TID}: 1 signer role(s); needs 2 signer roles" in fx["reason"], fx
 
 
 def test_mcp_401_after_mint_is_unknown(minting):

@@ -29,7 +29,8 @@ def _settings(monkeypatch, tmp_path):
     for k, v in {"qa_cleanup_name_patterns": [], "qa_cleanup_min_age_hours": 24, "qa_cleanup_mcp_url": "",
                  "qa_cleanup_mcp_token_file": "", "qa_cleanup_mcp_reads": [], "qa_cleanup_delete_routes": {},
                  "qa_cleanup_protected_ids": [], "qa_cleanup_state_file": str(tmp_path / "state.json"),
-                 "qa_fixture_digisign_template_id": "", "qa_fixture_digisign_envelope_id": ""}.items():
+                 "qa_fixture_digisign_template_id": "", "qa_fixture_digisign_envelope_id": "",
+                 "qa_fixture_digisign_mint_template_id": "", "qa_fixture_digisign_mint_envelope_id": ""}.items():
         monkeypatch.setattr(settings, k, v)
 
 
@@ -79,6 +80,19 @@ def test_classify_keeps_young_undated_and_protected_records(monkeypatch):
     assert not got["fixture-tpl"].eligible and "protected" in got["fixture-tpl"].why
     assert "never deleted" in got["c"].why
     assert got["a"].delete_via.startswith("manual")
+
+
+def test_mint_fixture_ids_are_protected_even_with_a_throwaway_name(monkeypatch):
+    monkeypatch.setattr(settings, "qa_fixture_digisign_mint_template_id", "mint-tpl")
+    monkeypatch.setattr(settings, "qa_fixture_digisign_mint_envelope_id", "mint-env")
+    monkeypatch.setattr(settings, "qa_cleanup_delete_routes", {"ds:template": {"url": "https://x.example.com/{id}"},
+                                                               "ds:draft": {"url": "https://x.example.com/{id}"}})
+    assert {"mint-tpl", "mint-env"} <= qc.protected_ids()
+    recs = [qc.Record("ds", "template", "mint-tpl", "QA SK-3479 throwaway", OLD),
+            qc.Record("ds", "draft", "mint-env", "QA SK-3479 throwaway", OLD)]
+    got = {m.id: m for m in qc.classify(recs, now=NOW)}
+    assert not got["mint-tpl"].eligible and "protected" in got["mint-tpl"].why
+    assert not got["mint-env"].eligible and "protected" in got["mint-env"].why
 
 
 def test_go_token_covers_only_routed_eligible_records_and_the_day(monkeypatch):

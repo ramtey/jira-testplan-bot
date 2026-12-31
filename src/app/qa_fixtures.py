@@ -540,7 +540,9 @@ def _mcp_template_state(mcp: _Mcp, who: str, tid: str, templates: list, full: bo
             if refused and full and row is None:
                 return MISSING, f"{tid} is not on {who}'s account (absent from its full template list)"
             return UNKNOWN, why or f"{tid}: no role list in the answer"
-        n = len(roles)
+        n = _signer_roles(roles)   # the detail lists copy roles too
+        if n is None:
+            return UNKNOWN, f"{tid}: a role in the detail answer is not recognised as signer or copy"
     if n >= 2:
         return PRESENT, f"{tid}: {n} signer roles (orders are set per envelope and checked there)"
     return MISSING, f"{tid}: {n} signer role(s); needs 2 signer roles"

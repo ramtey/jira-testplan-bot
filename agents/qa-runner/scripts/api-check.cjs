@@ -515,7 +515,7 @@ async function driveWidget(page, isIdp, creds, plan, opts) {
         if (!d.force) return loc(d.submit).click({ timeout: 10000 });
         // aria-disabled on screen: the skin usually clears it once the field has
         // input, so a plain click gets the first chance; forced only if it stays.
-        try { await loc(d.submit).click({ timeout: 3000 }); } catch { await loc(d.submit).click({ timeout: 10000, force: true }); }
+        try { await loc(d.submit).click({ timeout: 3000, noWaitAfter: true }); } catch { await loc(d.submit).click({ timeout: 10000, force: true }); }
       }, 'press the submit button');
       for (const f of d.fields) {
         if (f.what === 'login') st.identifierSent += 1;

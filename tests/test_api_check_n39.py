@@ -891,6 +891,13 @@ process.stdout.write(JSON.stringify({
     }
 
 
+def test_submit_retry_first_click_does_not_wait_for_navigation():
+    # A navigation started by the short first click must not make it wait 10 s and throw into the forced retry.
+    src = EXECUTOR.read_text()
+    assert "loc(d.submit).click({ timeout: 3000, noWaitAfter: true })" in src
+    assert "loc(d.submit).click({ timeout: 10000, force: true })" in src
+
+
 @needs_node
 def test_widget_waits_out_a_submit_that_renders_disabled_first():
     out = _widget("widget_slow_submit")
