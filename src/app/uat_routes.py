@@ -39,7 +39,7 @@ class StartRunRequest(BaseModel):
     test_env: str | None = None
 
 
-class RunnerResultRequest(BaseModel):
+class CaseSubmission(BaseModel):
     case_id: str
     status: str
     not_run: dict[str, Any] | None = None
@@ -54,7 +54,11 @@ class RunnerResultRequest(BaseModel):
     finished_at: str | None = None
 
 
-class GapResultRequest(RunnerResultRequest):
+class RunnerResultRequest(CaseSubmission):
+    attempt_id: str = Field(min_length=1)
+
+
+class GapResultRequest(CaseSubmission):
     # Who tested it, as shown on the result ("qa-runner (gap)" when unset).
     worker: str | None = Field(default=None, max_length=80)
     # Proof for a wrong_build case: the build tested, {commit, source?, repo?}
@@ -73,6 +77,7 @@ class SignoffRequest(BaseModel):
 
 
 class LegInfo(BaseModel):
+    attempt_id: str = Field(min_length=1)
     pid: int | None = None
     host: str | None = None
     model: str | None = None
@@ -467,7 +472,10 @@ async def should_continue(run_id: int):
 async def cancel(run_id: int, request: CancelRequest):
     db = get_db()
     run = await _run(db, run_id)
-    run = await uat_runs.cancel(db, run, reason=request.reason)
+    try:
+        run = await uat_runs.cancel(db, run, reason=request.reason)
+    except RunRefused as e:
+        raise _refused(e)
     return {"run_id": run.id, "status": run.status, "status_reason": run.status_reason}
 
 
@@ -545,11 +553,13 @@ async def dispatch_claim(request: ClaimRequest):
     return out
 
 
+class ReleaseRequest(BaseModel):
+    generation: str = Field(min_length=1)
+
+
 @router.post("/uat-dispatch/release/{run_id}")
-async def dispatch_release(run_id: int):
-    db = get_db()
-    await uat_dispatch.release(db, await _run(db, run_id))
-    return {"released": True}
+async def dispatch_release(run_id: int, request: ReleaseRequest):
+    return {"released": await uat_dispatch.release(get_db(), run_id, generation=request.generation)}
 
 
 @router.post("/uat-runs/{run_id}/alerts/{kind}")

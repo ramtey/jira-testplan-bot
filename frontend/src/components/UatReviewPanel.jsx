@@ -378,6 +378,7 @@ export default function UatReviewPanel({ ticketKey }) {
   else if (view.status === 'approved' && tracker.outcome === 'signed_off') statusChip = <Chip size="sm" dot dotColor="var(--success)">Reviewed · signed off via {view.review?.signoff?.source || 'sign-off'}</Chip>
   else if (view.status === 'approved' && tracker.outcome === 'posted') statusChip = <Chip size="sm" dot dotColor="var(--success)">Approved · posted</Chip>
   else if (view.status === 'approved') statusChip = <Chip size="sm" dot dotColor="var(--danger)">Approved · post incomplete</Chip>
+  else if (view.status === 'signing_off') statusChip = <Chip size="sm" dot dotColor="var(--warning)">Sign-off unfinished</Chip>
   else if (view.status === 'queued') statusChip = <Chip size="sm" dot dotColor="var(--accent)">Queued</Chip>
   else if (view.status === 'waiting_for_build') statusChip = <Chip size="sm" dot dotColor="var(--warning)">Waiting for a deploy</Chip>
   else if (view.status === 'nothing_to_run') statusChip = <Chip size="sm" dot dotColor="var(--success)">Nothing to run</Chip>

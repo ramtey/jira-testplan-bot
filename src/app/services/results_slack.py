@@ -561,7 +561,8 @@ def deploy_line(check: dict, override: dict) -> str:
     return line
 
 
-async def checklist_counts(db, key: str) -> tuple[dict, list, int | None]:
+async def checklist_counts(db, key: str, *, approving: frozenset[int] = frozenset()
+                           ) -> tuple[dict, list, int | None]:
     """``(counts, effective results, plan_id)`` from the ticket's live plan
     checklist: what the Pass to UAT / Fail back buttons and the pass-ticket
     script sign off on. No live plan: all zeros.
@@ -578,7 +579,7 @@ async def checklist_counts(db, key: str) -> tuple[dict, list, int | None]:
         return {"passed": 0, "failed": 0, "not_run": 0, "skipped": 0}, [], None
     run_row, plan = found.run, found.plan
     progress_key = pk.build_progress_key(list(run_row.ticket_keys or []), plan.body)
-    states = await test_plan_progress_repository.states_for_key(db, progress_key=progress_key)
+    states = await test_plan_progress_repository.states_for_key(db, progress_key=progress_key, approving=approving)
     out = {"passed": 0, "failed": 0, "not_run": 0, "skipped": 0}
     effective = []
     for c in pk.cases_by_id(plan.body):

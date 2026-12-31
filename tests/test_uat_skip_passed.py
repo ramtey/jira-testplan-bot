@@ -100,9 +100,9 @@ async def test_plan_884_routes_the_seven_unpassed_cases_and_skips_the_fifteen(db
     assert sorted(c["id"] for c in leg["cases"]) == sorted(LEFT_884)
 
     for cid in LEFT_884:
-        r = await api.post(f"/uat-runs/{run.id}/legs/mobile/results", json=_pass(cid))
+        r = await api.post(f"/uat-runs/{run.id}/legs/mobile/results", json=_pass(cid, attempt_id=run.legs["mobile"]["attempt_id"]))
         assert r.status_code == 200, r.text
-    view = (await api.post(f"/uat-runs/{run.id}/legs/mobile/finalize", json={"exit_code": 0})).json()
+    view = (await api.post(f"/uat-runs/{run.id}/legs/mobile/finalize", json={"attempt_id": run.legs["mobile"]["attempt_id"], "exit_code": 0})).json()
     assert view["status"] == "awaiting_review"
     assert view["counts"] == {"passed": 7, "failed": 0, "not_run": 0, "skipped": 15}
 
@@ -278,8 +278,8 @@ async def test_a_case_passed_while_waiting_for_a_build_is_not_routed_again(db, m
     waiting = ["happy_path:1", "regression_checklist:0"]
     assert all(run.routing[c]["not_run"]["code"] == "waiting_for_build" for c in waiting)
     for cid in ("happy_path:0", "edge_cases:0"):
-        await api.post(f"/uat-runs/{run.id}/legs/mobile/results", json=_pass(cid))
-    view = (await api.post(f"/uat-runs/{run.id}/legs/mobile/finalize", json={"exit_code": 0})).json()
+        await api.post(f"/uat-runs/{run.id}/legs/mobile/results", json=_pass(cid, attempt_id=run.legs["mobile"]["attempt_id"]))
+    view = (await api.post(f"/uat-runs/{run.id}/legs/mobile/finalize", json={"attempt_id": run.legs["mobile"]["attempt_id"], "exit_code": 0})).json()
     assert view["status"] == "waiting_for_build"
     rows_before = await db["case_results"].count_documents({"run_id": run.id})
 
@@ -315,7 +315,7 @@ async def test_a_case_passed_while_the_runner_works_is_not_filled_or_retried(db,
     run = await _start(db, monkeypatch)
     await _human_pass(api, plan.id, "edge_cases:0")
     # The runner dies before either remaining mobile case.
-    await api.post(f"/uat-runs/{run.id}/legs/mobile/results", json=_pass("happy_path:0"))
+    await api.post(f"/uat-runs/{run.id}/legs/mobile/results", json=_pass("happy_path:0", attempt_id=run.legs["mobile"]["attempt_id"]))
     await uat_runs.finalize_leg(db, run, "mobile", {"exit_code": 1, "detail": "sim crashed"})
     run = await uat_runs.finalize_leg(db, await uat_run_repository.get(db, run.id), "api",
                                       {"exit_code": 0})
@@ -334,7 +334,7 @@ async def test_the_runner_cannot_record_a_result_on_a_skipped_case(db, monkeypat
     plan = await _live_plan(db)
     await _human_pass(api, plan.id, "edge_cases:0")
     run = await _start(db, monkeypatch)
-    r = await api.post(f"/uat-runs/{run.id}/legs/mobile/results", json=_pass("edge_cases:0"))
+    r = await api.post(f"/uat-runs/{run.id}/legs/mobile/results", json=_pass("edge_cases:0", attempt_id=run.legs["mobile"]["attempt_id"]))
     assert r.status_code == 422 and r.json()["detail"]["error"] == "case_skipped"
 
 
@@ -348,8 +348,8 @@ async def test_a_skip_whose_pass_was_withdrawn_reads_as_not_run(db, monkeypatch,
     run = await _start(db, monkeypatch, profiles={"mobile": PROFILES["mobile"]})
     assert run.routing["happy_path:1"]["skipped"]
     for cid in ("happy_path:0", "edge_cases:0", "regression_checklist:0"):
-        await api.post(f"/uat-runs/{run.id}/legs/mobile/results", json=_pass(cid))
-    await api.post(f"/uat-runs/{run.id}/legs/mobile/finalize", json={"exit_code": 0})
+        await api.post(f"/uat-runs/{run.id}/legs/mobile/results", json=_pass(cid, attempt_id=run.legs["mobile"]["attempt_id"]))
+    await api.post(f"/uat-runs/{run.id}/legs/mobile/finalize", json={"attempt_id": run.legs["mobile"]["attempt_id"], "exit_code": 0})
     await _human_pass(api, plan.id, "happy_path:1", status="cleared")
 
     review = await uat_review.review_view(db, await uat_run_repository.get(db, run.id))

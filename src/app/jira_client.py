@@ -4,6 +4,7 @@ import json
 import logging
 import re
 import time
+from collections.abc import AsyncIterator
 from datetime import datetime, timezone
 from enum import Enum
 from typing import NamedTuple
@@ -3675,21 +3676,61 @@ class JiraClient:
             )
         return {name: cnt for name, cnt in results if cnt is not None}
 
-    async def search_project_issues(
-        self, project_key: str, status_name: str
-    ) -> list[EpicChildSummary]:
-        """Search issues in a project filtered by status.
+    async def _search_issues(self, payload: dict, *, all_pages: bool = True) -> AsyncIterator[dict]:
+        """Yield first sightings in Jira order. A broken page invalidates the search."""
+        url = f"{self.base_url}/rest/api/3/search/jql"
+        headers = {**self._headers(), "Content-Type": "application/json"}
+        cursors: set[str] = set()
+        seen: set[str] = set()
+        try:
+            async with retrying_client(timeout=20) as client:
+                while True:
+                    r = await client.post(url, headers=headers, json=payload)
+                    if r.status_code == 401:
+                        message, kind = self._parse_auth_error(r)
+                        raise JiraAuthError(message, status_code=401, error_type=kind)
+                    if r.status_code == 403:
+                        raise JiraAuthError(
+                            "Jira access forbidden. Check permissions for searching issues.",
+                            status_code=403, error_type="insufficient_permissions",
+                        )
+                    r.raise_for_status()
+                    await self._ensure_authenticated(r)
+                    data = r.json()
+                    if not isinstance(data.get("issues"), list):
+                        raise JiraConnectionError("Incomplete Jira search: missing issues")
+                    for issue in data["issues"]:
+                        key = (issue.get("key") or "").upper()
+                        if not key:
+                            raise JiraConnectionError("Incomplete Jira search: missing issue key")
+                        if key not in seen:
+                            seen.add(key)
+                            yield issue
+                    token = data.get("nextPageToken")
+                    if not token:
+                        if data.get("isLast") is False:
+                            raise JiraConnectionError("Incomplete Jira search: missing continuation")
+                        return
+                    if not all_pages:
+                        logger.warning("Jira UI search truncated after %d issues", len(seen))
+                        return
+                    if not isinstance(token, str) or token in cursors:
+                        raise JiraConnectionError("Incomplete Jira search: invalid or repeated cursor")
+                    cursors.add(token)
+                    payload = {**payload, "nextPageToken": token}
+        except (httpx.ConnectError, httpx.TimeoutException) as exc:
+            raise JiraConnectionError(f"Incomplete Jira search on page {len(cursors) + 1}: {exc}") from exc
 
-        Returns lightweight rows reusing EpicChildSummary. Capped at the first
-        page (100 issues); larger result sets are truncated and a warning is logged.
-        """
+    async def search_project_issues(
+        self, project_key: str, status_name: str, *, all_pages: bool = False
+    ) -> list[EpicChildSummary]:
+        """One page for the UI. Watchers opt into the complete ranked queue."""
         if not re.match(r"^[A-Z][A-Z0-9_]*$", project_key):
             raise ValueError(f"Invalid Jira project key: {project_key}")
         # Status names are user-facing strings (e.g. "In Progress"); escape any
         # quotes/backslashes before interpolating into JQL.
         escaped_status = status_name.replace("\\", "\\\\").replace('"', '\\"')
 
-        url = f"{self.base_url}/rest/api/3/search/jql"
         # customfield_10007 is the Sprint field on this Jira instance — an array
         # of sprint objects with state in {active, closed, future}. Used to mute
         # rows that aren't in the active sprint, only while the project runs
@@ -3699,39 +3740,11 @@ class JiraClient:
             "fields": ["summary", "issuetype", "status", "parent", "customfield_10007", "assignee"],
             "maxResults": 100,
         }
-        headers = {**self._headers(), "Content-Type": "application/json"}
-        try:
-            async with retrying_client(timeout=20) as client:
-                r, mode = await asyncio.gather(
-                    client.post(url, headers=headers, json=main_payload),
-                    self.project_sprint_mode(project_key),
-                )
-        except (httpx.ConnectError, httpx.TimeoutException) as exc:
-            raise JiraConnectionError(f"Failed to reach Jira: {exc}") from exc
+        async def search():
+            return [row async for row in self._search_issues(main_payload, all_pages=all_pages)]
 
-        if r.status_code == 401:
-            error_message, error_type = self._parse_auth_error(r)
-            raise JiraAuthError(error_message, status_code=401, error_type=error_type)
-        if r.status_code == 403:
-            raise JiraAuthError(
-                "Jira access forbidden. Check permissions for searching issues.",
-                status_code=403,
-                error_type="insufficient_permissions",
-            )
-        r.raise_for_status()
-        await self._ensure_authenticated(r)
-
-        # Sprint mode is best-effort: a failed read means no muting, which
-        # renders everything normally.
+        issues, mode = await asyncio.gather(search(), self.project_sprint_mode(project_key))
         project_uses_sprints = mode.uses_sprints
-
-        data = r.json()
-        issues = data.get("issues") or []
-        if data.get("nextPageToken"):
-            logger.warning(
-                "Project %s status %s has more issues than the page limit; only first %d returned.",
-                project_key, status_name, len(issues),
-            )
 
         results: list[EpicChildSummary] = []
         for issue in issues:
@@ -3812,25 +3825,7 @@ class JiraClient:
             "fields": ["summary"],
             "maxResults": 100,
         }
-        url = f"{self.base_url}/rest/api/3/search/jql"
-        headers = {**self._headers(), "Content-Type": "application/json"}
-        try:
-            async with retrying_client(timeout=20) as client:
-                r = await client.post(url, headers=headers, json=payload)
-        except (httpx.ConnectError, httpx.TimeoutException) as exc:
-            raise JiraConnectionError(f"Failed to reach Jira: {exc}") from exc
-        if r.status_code == 401:
-            error_message, error_type = self._parse_auth_error(r)
-            raise JiraAuthError(error_message, status_code=401, error_type=error_type)
-        if r.status_code == 403:
-            raise JiraAuthError(
-                "Jira access forbidden. Check permissions for searching issues.",
-                status_code=403,
-                error_type="insufficient_permissions",
-            )
-        r.raise_for_status()
-        await self._ensure_authenticated(r)
-        return [i.get("key", "") for i in (r.json().get("issues") or []) if i.get("key")]
+        return [issue["key"] async for issue in self._search_issues(payload)]
 
     async def left_status_recently(
         self, issue_key: str, status_name: str, *, within_hours: int
@@ -4637,6 +4632,41 @@ class JiraClient:
             for (f, u, _), mid in zip(refs, media_ids)
         ]
 
+    async def signoff_status(self, issue_key: str) -> tuple[str | None, str | None]:
+        fields = await self._get_fields(issue_key, "status,assignee")
+        return (fields.get("status") or {}).get("name"), (fields.get("assignee") or {}).get("accountId")
+
+    async def _send_qa_comment(self, url, headers, body, signoff_id):
+        payload = {"body": body}
+        if signoff_id:
+            payload["properties"] = [{"key": "jira-testplan-bot.signoff", "value": signoff_id}]
+        # A lost response to a POST is ambiguous. The script reconciles
+        # these comments by operation id instead of blindly retrying it.
+        client_factory = httpx.AsyncClient if signoff_id else retrying_client
+        async with client_factory(timeout=20) as client:
+            return await client.post(url, headers=headers, json=payload)
+
+    async def find_signoff_comment(self, issue_key: str, operation_id: str) -> dict | None:
+        url = f"{self.base_url}/rest/api/3/issue/{issue_key}/comment"
+        start = 0
+        async with retrying_client(timeout=20) as client:
+            while True:
+                response = await client.get(url, headers=self._headers(), params={
+                    "startAt": start, "maxResults": 100, "expand": "properties"})
+                response.raise_for_status()
+                await self._ensure_authenticated(response)
+                data = response.json()
+                comments = data["comments"]
+                for comment in comments:
+                    if any(p.get("key") == "jira-testplan-bot.signoff" and p.get("value") == operation_id
+                           for p in comment.get("properties") or []):
+                        return comment
+                if data["startAt"] != start or (not comments and start < data["total"]):
+                    raise JiraConnectionError("Could not verify earlier sign-off comments")
+                start += len(comments)
+                if start >= data["total"]:
+                    return None
+
     async def post_qa_pass_comment(
         self,
         issue_key: str,
@@ -4646,6 +4676,7 @@ class JiraClient:
         mention_account_ids: list[str] | None = None,
         image_attachments: "list[ImageAttachment | tuple[str, str] | tuple[str, str, str | None]] | None" = None,
         pr_loom_urls: list[str] | None = None,
+        *, signoff_id: str | None = None,
     ) -> dict | None:
         """Post a QA→UAT pass comment with optional environments / Looms / summary / images.
 
@@ -4671,8 +4702,7 @@ class JiraClient:
         headers = {**self._headers(), "Content-Type": "application/json"}
 
         try:
-            async with retrying_client(timeout=20) as client:
-                r = await client.post(url, headers=headers, json={"body": body})
+            r = await self._send_qa_comment(url, headers, body, signoff_id)
         except (httpx.ConnectError, httpx.TimeoutException) as exc:
             raise JiraConnectionError(f"Failed to reach Jira: {exc}") from exc
 
@@ -4699,6 +4729,7 @@ class JiraClient:
         image_attachments: "list[ImageAttachment | tuple[str, str] | tuple[str, str, str | None]] | None" = None,
         mention_account_ids: list[str] | None = None,
         target_status: str | None = None,
+        *, signoff_id: str | None = None,
     ) -> dict | None:
         """Post a QA fail-back comment (target column = To Do or In Progress).
 
@@ -4722,8 +4753,7 @@ class JiraClient:
         headers = {**self._headers(), "Content-Type": "application/json"}
 
         try:
-            async with retrying_client(timeout=20) as client:
-                r = await client.post(url, headers=headers, json={"body": body})
+            r = await self._send_qa_comment(url, headers, body, signoff_id)
         except (httpx.ConnectError, httpx.TimeoutException) as exc:
             raise JiraConnectionError(f"Failed to reach Jira: {exc}") from exc
 

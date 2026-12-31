@@ -76,7 +76,7 @@ async def _finished_run(db, monkeypatch, *, agent_pass=True):
     await _live_plan(db)
     run = await _start(db, monkeypatch)
     if agent_pass:
-        await uat_runs.record_result(db, run, leg="mobile", payload=_pass("happy_path:0"))
+        await uat_runs.record_result(db, run, leg="mobile", payload=_pass("happy_path:0", attempt_id=run.legs["mobile"]["attempt_id"]))
     return await _finish_rounds(db, run)
 
 

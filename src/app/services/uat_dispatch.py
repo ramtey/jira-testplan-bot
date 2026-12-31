@@ -20,6 +20,9 @@ recorded in the heartbeat, so ``/health/uat`` can say when it stopped.
 from __future__ import annotations
 
 import logging
+import os
+import socket
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -50,21 +53,62 @@ def _aware(dt: datetime | None) -> datetime | None:
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
+def _worker_alive(run: UatRun) -> bool:
+    """A local dispatcher or child can still be working past the estimate."""
+    for worker in [run.lease or {}, *(leg for leg in run.legs.values() if leg.get("status") == "running")]:
+        pid = worker.get("pid")
+        if not isinstance(pid, int) or pid <= 0:
+            continue
+        if worker.get("host") != socket.gethostname():
+            # A legacy orphan has no lease deadline to vouch for a foreign leg.
+            if not run.lease:
+                return True
+            continue
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            continue
+        except PermissionError:
+            return True
+        return True
+    return False
+
+
 async def reap_expired(db: AsyncIOMotorDatabase, *, now: datetime | None = None) -> list[int]:
-    """Close the open legs of runs whose dispatcher lease ran out."""
+    """Fence the old generation before closing abandoned dispatcher legs."""
     now = now or utcnow()
+    runs = db[UatRun.__collection__]
     reaped = []
-    async for doc in db[UatRun.__collection__].find(
-            {"status": "running", "lease.expires_at": {"$lt": now}}):
-        run = await uat_run_repository.get(db, doc["_id"])
+    # Pre-generation releases erased the lease. Only known queue sources
+    # qualify for that repair, after a full leg budget plus startup time.
+    cutoff = now - timedelta(minutes=settings.uat_leg_wall_clock_min + 15)
+    orphan = {"lease": None, "updated_at": {"$lt": cutoff},
+              "$or": [{"dispatched": True},
+                      {"dispatched": None, "trigger": {"$in": ["sweep", "auto_rebuild", "retest_reentry"]}}]}
+    query = {"status": "running", "$or": [{"lease.expires_at": {"$lte": now}}, orphan]}
+    async for doc in runs.find(query).limit(50):
+        run = UatRun.from_doc(doc)
+        if _worker_alive(run):
+            continue
+        await uat_run_repository.flush_result(db, run.id)
+        # Only one reaper wins. Its own lease also expires if recovery dies.
+        claimed = await runs.find_one_and_update(
+            {**uat_run_repository.version(run), "status": "running", "lease": doc.get("lease"),
+             "pending_result": None},
+            {"$inc": {"revision": 1}, "$set": {
+                "lease": {"generation": uuid.uuid4().hex, "recovering": True,
+                          "expires_at": now + timedelta(minutes=15)}, "updated_at": now}},
+            return_document=ReturnDocument.AFTER)
+        if claimed is None:
+            continue
+        run = UatRun.from_doc(claimed)
         for name, leg in run.legs.items():
-            if leg.get("status") in ("pending", "running"):
+            if leg.get("status") in ("pending", "running", "finalizing"):
                 run = await uat_runs.finalize_leg(db, run, name, {
                     "exit_code": -1,
-                    "detail": "the dispatcher's lease expired mid-run (it stopped or the machine slept)"})
-        run = await uat_run_repository.get(db, run.id)
+                    "detail": "the dispatcher's lease expired mid-run (it stopped or the machine slept)"},
+                    recovering=True)
         if run.status == "running":
-            # Legs were already closed but the run was not: close it now.
             await uat_runs._close(db, run)
         reaped.append(run.id)
     return reaped
@@ -74,7 +118,8 @@ async def _take(db, run_id: int, status: str, holder: dict, now: datetime) -> bo
     doc = await db[UatRun.__collection__].find_one_and_update(
         {"_id": run_id, "status": status,
          "$or": [{"lease": None}, {"lease.expires_at": {"$lt": now}}]},
-        {"$set": {"lease": {**holder, "expires_at": now + timedelta(minutes=15)},
+        {"$inc": {"revision": 1}, "$set": {"dispatched": True, "lease": {
+            **holder, "generation": uuid.uuid4().hex, "expires_at": now + timedelta(minutes=15)},
                   "updated_at": now}},
         return_document=ReturnDocument.AFTER)
     return doc is not None
@@ -109,7 +154,8 @@ async def claim(db: AsyncIOMotorDatabase, *, holder: dict, jira: JiraClient | No
         event(run, "lease_expired", run.status_reason)
 
     busy = await db[UatRun.__collection__].find_one(
-        {"status": "running", "lease.expires_at": {"$gte": now}})
+        {"status": "running", "$or": [{"lease": {"$ne": None}}, {"dispatched": True},
+                                      {"dispatched": None, "trigger": {"$in": ["sweep", "auto_rebuild", "retest_reentry"]}}]})
     if busy is not None:
         return {"claimed": None, "reason": f"run {busy['_id']} ({busy['ticket_key']}) holds the device",
                 "events": events}
@@ -156,9 +202,9 @@ async def claim(db: AsyncIOMotorDatabase, *, holder: dict, jira: JiraClient | No
         if run.status == "running":
             pending = sum(1 for l in run.legs.values() if l.get("status") == "pending")
             minutes = settings.uat_leg_wall_clock_min * max(1, pending) + 15
-            run.lease = {**holder, "expires_at": now + timedelta(minutes=minutes)}
+            run.lease["expires_at"] = now + timedelta(minutes=minutes)
             await uat_run_repository.save(db, run)
-            return {"claimed": run.id, "reason": None, "events": events}
+            return {"claimed": run.id, "generation": run.lease["generation"], "reason": None, "events": events}
         # Nothing ran this round: the run moved on by itself.
         if run.status == "waiting_for_build":
             event(run, "waiting_for_build" if not was_waiting else "still_waiting", run.status_reason)
@@ -168,11 +214,14 @@ async def claim(db: AsyncIOMotorDatabase, *, holder: dict, jira: JiraClient | No
             "events": events}
 
 
-async def release(db: AsyncIOMotorDatabase, run: UatRun) -> None:
-    """The dispatcher is done with `run` (it closed, or it gave up)."""
-    run = await uat_run_repository.get(db, run.id)
-    if run is not None and run.lease is not None:
-        await db[UatRun.__collection__].update_one({"_id": run.id}, {"$set": {"lease": None}})
+async def release(db: AsyncIOMotorDatabase, run_id: int, *, generation: str) -> bool:
+    """Normal closure cleared its own lease. On error leave a reapable deadline."""
+    now = utcnow()
+    result = await db[UatRun.__collection__].update_one(
+        {"_id": run_id, "status": "running", "lease.generation": generation,
+         "lease.recovering": {"$ne": True}},
+        {"$set": {"lease.expires_at": now, "updated_at": now}, "$inc": {"revision": 1}})
+    return bool(result.matched_count)
 
 
 async def alert_once(db: AsyncIOMotorDatabase, run_id: int, kind: str) -> bool:

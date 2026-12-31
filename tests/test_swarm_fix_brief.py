@@ -71,7 +71,7 @@ async def _failed(db, monkeypatch, *, text="No confirmation; signed in as qa+age
     run = await _start(db, monkeypatch)
     Path(run.evidence_dir).mkdir(parents=True)
     (Path(run.evidence_dir) / "fail.png").write_bytes(b"x")
-    await uat_runs.record_result(db, run, leg="mobile", payload={
+    await uat_runs.record_result(db, run, leg="mobile", payload={"attempt_id": run.legs["mobile"]["attempt_id"],
         "case_id": "happy_path:0", "status": "failed", "observed_environment": "integ, signed in as qa+agent2",
         "evidence": [{"kind": "screenshot", "ref": str(Path(run.evidence_dir) / "fail.png"), "text": text},
                      {"kind": "video_ts", "ref": str(Path(run.evidence_dir) / "w.mp4"), "at_s": 42,

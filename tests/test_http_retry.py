@@ -168,4 +168,7 @@ class TestItStaysPatchable:
         assert "httpx.AsyncClient(" not in source, (
             "a call site builds a bare client and so has no retry"
         )
-        assert source.count("retrying_client(") == 52
+        assert source.count("retrying_client(") == 50
+        # The one deliberate exception: a resumable sign-off comment is
+        # reconciled by operation id, because a retried POST could post twice.
+        assert "client_factory = httpx.AsyncClient if signoff_id else retrying_client" in source

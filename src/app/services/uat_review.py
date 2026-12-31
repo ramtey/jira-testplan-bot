@@ -19,6 +19,9 @@ import asyncio
 import json
 import logging
 import shutil
+import uuid
+from contextlib import asynccontextmanager
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -29,7 +32,7 @@ from ..db.base import utcnow
 from ..db.models.case_result import CaseResult
 from ..db.models.uat_run import UatRun
 from ..jira_client import JiraClient
-from ..repositories import case_result_repository, plan_repository, uat_run_repository
+from ..repositories import case_result_repository, plan_repository, ticket_lease_repository, uat_run_repository
 from .. import deploy_check
 from . import results_slack, uat_bug_drafts, uat_video
 from .uat_runs import RunRefused, _live_run_plan, _record, latest_by_case, run_view
@@ -220,7 +223,52 @@ async def reject(db: AsyncIOMotorDatabase, run: UatRun, *, notes: str | None) ->
     run.review = {"decision": "rejected", "actor": await case_result_repository.human_actor(db),
                   "at": utcnow().isoformat(), "next_step": None, "notes": (notes or "").strip() or None}
     run.status = "rejected"
-    return await uat_run_repository.save(db, run)
+    return await uat_run_repository.save(db, run, expected_status="awaiting_review")
+
+
+@asynccontextmanager
+async def posting_claim(db, key: str):
+    """One poster per ticket, including retries while an earlier post is in flight.
+
+    Renew before remote writes. Bound each step below its lease so a stalled
+    request cannot proceed after another process has taken over.
+    """
+    claims = db["uat_posting_claims"]
+    owner = uuid.uuid4().hex
+    if not await ticket_lease_repository.claim(claims, ticket_key=key, owner=owner, lease_seconds=900):
+        raise RunRefused("posting_busy", f"{key} is already being posted")
+    try:
+        async with asyncio.timeout(840) as deadline:
+            async def renew():
+                now = utcnow()
+                result = await claims.update_one(
+                    {"_id": key.upper(), "owner": owner, "expires_at": {"$gt": now}},
+                    {"$set": {"expires_at": now + timedelta(seconds=900)}})
+                if not result.matched_count:
+                    raise RunRefused("posting_busy", f"{key} posting claim expired")
+                deadline.reschedule(asyncio.get_running_loop().time() + 840)
+            yield renew
+    finally:
+        await ticket_lease_repository.release(claims, ticket_key=key, owner=owner)
+
+
+async def _require_live(db, run):
+    plan = await _plan_live(db, run)
+    if not plan["live"]:
+        raise RunRefused(
+            "stale_plan",
+            f"run {run.id} tested plan v{run.plan_version}; the live plan is "
+            f"{'v' + str(plan['live_plan_version']) if plan['live_plan_id'] else 'not posted'}. "
+            "Rerun on the live plan instead of posting old results.")
+
+
+async def approve_marks(db, run, *, session=None):
+    agents = {"run_id": run.id, "actor.kind": "agent"}
+    await db[CaseResult.__collection__].update_many(
+        agents, {"$set": {"review_approved": True}}, session=session)
+    if await db[CaseResult.__collection__].find_one(
+            {**agents, "review_approved": {"$ne": True}}, {"_id": 1}, session=session):
+        raise RunRefused("marks_incomplete", "case approval incomplete; retry the review")
 
 
 async def approve(db: AsyncIOMotorDatabase, run: UatRun, *, next_step: str | None,
@@ -249,13 +297,7 @@ async def approve(db: AsyncIOMotorDatabase, run: UatRun, *, next_step: str | Non
         raise RunRefused("not_awaiting_review", f"run {run.id} is {run.status}")
     if not resuming:
         _validate_next_step(next_step)
-        plan = await _plan_live(db, run)
-        if not plan["live"]:
-            raise RunRefused(
-                "stale_plan",
-                f"run {run.id} tested plan v{run.plan_version}; the live plan is "
-                f"{'v' + str(plan['live_plan_version']) if plan['live_plan_id'] else 'not posted'}. "
-                "Rerun on the live plan instead of posting old results.")
+        await _require_live(db, run)
         checked = await (deploy_check_fn or _deploy_check)(run.ticket_key)
         override = None
         if checked.get("needs_confirmation") and next_step == "pass-to-uat":
@@ -277,19 +319,20 @@ async def approve(db: AsyncIOMotorDatabase, run: UatRun, *, next_step: str | Non
             run.review["human_tested"] = attestation
         run.status = "approved"
         run.tracker = {"outcome": "pending"}
-        await uat_run_repository.save(db, run)
-        # The agent's results now count on the checklist, with the run's
-        # review as the record of who accepted them.
-        await db[CaseResult.__collection__].update_many(
-            {"run_id": run.id, "actor.kind": "agent"}, {"$set": {"review_approved": True}})
     recorded = (run.review or {}).get("human_tested")
     pending_label = recorded and not run.tracker.get("human_tested_label_added")
     if pending_label and not attestation:
         raise RunRefused("human_tested_confirmation_required",
                          "Confirm the recorded hand-testing choice in the review panel to retry.",
                          status=409)
-    return await _post(db, run, jira=jira or JiraClient(), transition=transition,
-                       attestation=recorded if pending_label else None)
+    async with posting_claim(db, run.ticket_key) as renew:
+        await _require_live(db, run)
+        await uat_run_repository.save(db, run, expected_status="approved" if resuming else "awaiting_review")
+        # A crash between accepting the decision and syncing the marks is
+        # recoverable on every resume, before any new external work.
+        await approve_marks(db, run)
+        return await _post(db, run, jira=jira or JiraClient(), transition=transition, renew=renew,
+                           attestation=recorded if pending_label else None)
 
 
 def _refuse_signed_off(run: UatRun) -> None:
@@ -334,11 +377,15 @@ async def repost(db: AsyncIOMotorDatabase, run: UatRun, *, jira: JiraClient | No
     tracker.pop("video", None)
     tracker["outcome"] = "pending"
     run.tracker = tracker
-    await uat_run_repository.save(db, run)
-    return await _post(db, run, jira=jira or JiraClient(), transition=transition)
+    async with posting_claim(db, run.ticket_key) as renew:
+        await _require_live(db, run)
+        run.tracker["rewrite_comment"] = True
+        await uat_run_repository.save(db, run, expected_status="approved")
+        await approve_marks(db, run)
+        return await _post(db, run, jira=jira or JiraClient(), transition=transition, renew=renew)
 
 
-async def _post(db, run: UatRun, *, jira: JiraClient, transition,
+async def _post(db, run: UatRun, *, jira: JiraClient, transition, renew,
                 attestation: dict[str, str] | None = None) -> UatRun:
     tracker = dict(run.tracker or {})
     key = run.ticket_key
@@ -351,6 +398,7 @@ async def _post(db, run: UatRun, *, jira: JiraClient, transition,
 
     # 1. The walkthrough video, made once: a retry reuses what was published.
     if "video" not in tracker:
+        await renew()
         try:
             tracker["video"] = await uat_video.publish(
                 run.evidence_dir, jira=jira, ticket_key=key, run_id=run.id)
@@ -364,6 +412,7 @@ async def _post(db, run: UatRun, *, jira: JiraClient, transition,
     done = {a["name"] for a in tracker.get("attachments") or []}
     files = [m for m in media["fail_frames"] if not m["too_large"] and m["name"] not in done]
     if files:
+        await renew()
         try:
             root = Path(run.evidence_dir)
             payload = [(m["name"], (root / m["name"]).read_bytes(), "image/png") for m in files]
@@ -376,20 +425,25 @@ async def _post(db, run: UatRun, *, jira: JiraClient, transition,
         await uat_run_repository.save(db, run)
 
     # 3. The results comment.
-    try:
-        view = await review_view(db, run)
-        text = await render_results_text(view)
-        written = await jira.upsert_uat_results_comment(key, text, tracker.get("comment_id"))
-    except Exception as exc:
-        return await fail("comment_failed", exc)
-    tracker.update(comment_id=written["id"], comment_updated=written["updated"],
-                   posted_at=utcnow().isoformat(), error=None)
-    run.tracker = tracker
-    await uat_run_repository.save(db, run)
+    if not tracker.get("comment_id") or tracker.get("rewrite_comment"):
+        try:
+            view = await review_view(db, run)
+            text = await render_results_text(view)
+            await renew()
+            written = await jira.upsert_uat_results_comment(key, text, tracker.get("comment_id"))
+        except Exception as exc:
+            return await fail("comment_failed", exc)
+        tracker.pop("rewrite_comment", None)
+        tracker.update(comment_id=written["id"], comment_updated=written["updated"],
+                       posted_at=utcnow().isoformat(), error=None)
+        run.tracker = tracker
+        await uat_run_repository.save(db, run)
 
     # 4. The transition, once.
     action = (run.review or {}).get("next_step")
     if action and not (tracker.get("transition") or {}).get("done"):
+        await _require_live(db, run)
+        await renew()
         if transition is None:
             from ..workflow_routes import transition_and_assign as transition
         try:
@@ -400,6 +454,7 @@ async def _post(db, run: UatRun, *, jira: JiraClient, transition,
         run.tracker = tracker
         await uat_run_repository.save(db, run)
     if attestation:
+        await renew()
         try:
             await jira.add_human_tested_label(key, attestation)
         except Exception as exc:

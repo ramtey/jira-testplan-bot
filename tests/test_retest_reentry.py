@@ -48,6 +48,11 @@ async def _failed_run(db, monkeypatch, *, outcome="fail", trigger="sweep"):
                                                _build(API, "unverified")])
     await db.uat_runs.update_one({"_id": run.id}, {"$set": {
         "status": "awaiting_review", "trigger": trigger, "active_ticket": None, "not_before": None}})
+    if outcome == "pass":
+        from src.app.repositories import case_result_repository
+        await case_result_repository.record(db, progress_key=run.progress_key, plan_id=plan.id,
+                                            case_id="happy_path:0", status="passed",
+                                            actor={"kind": "human"}, source="ui")
     closed = await uat_gap.close_for_signoff(db, ticket_key="SK-1", outcome=outcome)
     assert [c["run_id"] for c in closed["closed"]] == [run.id]
     run = await uat_runs.uat_run_repository.get(db, run.id)

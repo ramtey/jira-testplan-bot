@@ -11,6 +11,17 @@ from src.app.db.models.case_result import CaseResult
 from src.app.db.models.uat_run import ACTIVE_STATUSES, UatRun
 
 
+class RunRefused(Exception):
+    """A run cannot start, or a write cannot be accepted. ``code`` is stable."""
+
+    def __init__(self, code: str, message: str, status: int = 409, **extra: Any) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status = status
+        self.extra = extra
+
+
 class ActiveRunExists(Exception):
     """A ticket already has a run that may still record results."""
 
@@ -51,24 +62,62 @@ async def create(db: AsyncIOMotorDatabase, run: UatRun) -> UatRun:
         raise ActiveRunExists(existing.id if existing else None)
 
 
-async def save(db: AsyncIOMotorDatabase, run: UatRun) -> UatRun:
-    """Persist `run`, releasing the ticket once it is no longer active."""
+def version(run: UatRun) -> dict:
+    # Old documents have no revision. Only the first update can match that state.
+    return {"_id": run.id, "plan_id": run.plan_id,
+            "revision": run.revision or {"$in": [0, None]}}
+
+
+async def change(db, run: UatRun, fields: dict, *, expected: dict, session=None) -> None:
+    """Compare and set. Never upsert a lost decision or race an accepted result."""
+    stamp = utcnow()
+    result = await db[UatRun.__collection__].update_one(
+        {**version(run), "pending_result": None, **expected},
+        {"$set": {**fields, "updated_at": stamp}, "$inc": {"revision": 1}}, session=session)
+    if not result.matched_count:
+        raise RunRefused("run_changed", f"run {run.id} changed; refresh before retrying")
+    run.revision += 1
+    run.updated_at = stamp
+
+
+async def save(db: AsyncIOMotorDatabase, run: UatRun, *, expected_status: str | None = None,
+               session=None) -> UatRun:
+    """Persist only this revision, releasing the ticket when it stops being active."""
     run.active_ticket = run.ticket_key if run.status in ACTIVE_STATUSES else None
     if run.active_ticket is None and run.finished_at is None:
         run.finished_at = utcnow()
-    return await crud.save(db, run)
+    fields = run.to_doc()
+    for name in ("_id", "revision", "alerts"):
+        fields.pop(name, None)
+    await change(db, run, fields, expected={"status": expected_status} if expected_status else {},
+                 session=session)
+    return run
 
 
-async def update_leg(db: AsyncIOMotorDatabase, run_id: int, leg: str, fields: dict[str, Any]) -> None:
-    """Set fields on one leg without rewriting the others.
+async def flush_result(db, run_id: int) -> None:
+    """Finish a previously accepted insert, even after a process crash.
 
-    Legs run as separate processes and report on their own; a whole-document
-    save from one would undo what another just wrote.
+    The run holds the exact row (including its allocated id) until it is
+    durable. Concurrent flushes can only insert that same row once.
     """
+    doc = await db[UatRun.__collection__].find_one({"_id": run_id}, {"pending_result": 1})
+    if not (doc and doc.get("pending_result")):
+        return
+    row = CaseResult.from_doc(doc["pending_result"])
+    try:
+        await crud.insert(db, row)
+    except DuplicateKeyError:
+        # A racing flush inserted this row, or another request owns the
+        # unique client id. In the latter case let the caller check identity.
+        if not await db[CaseResult.__collection__].find_one({"_id": row.id}, {"_id": 1}):
+            await _clear_pending(db, run_id, row.id)
+            raise
+    await _clear_pending(db, run_id, row.id)
+
+
+async def _clear_pending(db, run_id, result_id):
     await db[UatRun.__collection__].update_one(
-        {"_id": run_id},
-        {"$set": {**{f"legs.{leg}.{k}": v for k, v in fields.items()}, "updated_at": utcnow()}},
-    )
+        {"_id": run_id, "pending_result._id": result_id}, {"$unset": {"pending_result": ""}})
 
 
 async def results_for_run(db: AsyncIOMotorDatabase, run_id: int) -> list[CaseResult]:

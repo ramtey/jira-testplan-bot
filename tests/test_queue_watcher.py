@@ -83,7 +83,8 @@ class _Harness:
         self.bug_lens_calls: list[str] = []
 
     def __enter__(self):
-        async def _search(_self, project_key, status_name):
+        async def _search(_self, project_key, status_name, *, all_pages):
+            assert all_pages
             return _rows(*self.queue)
 
         async def _screen(ticket_key):
@@ -345,7 +346,8 @@ async def test_an_unreadable_queue_is_reported_not_swallowed():
     silent 'nothing to do' would hide an expired token indefinitely."""
     from src.app.jira_client import JiraAuthError
 
-    async def _boom(_self, project_key, status_name):
+    async def _boom(_self, project_key, status_name, *, all_pages):
+        assert all_pages
         raise JiraAuthError("token expired", status_code=401)
 
     alerted = []
@@ -369,7 +371,8 @@ async def test_an_unreadable_queue_is_reported_not_swallowed():
 async def test_one_unreadable_project_does_not_block_the_others():
     from src.app.jira_client import JiraConnectionError
 
-    async def _half_broken(_self, project_key, status_name):
+    async def _half_broken(_self, project_key, status_name, *, all_pages):
+        assert all_pages
         if project_key == "BAD":
             raise JiraConnectionError("unreachable")
         return _rows("SK-1")

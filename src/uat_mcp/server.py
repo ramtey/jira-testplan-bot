@@ -68,6 +68,7 @@ def _env() -> dict:
         "api": os.environ.get("TESTPLAN_API_URL", "http://localhost:8000").rstrip("/"),
         "run_id": os.environ.get("UAT_RUN_ID", ""),
         "leg": os.environ.get("UAT_LEG", ""),
+        "attempt_id": os.environ.get("UAT_ATTEMPT_ID", ""),
         "evidence": os.environ.get("UAT_EVIDENCE_DIR", ""),
         "hosts": {h.strip().lower() for h in os.environ.get("UAT_HTTP_ALLOWED_HOSTS", "").split(",") if h.strip()},
         "methods": {m.strip().upper() for m in os.environ.get("UAT_HTTP_ALLOWED_METHODS", "").split(",") if m.strip()},
@@ -163,6 +164,8 @@ async def replay(env: dict) -> dict:
     out = {"sent": 0, "refused": [], "still_spooled": 0}
     async with httpx.AsyncClient() as client:
         for entry in pending(env["evidence"]):
+            if entry.get("leg", env["leg"]) != env["leg"]:
+                continue
             res = await send(client, env, entry)
             if res["state"] == "ack":
                 out["sent"] += 1
@@ -256,7 +259,7 @@ async def list_tools() -> list[Tool]:
             name="should_continue",
             description=(
                 "Call before each case. continue=false means stop now: the run was cancelled, the "
-                "plan was replaced, or the ticket moved. Then call finish_run and end."
+                "plan was replaced, the ticket moved, or the checks stayed unavailable after retries. Then call finish_run and end."
             ),
             inputSchema={"type": "object", "properties": {}},
         ),
@@ -477,8 +480,9 @@ async def _record(env: dict, args: dict) -> dict:
     payload["evidence"] = args.get("evidence") or []
     # Redact before the spool and the send, so both carry the same masked text.
     payload = redact(payload)
+    payload["attempt_id"] = env.get("attempt_id")
     payload["client_id"] = str(uuid.uuid4())
-    entry = {"type": "result", "client_id": payload["client_id"], "payload": payload, "at": _now()}
+    entry = {"type": "result", "leg": env["leg"], "client_id": payload["client_id"], "payload": payload, "at": _now()}
     _append(env["evidence"], entry)
     async with httpx.AsyncClient() as client:
         res = await send(client, env, entry)
@@ -491,7 +495,20 @@ async def _record(env: dict, args: dict) -> dict:
             "message": "Kept locally and replayed later. Carry on with the next case."}
 
 
+# Waits between tries when a check could not be made. A blip (or a backend
+# restart) pauses the run; only an outage that outlasts these stops it.
+CONTINUE_WAITS_S = (10, 30)
+
+
 async def _continue(env: dict) -> dict:
+    for wait in (*CONTINUE_WAITS_S, None):
+        out = await _check_continue(env)
+        if not out.get("retryable") or wait is None:
+            return out
+        await asyncio.sleep(wait)
+
+
+async def _check_continue(env: dict) -> dict:
     try:
         async with httpx.AsyncClient() as client:
             r = await client.get(f"{env['api']}/uat-runs/{env['run_id']}/continue", timeout=30)
@@ -500,9 +517,8 @@ async def _continue(env: dict) -> dict:
         why = f"backend answered {r.status_code}"
     except httpx.HTTPError as e:
         why = f"backend unreachable ({type(e).__name__})"
-    # The backend being down does not stop a run: results spool. The answer
-    # says the check was not made rather than that it passed.
-    return {"continue": True, "reason": None, "checks": {"unchecked": why}}
+    return {"continue": False, "reason": "preflight unavailable; retry",
+            "retryable": True, "checks": {"unchecked": why}}
 
 
 async def _finish(env: dict) -> dict:

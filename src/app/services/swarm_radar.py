@@ -580,7 +580,11 @@ def _check_name(ctx: dict) -> str:
 # Required checks that only wait for a human approval (branch-protection
 # helpers). Nearly every open PR has one pending, so they are review state,
 # not CI, and never route a PR to "Fix CI".
-APPROVAL_GATE = _P(r"approval|code ?owners?\b")
+def _waiting_for_approval(ctx: dict) -> bool:
+    return (ctx.get("__typename") == "CheckRun"
+            and ctx.get("name") == "App or code owner approval"
+            and ctx.get("status") in {"IN_PROGRESS", "WAITING"}
+            and not ctx.get("conclusion"))
 
 
 def ci_state(pr: dict) -> dict:
@@ -591,10 +595,12 @@ def ci_state(pr: dict) -> dict:
                 "pending": [], "optional_failing": [], "complete": True, "checks": [], "approval_gates": []}
     ctxs = ((rollup.get("contexts") or {}).get("nodes") or [])
     total = int((rollup.get("contexts") or {}).get("totalCount") or len(ctxs))
-    all_checks = [{"name": _check_name(c), "state": _check_state(c), "required": bool(c.get("isRequired"))}
-                  for c in ctxs if isinstance(c, dict)]
-    gates = [c for c in all_checks if APPROVAL_GATE.search(c["name"])]
-    checks = [c for c in all_checks if c not in gates]
+    checks, gates = [], []
+    for ctx in ctxs:
+        if isinstance(ctx, dict):
+            target = gates if _waiting_for_approval(ctx) else checks
+            target.append({"name": _check_name(ctx), "state": _check_state(ctx),
+                           "required": bool(ctx.get("isRequired"))})
     required = [c for c in checks if c["required"]]
     judged = required or checks
     basis = "required" if required else "all (none marked required)"
@@ -604,13 +610,16 @@ def ci_state(pr: dict) -> dict:
     optional_failing = [c["name"] for c in checks if not c["required"] and c["state"] == "fail"] if required else []
     state = "fail" if failing else "pending" if pending else "pass"
     summary = f"{basis}: {counts.get('pass', 0)} pass, {counts.get('fail', 0)} fail, {counts.get('pending', 0)} pending"
-    complete = total <= len(ctxs)
+    complete = total == len(ctxs) == len(checks) + len(gates)
     if not complete:
         summary += f" (first {len(ctxs)} of {total} checks read)"
         if state == "pass":
             state = "pending"
-    if not judged and gates:
-        state, summary = "none", "only approval-gate checks reported"
+    if not judged or (state == "pass" and rollup.get("state") in FAIL and not optional_failing):
+        state = "none"
+        summary = "only approval-gate checks reported" if gates and not checks else "no usable CI checks"
+        if rollup.get("state") in FAIL:
+            complete, summary = False, "failed CI rollup without a matching check"
     return {"state": state, "summary": summary, "required": dict(counts), "failing": failing,
             "pending": pending, "optional_failing": optional_failing, "complete": complete, "checks": checks,
             "approval_gates": [f"{c['name']}: {c['state']}" for c in gates]}

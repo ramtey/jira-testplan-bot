@@ -40,8 +40,8 @@ async def _run_with_ci_case(db, monkeypatch):
     """A reviewable run: happy_path:0 passed by its leg, happy_path:1 deferred to CI."""
     await _live_plan(db)
     run = await _start(db, monkeypatch)
-    await uat_runs.record_result(db, run, leg="mobile", payload=_pass("happy_path:0"))
-    await uat_runs.record_result(db, run, leg="api", payload={
+    await uat_runs.record_result(db, run, leg="mobile", payload=_pass("happy_path:0", attempt_id=run.legs["mobile"]["attempt_id"]))
+    await uat_runs.record_result(db, run, leg="api", payload={"attempt_id": run.legs["api"]["attempt_id"],
         "case_id": "happy_path:1", "status": "not_run",
         "not_run": {"code": "deferred_to_ci", "detail": "contract test in CI"}})
     from tests.test_uat_review import _finish_rounds
@@ -234,7 +234,7 @@ def _compare(answers):
     return compare
 
 
-async def _run_with_wrong_build(db, monkeypatch):
+async def _run_with_wrong_build(db, monkeypatch, *, waiting=False):
     """happy_path:0 passed; happy_path:1 deferred to CI; edge_cases:0 Not Run wrong_build."""
     from tests.test_uat_runs import API, MOBILE
 
@@ -242,14 +242,21 @@ async def _run_with_wrong_build(db, monkeypatch):
     builds = [{"repo": MOBILE, "status": "included", "detail": None, "merge_commit": FIX},
               {"repo": API, "status": "unverified", "detail": None, "merge_commit": "bbbbbbb2"}]
     run = await _start(db, monkeypatch, builds=builds)
-    await uat_runs.record_result(db, run, leg="mobile", payload=_pass("happy_path:0"))
-    await uat_runs.record_result(db, run, leg="api", payload={
+    await uat_runs.record_result(db, run, leg="mobile", payload=_pass("happy_path:0", attempt_id=run.legs["mobile"]["attempt_id"]))
+    await uat_runs.record_result(db, run, leg="api", payload={"attempt_id": run.legs["api"]["attempt_id"],
         "case_id": "happy_path:1", "status": "not_run",
         "not_run": {"code": "deferred_to_ci", "detail": "contract test in CI"}})
+    if waiting:
+        from src.app.db.base import utcnow
+        await uat_runs.record_result(db, run, leg="mobile", payload={
+            "attempt_id": run.legs["mobile"]["attempt_id"], "case_id": "regression_checklist:0",
+            "status": "not_run", "not_run": {"code": "deferred_to_ci", "detail": "contract test"}})
+        run.waiting_since = utcnow()
+        await uat_run_repository.save(db, run)
     leg = run.routing["edge_cases:0"]["leg"]
-    await uat_runs.record_result(db, run, leg=leg, payload={
+    await uat_runs.record_result(db, run, leg=leg, payload={"attempt_id": run.legs[leg]["attempt_id"],
         "case_id": "edge_cases:0", "status": "not_run",
-        "not_run": {"code": "wrong_build", "detail": "the simulator app predates the fix"}})
+        "not_run": {"code": "waiting_for_build" if waiting else "wrong_build", "detail": "the simulator app predates the fix"}})
     from tests.test_uat_review import _finish_rounds
     run = await _finish_rounds(db, run)
     assert run.status == "awaiting_review"
@@ -382,12 +389,9 @@ async def test_route_takes_tested_build(db, monkeypatch, api):
 async def _run_waiting_for_build(db, monkeypatch):
     """happy_path:0 passed; happy_path:1 deferred to CI; edge_cases:0 Not Run
     waiting_for_build, as a run left after the build wait ran out."""
-    run = await _run_with_wrong_build(db, monkeypatch)
-    leg = run.routing["edge_cases:0"]["leg"]
-    await uat_runs.record_result(db, run, leg=leg, payload={
-        "case_id": "edge_cases:0", "status": "not_run",
-        "not_run": {"code": "waiting_for_build", "detail": "integ lacks the fix"}})
-    run = await uat_run_repository.get(db, run.id)
+    # The wait expires during the run. A finished leg cannot append a result.
+    monkeypatch.setattr(uat_runs.settings, "uat_build_wait_hours", 0)
+    run = await _run_with_wrong_build(db, monkeypatch, waiting=True)
     assert run.status == "awaiting_review"
     return run
 

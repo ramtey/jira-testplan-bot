@@ -337,9 +337,9 @@ async def test_a_pass_without_evidence_is_refused_and_writes_nothing(db, monkeyp
     await _live_plan(db)
     run = await _start(db, monkeypatch)
     url = f"/uat-runs/{run.id}/legs/mobile/results"
-    r = await api.post(url, json={"case_id": "happy_path:0", "status": "passed"})
+    r = await api.post(url, json={"attempt_id": run.legs["mobile"]["attempt_id"], "case_id": "happy_path:0", "status": "passed"})
     assert r.status_code == 422 and r.json()["detail"]["error"] == "evidence_required"
-    r = await api.post(url, json={"case_id": "happy_path:0", "status": "passed",
+    r = await api.post(url, json={"attempt_id": run.legs["mobile"]["attempt_id"], "case_id": "happy_path:0", "status": "passed",
                                   "evidence": [{"kind": "screenshot"}]})
     assert r.status_code == 422, "an evidence item naming nothing is not evidence"
     assert await db["case_results"].count_documents({"source": "runner"}) == 0
@@ -351,9 +351,9 @@ async def test_a_not_run_needs_a_known_code_and_a_detail(db, monkeypatch, api):
     run = await _start(db, monkeypatch)
     url = f"/uat-runs/{run.id}/legs/mobile/results"
     for nr in (None, {"code": "because"}, {"code": "not_automatable", "detail": "  "}):
-        r = await api.post(url, json={"case_id": "happy_path:0", "status": "not_run", "not_run": nr})
+        r = await api.post(url, json={"attempt_id": run.legs["mobile"]["attempt_id"], "case_id": "happy_path:0", "status": "not_run", "not_run": nr})
         assert r.status_code == 422 and r.json()["detail"]["error"] == "reason_required"
-    r = await api.post(url, json={"case_id": "happy_path:0", "status": "not_run",
+    r = await api.post(url, json={"attempt_id": run.legs["mobile"]["attempt_id"], "case_id": "happy_path:0", "status": "not_run",
                                   "not_run": {"code": "not_automatable", "detail": "needs a second device"}})
     assert r.status_code == 200 and r.json()["recorded"] is True
 
@@ -362,9 +362,9 @@ async def test_a_not_run_needs_a_known_code_and_a_detail(db, monkeypatch, api):
 async def test_a_leg_cannot_record_another_legs_case_or_an_unknown_one(db, monkeypatch, api):
     await _live_plan(db)
     run = await _start(db, monkeypatch)
-    r = await api.post(f"/uat-runs/{run.id}/legs/mobile/results", json=_pass("happy_path:1"))
+    r = await api.post(f"/uat-runs/{run.id}/legs/mobile/results", json=_pass("happy_path:1", attempt_id=run.legs["mobile"]["attempt_id"]))
     assert r.status_code == 422 and r.json()["detail"]["error"] == "wrong_leg"
-    r = await api.post(f"/uat-runs/{run.id}/legs/mobile/results", json=_pass("happy_path:9"))
+    r = await api.post(f"/uat-runs/{run.id}/legs/mobile/results", json=_pass("happy_path:9", attempt_id=run.legs["mobile"]["attempt_id"]))
     assert r.status_code == 422 and r.json()["detail"]["error"] == "unknown_case_id"
 
 
@@ -372,7 +372,7 @@ async def test_a_leg_cannot_record_another_legs_case_or_an_unknown_one(db, monke
 async def test_an_agent_pass_is_named_and_does_not_tick_the_checklist(db, monkeypatch, api):
     await _live_plan(db)
     run = await _start(db, monkeypatch)
-    r = await api.post(f"/uat-runs/{run.id}/legs/mobile/results", json=_pass("happy_path:0"))
+    r = await api.post(f"/uat-runs/{run.id}/legs/mobile/results", json=_pass("happy_path:0", attempt_id=run.legs["mobile"]["attempt_id"]))
     assert r.json()["recorded"] is True
     row = await db["case_results"].find_one({"source": "runner"})
     assert row["actor"] == {"kind": "agent", "name": "qa-runner", "leg": "mobile", "run_id": run.id}
@@ -387,7 +387,7 @@ async def test_resending_the_same_client_id_writes_one_row(db, monkeypatch, api)
     run = await _start(db, monkeypatch)
     for _ in range(2):
         r = await api.post(f"/uat-runs/{run.id}/legs/mobile/results",
-                           json=_pass("happy_path:0", client_id="abc-1"))
+                           json=_pass("happy_path:0", client_id="abc-1", attempt_id=run.legs["mobile"]["attempt_id"]))
     assert r.json()["duplicate"] is True
     assert await db["case_results"].count_documents({"client_id": "abc-1"}) == 1
 
@@ -422,7 +422,7 @@ async def test_a_check_that_could_not_be_made_says_so(db, monkeypatch):
     await _live_plan(db)
     run = await _start(db, monkeypatch)
     out = await uat_runs.should_continue(db, run, jira=FakeJira(fail=True))
-    assert out["continue"] is True
+    assert out["continue"] is False and out["retryable"]
     assert out["checks"]["ticket_status"] is None and "ConnectError" in out["checks"]["ticket_status_error"]
 
 
@@ -433,9 +433,9 @@ async def test_a_check_that_could_not_be_made_says_so(db, monkeypatch):
 async def test_every_case_ends_with_a_result_or_a_reason(db, monkeypatch, api):
     await _live_plan(db)
     run = await _start(db, monkeypatch)
-    await api.post(f"/uat-runs/{run.id}/legs/mobile/results", json=_pass("happy_path:0"))
+    await api.post(f"/uat-runs/{run.id}/legs/mobile/results", json=_pass("happy_path:0", attempt_id=run.legs["mobile"]["attempt_id"]))
     r = await api.post(f"/uat-runs/{run.id}/legs/mobile/finalize",
-                       json={"exit_code": 0, "cost_usd": 1.25, "permission_denials": [{"tool_name": "Bash"}]})
+                       json={"attempt_id": run.legs["mobile"]["attempt_id"], "exit_code": 0, "cost_usd": 1.25, "permission_denials": [{"tool_name": "Bash"}]})
     view = r.json()
     assert view["status"] == "running", "the api leg has not run yet"
     by_id = {c["id"]: c["result"] for c in view["cases"]}
@@ -443,7 +443,7 @@ async def test_every_case_ends_with_a_result_or_a_reason(db, monkeypatch, api):
     assert "without recording" in by_id["edge_cases:0"]["not_run"]["detail"]
 
     r = await api.post(f"/uat-runs/{run.id}/legs/api/finalize",
-                       json={"exit_code": 1, "detail": "simulator crashed", "cost_usd": 0.5})
+                       json={"attempt_id": run.legs["api"]["attempt_id"], "exit_code": 1, "detail": "simulator crashed", "cost_usd": 0.5})
     view = r.json()
     # Cases the runners never finished get one more round (infrastructure).
     assert view["status"] == "queued" and "retrying 3 case(s)" in view["status_reason"]
@@ -454,9 +454,9 @@ async def test_every_case_ends_with_a_result_or_a_reason(db, monkeypatch, api):
     assert "happy_path:0" not in leg["missing"], "the pass is not rerun"
     assert "edge_cases:0" in leg["missing"], "the case the runner never finished is"
     assert all(c["result"] is None for c in leg["cases"])
-    await api.post(f"/uat-runs/{run.id}/legs/mobile/finalize", json={"exit_code": 0, "cost_usd": 0.25})
+    await api.post(f"/uat-runs/{run.id}/legs/mobile/finalize", json={"attempt_id": run.legs["mobile"]["attempt_id"], "exit_code": 0, "cost_usd": 0.25})
     view = (await api.post(f"/uat-runs/{run.id}/legs/api/finalize",
-                           json={"exit_code": 1, "detail": "simulator crashed", "cost_usd": 0.5})).json()
+                           json={"attempt_id": run.legs["api"]["attempt_id"], "exit_code": 1, "detail": "simulator crashed", "cost_usd": 0.5})).json()
     assert view["status"] == "awaiting_review", "the retry happens once"
     assert "api (exit 1)" in view["status_reason"]
     assert view["counts"] == {"passed": 1, "failed": 0, "not_run": 4, "skipped": 0}
@@ -473,7 +473,7 @@ async def test_unrecorded_cases_carry_the_transcript_reason(db, monkeypatch, api
     run = await _start(db, monkeypatch)
     why = ("its testplan-uat tool server did not connect at session start (status failed), "
            "so it could not load or record cases")
-    view = (await api.post(f"/uat-runs/{run.id}/legs/mobile/finalize", json={
+    view = (await api.post(f"/uat-runs/{run.id}/legs/mobile/finalize", json={"attempt_id": run.legs["mobile"]["attempt_id"],
         "exit_code": 0, "detail": why,
         "missing_detail": "the runner ended without recording this case; its last message: no cases ran"})).json()
     nr = {c["id"]: c["result"]["not_run"] for c in view["cases"] if c["result"]}
@@ -503,7 +503,7 @@ async def test_a_wall_clock_stop_marks_unreached_cases_dropped(db, monkeypatch, 
     await _live_plan(db)
     run = await _start(db, monkeypatch)
     r = await api.post(f"/uat-runs/{run.id}/legs/mobile/finalize",
-                       json={"exit_code": -2, "missing_code": "dropped_time_cap", "detail": "cap 60 min"})
+                       json={"attempt_id": run.legs["mobile"]["attempt_id"], "exit_code": -2, "missing_code": "dropped_time_cap", "detail": "cap 60 min"})
     codes = {c["id"]: (c["result"] or {}).get("not_run", {}).get("code") for c in r.json()["cases"]}
     assert codes["happy_path:0"] == "dropped_time_cap"
 
@@ -513,7 +513,7 @@ async def test_a_cancelled_run_fills_its_cases_as_cancelled(db, monkeypatch, api
     await _live_plan(db)
     run = await _start(db, monkeypatch)
     await api.post(f"/uat-runs/{run.id}/cancel", json={"reason": "ticket moved to In Development"})
-    r = await api.post(f"/uat-runs/{run.id}/legs/mobile/finalize", json={"exit_code": 0})
+    r = await api.post(f"/uat-runs/{run.id}/legs/mobile/finalize", json={"attempt_id": run.legs["mobile"]["attempt_id"], "exit_code": 0})
     case = next(c for c in r.json()["cases"] if c["id"] == "happy_path:0")
     assert case["result"]["not_run"] == {"code": "run_cancelled", "detail": "ticket moved to In Development"}
     assert r.json()["status"] == "cancelled"
@@ -524,7 +524,7 @@ async def test_finalizing_a_leg_twice_changes_nothing(db, monkeypatch, api):
     await _live_plan(db)
     run = await _start(db, monkeypatch)
     for _ in range(2):
-        await api.post(f"/uat-runs/{run.id}/legs/mobile/finalize", json={"exit_code": 0})
+        await api.post(f"/uat-runs/{run.id}/legs/mobile/finalize", json={"attempt_id": run.legs["mobile"]["attempt_id"], "exit_code": 0})
     assert await db["case_results"].count_documents({"source": "finalize"}) == 3
 
 
@@ -547,6 +547,7 @@ def mcp_env(db, monkeypatch, tmp_path):
 
 async def _mcp_env(run, tmp_path):
     return {"api": "http://test", "run_id": str(run.id), "leg": "mobile",
+            "attempt_id": run.legs["mobile"]["attempt_id"],
             "evidence": str(tmp_path / "ev"), "hosts": {"api.example.test"}}
 
 

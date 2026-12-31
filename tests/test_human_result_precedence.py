@@ -192,7 +192,7 @@ async def test_a_repeated_pass_over_an_approved_agent_fail_records_a_fresh_pass(
     plan = await _live_plan(db)
     run = await _start(db, monkeypatch)
     await api.post(f"/plans/{plan.id}/results", json={"case_id": "happy_path:0", "status": "passed"})
-    await uat_runs.record_result(db, run, leg="mobile", payload={
+    await uat_runs.record_result(db, run, leg="mobile", payload={"attempt_id": run.legs["mobile"]["attempt_id"],
         "case_id": "happy_path:0", "status": "failed",
         "evidence": [{"kind": "screenshot", "ref": "/e/f.png", "text": "no toast"}]})
     await db["case_results"].update_many({"run_id": run.id}, {"$set": {"review_approved": True}})
@@ -214,7 +214,7 @@ async def test_an_unapproved_agent_pass_shows_as_pending_beside_a_human_clear(db
     run = await _start(db, monkeypatch)
     await api.post(f"/plans/{plan.id}/results", json={"case_id": "happy_path:0", "status": "passed"})
     await api.post(f"/plans/{plan.id}/results", json={"case_id": "happy_path:0", "status": "cleared"})
-    await uat_runs.record_result(db, run, leg="mobile", payload={
+    await uat_runs.record_result(db, run, leg="mobile", payload={"attempt_id": run.legs["mobile"]["attempt_id"],
         "case_id": "happy_path:0", "status": "passed",
         "evidence": [{"kind": "screenshot", "ref": "/e/p.png", "text": "saved"}]})
     shown = await _results(api, plan.id)

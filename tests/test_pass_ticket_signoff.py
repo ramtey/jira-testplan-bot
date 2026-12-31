@@ -8,10 +8,9 @@ absent (the pre-push hook's clean env has no ~/.claude).
 What it pins down:
 - ``--dry-run`` never calls ``close_for_signoff`` with ``dry_run=False``;
 - a deploy-check stop (exit 4) closes nothing;
-- a real run closes the run before the case-marks guard reads the checklist,
-  and before anything reaches Jira;
-- a fail-back closes with outcome ``fail``;
-- a close that fails stops (exit 8) before Jira.
+- the checklist guard previews counting marks before any decision or Jira write;
+- a fail-back previews outcome ``fail``;
+- a preview failure stops (exit 8) before Jira.
 """
 from __future__ import annotations
 
@@ -80,7 +79,7 @@ def run_script(monkeypatch, tmp_path):
             raise state["close_error"]
         return {"ticket_key": ticket_key, "outcome": outcome, "source": source, "dry_run": dry_run,
                 "reviewer": {"kind": "human", "name": "QA", "email": "qa@example.test"},
-                "closed": [{"run_id": 245, "ticket_key": ticket_key, "plan_version": 3, "plan_live": True,
+                "closed": [{"run_id": 245, "revision": 2, "ticket_key": ticket_key, "plan_version": 3, "plan_live": True,
                             "counts": {"passed": 4, "failed": 0, "not_run": 1}}],
                 "left_active": []}
 
@@ -92,8 +91,8 @@ def run_script(monkeypatch, tmp_path):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
 
-    async def guard(key, *, no_marks_ok, reported, db=None):
-        events.append(("guard",))
+    async def guard(key, *, no_marks_ok, reported, approving, db=None):
+        events.append(("guard", approving))
         return state.get("guard_stop")
 
     monkeypatch.setattr(mod, "case_marks_guard", guard)
@@ -123,7 +122,7 @@ def test_dry_run_only_previews_the_close(run_script, capsys):
     assert ("jira",) not in events
     out = capsys.readouterr().out
     assert "uat run: would close run 245 on SK-3466" in out
-    assert "a real run closes the UAT run first, which adds 4 passed mark(s)" in out
+    assert "A real run would stop here" in out
 
 
 def test_dry_run_with_deploy_warning_never_closes_for_real(run_script):
@@ -139,30 +138,30 @@ def test_deploy_check_stop_closes_nothing(run_script, capsys):
     assert "Stopped before any change" in capsys.readouterr().out
 
 
-def test_real_pass_closes_before_case_marks_guard_and_jira(run_script, capsys):
+def test_real_pass_previews_and_guards_before_any_write(run_script, capsys):
     run, events = run_script
     assert run("--target", "done") == "jira"
-    assert events == [("close", "pass", False), ("guard",), ("jira",)]
-    assert "uat run: closed run 245 on SK-3466 as reviewed by qa@example.test" in capsys.readouterr().out
+    assert events == [("close", "pass", True), ("guard", {245}), ("jira",)]
+    assert "uat run: would close run 245 on SK-3466 as reviewed by qa@example.test" in capsys.readouterr().out
 
 
-def test_guard_stop_after_close_says_the_run_is_closed(run_script, capsys):
+def test_guard_stop_does_not_close_or_touch_jira(run_script, capsys):
     run, events = run_script
     assert run("--target", "uat", guard_stop="NO CASE MARKS: 0 passed") == 6
-    assert events == [("close", "pass", False), ("guard",)]
-    assert "already closed" in capsys.readouterr().out
+    assert events == [("close", "pass", True), ("guard", {245})]
+    assert "Stopped before any change" in capsys.readouterr().out
 
 
-def test_fail_back_closes_with_outcome_fail(run_script):
+def test_fail_back_previews_with_outcome_fail(run_script):
     run, events = run_script
     assert run("--target", "progress", "--reason", "save does nothing") == "jira"
-    assert events == [("close", "fail", False), ("jira",)]
+    assert events == [("close", "fail", True), ("jira",)]
 
 
 def test_close_failure_stops_before_jira(run_script, capsys):
     run, events = run_script
     assert run("--target", "done", close_error=RuntimeError("mongo down")) == 8
-    assert ("jira",) not in events and ("guard",) not in events
+    assert ("jira",) not in events and not any(e[0] == "guard" for e in events)
     assert "UAT RUN NOT CLOSED" in capsys.readouterr().out
 
 
@@ -179,7 +178,7 @@ def test_no_run_awaiting_review_is_said(run_script, monkeypatch, capsys):
     assert run("--target", "done") == "jira"
     out = capsys.readouterr().out
     assert "uat run: left alone: run 246 is running" in out
-    assert "uat run: no run awaiting review on SK-3466; nothing closed" in out
+    assert "uat run: no run awaiting review on SK-3466; nothing would be closed" in out
 
 
 # The fail back's results-message reason (SK-3480, Dec 18): --fail-reason wins;

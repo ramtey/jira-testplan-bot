@@ -27,6 +27,7 @@ A case's ``surface`` decides which profile runs it; the repos it exercises
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -38,6 +39,7 @@ from pathlib import Path
 from typing import Any
 
 from motor.motor_asyncio import AsyncIOMotorDatabase
+from pymongo.errors import DuplicateKeyError
 
 from .. import backend_check
 from ..build_targets import build_targets, targets_for_case
@@ -47,6 +49,7 @@ from ..db.models.case_result import CaseResult
 from ..db.models.uat_run import NOT_RUN_CODES, RERUNNABLE_CODES, UatRun
 from ..db.mongo import next_id
 from ..jira_client import JiraClient
+from ..repositories.uat_run_repository import RunRefused
 from ..repositories import (
     case_result_repository, plan_repository, ticket_lease_repository, uat_run_repository,
 )
@@ -61,17 +64,6 @@ QUEUE_WORK_TIMEOUT_SECONDS = 120
 
 EVIDENCE_KINDS = frozenset({"assertion", "screenshot", "video_ts", "unit_test", "http", "log",
                             backend_check.EVIDENCE_KIND})
-
-
-class RunRefused(Exception):
-    """A run cannot start, or a write cannot be accepted. ``code`` is stable."""
-
-    def __init__(self, code: str, message: str, status: int = 409, **extra: Any) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
-        self.status = status
-        self.extra = extra
 
 
 # ---------------------------------------------------------------------------
@@ -835,7 +827,7 @@ async def _create(db, key, run_row, plan, *, trigger, dry_run, budget_usd, statu
         ticket_key=key, plan_id=plan.id, plan_version=plan.version, test_env=test_env,
         requeued_from=requeued_from, passes_since=passes_since,
         progress_key=progress_key_service.build_progress_key(list(run_row.ticket_keys or []), plan.body),
-        trigger=trigger, dry_run=dry_run, budget_usd=budget_usd, status=status,
+        trigger=trigger, dry_run=dry_run, budget_usd=budget_usd, status=status, dispatched=False,
         covered_keys=(
             [str(k).upper() for k in run_row.ticket_keys]
             if related_tickets.is_watcher_group(run_row) else []
@@ -858,7 +850,7 @@ async def _create(db, key, run_row, plan, *, trigger, dry_run, budget_usd, statu
     # would otherwise sit in the review count forever.
     await db[UatRun.__collection__].update_many(
         {"ticket_key": key, "_id": {"$lt": run.id}, "status": "awaiting_review"},
-        {"$set": {"status": "superseded", "status_reason": f"run {run.id} on plan v{plan.version} replaced it",
+        {"$inc": {"revision": 1}, "$set": {"status": "superseded", "status_reason": f"run {run.id} on plan v{plan.version} replaced it",
                   "updated_at": utcnow()}})
     return run
 
@@ -1006,6 +998,11 @@ async def route_round(db: AsyncIOMotorDatabase, run: UatRun, *, ticket: dict | N
                 "repos": prof.get("repos") or [], "surfaces": prof.get("surfaces") or [],
                 "agent": prof.get("agent"), "cwd": prof.get("cwd"), "case_ids": [],
                 "cost_usd": 0.0, "permission_denials": []})
+            if name not in pending:
+                # One opaque capability per leg per round. The server binds it
+                # to the dispatch generation, including manual (unleased) runs.
+                leg.update(attempt_id=uuid.uuid4().hex, lease_generation=(run.lease or {}).get("generation"),
+                           case_ids=[], pid=None, host=None)
             if cid not in leg["case_ids"]:
                 leg["case_ids"].append(cid)
             leg.update(status="pending", owed_through=through, round=run.rounds)
@@ -1034,11 +1031,34 @@ async def route_round(db: AsyncIOMotorDatabase, run: UatRun, *, ticket: dict | N
 
 async def _record(db, run: UatRun, *, case_id: str, status: str, actor: dict, source: str,
                   **extra: Any) -> CaseResult:
-    result = await case_result_repository.record(
-        db, progress_key=run.progress_key, plan_id=run.plan_id, case_id=case_id,
+    fields = dict(
+        progress_key=run.progress_key.upper(), plan_id=run.plan_id, case_id=case_id,
         status=status, actor=actor, source=source, run_id=run.id,
         case_title=(run.routing.get(case_id) or {}).get("title"), **extra,
     )
+    if source in ("runner", "review", "gap_runner"):
+        # This conditional write is the acceptance point. Finalization first
+        # seals the leg against the same revision and drains any accepted row.
+        result = CaseResult(id=await next_id(CaseResult.__collection__), **fields)
+        expected = {"status": "awaiting_review"}
+        if source == "runner":
+            leg = result.leg
+            expected = {
+                "status": "running", "rounds": run.rounds,
+                f"legs.{leg}.status": {"$in": ["pending", "running"]},
+                f"legs.{leg}.round": run.rounds,
+                f"legs.{leg}.attempt_id": result.attempt_id,
+                f"legs.{leg}.case_ids": case_id,
+            }
+            if run.lease:
+                expected["lease.generation"] = run.legs[leg].get("lease_generation")
+                expected["lease.expires_at"] = {"$gt": utcnow()}
+            else:
+                expected["lease"] = None
+        await uat_run_repository.change(db, run, {"pending_result": result.to_doc()}, expected=expected)
+        await uat_run_repository.flush_result(db, run.id)
+    else:
+        result = await case_result_repository.record(db, **fields)
     if status == "failed":
         from .uat_bug_drafts import sync_run_drafts
 
@@ -1099,12 +1119,23 @@ async def record_result(db: AsyncIOMotorDatabase, run: UatRun, *, leg: str, payl
     a run a person has already decided.
     """
     client_id = payload.get("client_id")
-    if client_id:
+    attempt = payload.get("attempt_id")
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    async def replay():
         dup = await uat_run_repository.result_by_client_id(db, client_id)
-        if dup is not None:
-            return {"recorded": False, "duplicate": True, "result_id": dup.id}
-    if run.status in ("approved", "rejected"):
-        raise RunRefused("run_closed", f"run {run.id} was {run.status}; nothing more is recorded")
+        if not dup:
+            return None
+        if (dup.run_id != run.id or dup.leg != leg or dup.source != "runner"
+                or dup.attempt_id != attempt or dup.payload_digest != digest):
+            raise RunRefused("client_id_conflict", "that client id belongs to a different result")
+        return {"recorded": False, "duplicate": True, "result_id": dup.id}
+
+    await uat_run_repository.flush_result(db, run.id)
+    if client_id and (ack := await replay()):
+        return ack
+    if run.status != "running":
+        raise RunRefused("run_closed", f"run {run.id} is {run.status}; nothing more is recorded")
     if leg not in run.legs:
         raise RunRefused("unknown_leg", f"run {run.id} has no leg {leg!r}", status=422)
     case_id = payload.get("case_id")
@@ -1120,21 +1151,27 @@ async def record_result(db: AsyncIOMotorDatabase, run: UatRun, *, leg: str, payl
         raise RunRefused("wrong_leg", f"{case_id} is routed to {where}, not {leg}", status=422)
     status, evidence, not_run = validate_result(payload)
     await check_backend_evidence(db, run, case_id, status, evidence)
+    info = run.legs[leg]
+    if (not attempt or attempt != info.get("attempt_id") or info.get("round") != run.rounds
+            or info.get("status") not in ("pending", "running") or case_id not in info.get("case_ids", [])
+            or info.get("lease_generation") != (run.lease or {}).get("generation")):
+        raise RunRefused("stale_attempt", "this leg is closed or belongs to another attempt")
     actor = {"kind": "agent", "name": run.legs[leg].get("agent"), "leg": leg, "run_id": run.id}
     try:
         row = await _record(
             db, run, case_id=case_id, status=status, actor=actor, source="runner",
             not_run=not_run, evidence=evidence, leg=leg, client_id=client_id,
+            attempt_id=attempt, payload_digest=digest,
             flaky=bool(payload.get("flaky")), attempts=int(payload.get("attempts") or 1),
             started_at=payload.get("started_at"), finished_at=payload.get("finished_at"),
             observed_environment=payload.get("observed_environment"), observed_build=payload.get("observed_build"),
             failure_group=payload.get("failure_group"),
         )
-    except Exception as e:
-        # The unique index on client_id: a replay raced the original write.
-        if client_id and type(e).__name__ == "DuplicateKeyError":
-            dup = await uat_run_repository.result_by_client_id(db, client_id)
-            return {"recorded": False, "duplicate": True, "result_id": dup.id if dup else None}
+    except (DuplicateKeyError, RunRefused):
+        if client_id:
+            await uat_run_repository.flush_result(db, run.id)
+            if ack := await replay():
+                return ack
         raise
     return {"recorded": True, "duplicate": False, "result_id": row.id}
 
@@ -1297,7 +1334,7 @@ async def run_view(db: AsyncIOMotorDatabase, run: UatRun, *, leg: str | None = N
         "plan_version": run.plan_version, "progress_key": run.progress_key,
         "status": run.status, "status_reason": run.status_reason, "dry_run": run.dry_run,
         "evidence_dir": run.evidence_dir, "issue_type": run.issue_type,
-        "builds": run.builds, "legs": run.legs, "cases": view_cases,
+        "builds": run.builds, "legs": run.legs, "cases": view_cases, "revision": run.revision,
         "counts": counts(list(results.values()), skipped, unresolved),
         # The plan's S1..Sn, which a case cites by id (runner_capabilities, n73).
         "shared_preconditions": runner_capabilities.shared_preconditions(body),
@@ -1336,27 +1373,41 @@ async def should_continue(db: AsyncIOMotorDatabase, run: UatRun, *,
     if run.status != "running":
         return {"continue": False, "reason": run.status_reason or run.status, "checks": {}}
     checks: dict[str, Any] = {}
+
+    async def stop(reason, code="run_cancelled"):
+        try:
+            await cancel(db, run.model_copy(deep=True), reason=reason, code=code)
+        except Exception as exc:
+            checks["cancellation_pending"] = True
+            checks["cancellation_error"] = f"{type(exc).__name__}: {exc}"
+            logger.exception("UAT run %s stopped; retry cancellation: %s", run.id, reason)
+        return {"continue": False, "reason": reason, "checks": checks}
+
     try:
-        found = await _live_run_plan(db, run.ticket_key)
-        live_id = found[1].id if found else None
-        checks["plan_live"] = live_id == run.plan_id
-        if live_id != run.plan_id:
-            what = f"superseded by plan {live_id} v{found[1].version}" if found else "no plan is live"
-            await cancel(db, run, reason=f"stale_plan: {what}", code="plan_changed")
-            return {"continue": False, "reason": f"stale_plan: {what}", "checks": checks}
+        found = await asyncio.wait_for(_live_run_plan(db, run.ticket_key), timeout=10)
     except Exception as e:
         checks["plan_live"] = None
         checks["plan_live_error"] = f"{type(e).__name__}: {e}"
+    else:
+        live_id = found[1].id if found else None
+        checks["plan_live"] = live_id == run.plan_id
+        if live_id != run.plan_id:
+            checks.update(pinned_plan_id=run.plan_id, live_plan_id=live_id)
+            what = f"superseded by plan {live_id} v{found[1].version}" if found else "no plan is live"
+            return await stop(f"stale_plan: {what}", "plan_changed")
     started = (run.ticket_snapshot or {}).get("status")
     try:
-        now = await (jira or JiraClient()).get_issue_status(run.ticket_key)
-        checks["ticket_status"] = now
-        if started and now and now != started:
-            await cancel(db, run, reason=f"ticket moved to {now}")
-            return {"continue": False, "reason": f"ticket moved to {now}", "checks": checks}
+        now = await asyncio.wait_for((jira or JiraClient()).get_issue_status(run.ticket_key), timeout=10)
     except Exception as e:
         checks["ticket_status"] = None
         checks["ticket_status_error"] = f"{type(e).__name__}: {e}"
+    else:
+        checks["ticket_status"] = now
+        if started and now and now != started:
+            return await stop(f"ticket moved to {now}")
+    if checks["plan_live"] is None or (started and not checks["ticket_status"]):
+        return {"continue": False, "reason": "preflight unavailable; retry", "checks": checks,
+                "retryable": True}
     return {"continue": True, "reason": None, "checks": checks}
 
 
@@ -1366,24 +1417,28 @@ async def cancel(db: AsyncIOMotorDatabase, run: UatRun, *, reason: str,
     a queued or waiting run has no runner, so it just stops."""
     if run.status not in ("queued", "running", "waiting_for_build"):
         return run
+    await uat_run_repository.flush_result(db, run.id)
+    previous = run.status
     run.status = "cancelled"
     run.status_reason = reason
     run.status_detail = code
     run.lease = None
-    await uat_run_repository.save(db, run)
+    await uat_run_repository.save(db, run, expected_status=previous)
     return run
 
 
 async def start_leg(db: AsyncIOMotorDatabase, run: UatRun, leg: str, info: dict) -> None:
     if leg not in run.legs:
         raise RunRefused("unknown_leg", f"run {run.id} has no leg {leg!r}", status=422)
-    await uat_run_repository.update_leg(db, run.id, leg, {
-        "status": "running", "started_at": utcnow().isoformat(),
-        **{k: info.get(k) for k in ("pid", "host", "model", "session_id") if info.get(k) is not None},
-    })
+    fields = {"status": "running", "started_at": utcnow().isoformat(),
+              **{k: info[k] for k in ("pid", "host", "model", "session_id") if info.get(k) is not None}}
+    await uat_run_repository.change(
+        db, run, {f"legs.{leg}.{k}": v for k, v in fields.items()},
+        expected={"status": "running", f"legs.{leg}.status": "pending",
+                  f"legs.{leg}.attempt_id": info["attempt_id"]})
 
 
-async def finalize_leg(db: AsyncIOMotorDatabase, run: UatRun, leg: str, info: dict) -> UatRun:
+async def finalize_leg(db: AsyncIOMotorDatabase, run: UatRun, leg: str, info: dict, *, recovering: bool = False) -> UatRun:
     """Close one leg: record what it cost and what was refused, and give every
     case it owed a result. When the last leg closes the run awaits review.
 
@@ -1391,8 +1446,22 @@ async def finalize_leg(db: AsyncIOMotorDatabase, run: UatRun, leg: str, info: di
     """
     if leg not in run.legs:
         raise RunRefused("unknown_leg", f"run {run.id} has no leg {leg!r}", status=422)
-    if run.legs[leg].get("status") in ("finished", "failed"):
+    attempt = info.get("attempt_id", run.legs[leg].get("attempt_id"))
+    await uat_run_repository.flush_result(db, run.id)
+    run = await uat_run_repository.get(db, run.id)
+    current = run.legs[leg]
+    if (run.lease or {}).get("recovering") and not recovering:
+        raise RunRefused("stale_attempt", "the dispatcher is recovering this attempt")
+    if current.get("attempt_id") != attempt:
+        raise RunRefused("stale_attempt", "cannot finalize another attempt")
+    if current.get("status") in ("finished", "failed"):
         return run
+    if run.status not in ("running", "cancelled"):
+        raise RunRefused("run_closed", f"run {run.id} is {run.status}")
+    await uat_run_repository.change(
+        db, run, {f"legs.{leg}.status": "finalizing"},
+        expected={"status": run.status, f"legs.{leg}.attempt_id": attempt,
+                  f"legs.{leg}.status": {"$in": ["running", "pending", "finalizing"]}})
     exit_code = info.get("exit_code")
     detail = info.get("detail")
     results = latest_by_case(await uat_run_repository.results_for_run(db, run.id))
@@ -1430,7 +1499,10 @@ async def finalize_leg(db: AsyncIOMotorDatabase, run: UatRun, leg: str, info: di
     }
     if info.get("account_guard") is not None:
         fields["account_guard"] = info["account_guard"]
-    await uat_run_repository.update_leg(db, run.id, leg, fields)
+    await uat_run_repository.change(
+        db, run, {f"legs.{leg}.{k}": v for k, v in fields.items()},
+        expected={"status": run.status, f"legs.{leg}.status": "finalizing",
+                  f"legs.{leg}.attempt_id": attempt})
     run = await uat_run_repository.get(db, run.id)
     if all(l.get("status") in ("finished", "failed") for l in run.legs.values()):
         await _close(db, run)

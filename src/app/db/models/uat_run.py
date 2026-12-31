@@ -15,6 +15,7 @@ UatRunStatus = Literal[
     "awaiting_review",  # every leg finished; a person decides next
     "cancelled",        # stopped on purpose (status_reason says by what)
     "failed",           # no leg could run at all (status_reason says why)
+    "signing_off",      # reserved by pass-ticket, waiting for verification or checklist sync
     "approved",
     "rejected",
     "superseded",       # a newer run for the ticket replaced it before review
@@ -64,6 +65,9 @@ class UatRun(DocumentBase):
     covered_keys: list[str] = Field(default_factory=list)
     issue_type: str | None = None
     trigger: str = "command"
+    revision: int = 0
+    # None distinguishes pre-migration runs from explicitly manual ones.
+    dispatched: bool | None = None
     # The run this one repeats, when the watcher re-queued it after a wrong
     # build landed (trigger "auto_rebuild", services/auto_rebuild.py).
     requeued_from: int | None = None

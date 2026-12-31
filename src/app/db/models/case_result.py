@@ -54,6 +54,8 @@ class CaseResult(DocumentBase):
     # Replaying the spool after an outage sends the same id again; a second
     # row with it is never written.
     client_id: str | None = None
+    attempt_id: str | None = None
+    payload_digest: str | None = None
     # The runner profile (leg) that produced it, and the case title as the
     # runner saw it, so a review still reads right after the plan changes.
     leg: str | None = None

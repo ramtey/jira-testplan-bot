@@ -470,3 +470,28 @@ def test_cli_table_json_html_and_exit_codes(tmp_path, monkeypatch):
     monkeypatch.setattr(svc, "run", functools.partial(svc.run.func, transport=httpx.MockTransport(bad), now=NOW))
     out = CliRunner().invoke(app, ["swarm-radar", "--org", "acme"])
     assert out.exit_code == 2 and "not checked (GitHub auth failed" in out.output
+
+
+@pytest.mark.parametrize("name", ["approval workflow integration tests", "codeowners lint",
+                                  "App or code owner approval", None])
+def test_failed_rollup_never_routes_to_unit_only_without_an_explanation(name):
+    pr = detail(checks=(check("build"), check(name, "FAILURE")) if name else ())
+    pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"] = "FAILURE"
+    ci = svc.ci_state(pr)
+    assert ci["state"] == ("fail" if name else "none")
+    assert not ci["approval_gates"]
+    result = svc.route(detail_ok=True, detail_error=None, risk={"tier": "LOW"}, ci=ci,
+                       reviews={"active_bots": []}, proof={}, overlap={"checked": True}, pr=pr)
+    assert result["route"] != svc.ROUTE_UNIT
+
+
+def test_unexplained_negative_rollup_and_similarly_named_pending_checks():
+    pr = detail(checks=(check("build"),))
+    rollup = pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]
+    rollup["state"] = "FAILURE"
+    assert svc.ci_state(pr)["state"] == "none"
+    rollup["contexts"]["nodes"].append(check("lint", "FAILURE", required=False))
+    rollup["contexts"]["totalCount"] = 2
+    assert svc.ci_state(pr)["state"] == "pass"
+    ci = svc.ci_state(detail(checks=(check("build"), check("Approval integration", None, "IN_PROGRESS"))))
+    assert ci["state"] == "pending" and not ci["approval_gates"]

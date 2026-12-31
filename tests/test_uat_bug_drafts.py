@@ -54,7 +54,7 @@ async def _failed_run(db, monkeypatch, mock_jira, *, actual="No confirmation app
     evidence.mkdir(parents=True)
     (evidence / "failure.png").write_bytes(b"frame")
     (evidence / "failure.log").write_text("confirmation timeout")
-    out = await uat_runs.record_result(db, run, leg="mobile", payload={
+    out = await uat_runs.record_result(db, run, leg="mobile", payload={"attempt_id": run.legs["mobile"]["attempt_id"],
         "case_id": "happy_path:0",
         "status": "failed",
         "observed_environment": "Integration",
@@ -161,7 +161,7 @@ async def test_shared_failure_uses_earlier_screenshot_and_folds_legacy_draft(db,
         (evidence / name).write_bytes(b"frame")
 
     async def fail(case_id, ref, actual):
-        result = await uat_runs.record_result(db, run, leg="mobile", payload={
+        result = await uat_runs.record_result(db, run, leg="mobile", payload={"attempt_id": run.legs["mobile"]["attempt_id"],
             "case_id": case_id, "status": "failed",
             "evidence": [{"kind": "screenshot", "ref": ref, "text": actual}],
         })
@@ -206,7 +206,7 @@ async def test_incomplete_failure_stays_in_results_and_cannot_file_old_draft(
 ):
     await _live_plan(db)
     run = await _start(db, monkeypatch)
-    result = await uat_runs.record_result(db, run, leg="mobile", payload={
+    result = await uat_runs.record_result(db, run, leg="mobile", payload={"attempt_id": run.legs["mobile"]["attempt_id"],
         "case_id": case_id, "status": "failed",
         "evidence": [{"kind": "assertion", "text": "The order never finished saving."}],
     })

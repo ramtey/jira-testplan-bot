@@ -855,6 +855,7 @@ def run_leg(run: dict, leg: str, profile: dict, *, wall_clock_min: int, budget_u
     evidence = Path(run["evidence_dir"])
     evidence.mkdir(parents=True, exist_ok=True)
     env_vars = {"TESTPLAN_API_URL": _api(), "UAT_RUN_ID": str(run["run_id"]), "UAT_LEG": leg,
+                "UAT_ATTEMPT_ID": run.get("legs", {}).get(leg, {}).get("attempt_id", ""),
                 "UAT_EVIDENCE_DIR": str(evidence),
                 "UAT_HTTP_ALLOWED_HOSTS": ",".join(profile.get("http_allowed_hosts") or []),
                 "UAT_HTTP_ALLOWED_METHODS": ",".join(m.upper() for m in profile.get("http_allowed_methods") or []),
@@ -901,7 +902,7 @@ def run_leg(run: dict, leg: str, profile: dict, *, wall_clock_min: int, budget_u
         proc = subprocess.Popen(cmd, cwd=os.path.expanduser(profile["cwd"]), stdin=devnull,
                                 stdout=out, stderr=subprocess.STDOUT, env=proc_env)
         _post(f"/uat-runs/{run['run_id']}/legs/{leg}/start",
-              {"pid": proc.pid, "host": socket.gethostname(), "model": profile.get("model")})
+              {"attempt_id": env_vars["UAT_ATTEMPT_ID"], "pid": proc.pid, "host": socket.gethostname(), "model": profile.get("model")})
         console.print(f"  [dim]pid {proc.pid}, transcript {stream}[/dim]")
         capped = False
         try:
@@ -1178,10 +1179,11 @@ def run_pending_legs(run: dict, profiles: dict, legs: list[str] | None = None) -
     """
     view = run
     for name in legs or list(run["legs"]):
+        attempt = run["legs"][name].get("attempt_id")
         state = run["legs"][name].get("status")
         if state in ("finished", "failed"):
             continue
-        if state == "running":
+        if state in ("running", "finalizing"):
             # A runner already ran (or died) on this leg: its spooled results
             # go in and the leg closes. Its unfinished cases get the retry round.
             console.print(f"\n[bold]Leg {name}[/bold] (runner already started: replaying and closing)")
@@ -1191,7 +1193,7 @@ def run_pending_legs(run: dict, profiles: dict, legs: list[str] | None = None) -
                 _fail(f"{rep['still_spooled']} result(s) still spooled; the backend is not taking them.")
             seen = explain_leg(Path(run["evidence_dir"]) / f"stream-{name}.jsonl", None)
             view = _post(f"/uat-runs/{run['run_id']}/legs/{name}/finalize",
-                         {"exit_code": -1, "missing_detail": seen["missing_detail"],
+                         {"attempt_id": attempt, "exit_code": -1, "missing_detail": seen["missing_detail"],
                           "detail": "closed on resume after the runner exited"
                           + (f"; {seen['detail']}" if seen["detail"] else "")})
             continue
@@ -1206,7 +1208,7 @@ def run_pending_legs(run: dict, profiles: dict, legs: list[str] | None = None) -
         if problem:
             console.print(f"  [red]{problem}[/red]")
             view = _post(f"/uat-runs/{run['run_id']}/legs/{name}/finalize",
-                         {"exit_code": -1, "missing_code": "blocked_environment",
+                         {"attempt_id": attempt, "exit_code": -1, "missing_code": "blocked_environment",
                           "detail": f"preflight: {problem}"})
             continue
         # Before the emulator boots or the build is pulled: an expired Vault
@@ -1219,7 +1221,7 @@ def run_pending_legs(run: dict, profiles: dict, legs: list[str] | None = None) -
         if droid_problem:
             console.print(f"  [red]{droid_problem['detail']}[/red]")
             view = _post(f"/uat-runs/{run['run_id']}/legs/{name}/finalize",
-                         {"exit_code": -1, "missing_code": droid_problem["code"],
+                         {"attempt_id": attempt, "exit_code": -1, "missing_code": droid_problem["code"],
                           "detail": droid_problem["detail"]})
             continue
         guarded = guarded_accounts(profile, accounts)
@@ -1245,7 +1247,7 @@ def run_pending_legs(run: dict, profiles: dict, legs: list[str] | None = None) -
                   f"and the backend is unreachable. The leg was not closed; once the backend is back run "
                   f"`testplan uat-run {run['ticket_key']} --run {run['run_id']}` (spooled results are "
                   "replayed, nothing reruns).")
-        view = _post(f"/uat-runs/{run['run_id']}/legs/{name}/finalize", info)
+        view = _post(f"/uat-runs/{run['run_id']}/legs/{name}/finalize", {**info, "attempt_id": attempt})
     return view
 
 

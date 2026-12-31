@@ -53,7 +53,7 @@ class FakeJira:
         self.left_error: Exception | None = None
         self.left_calls: list[str] = []
 
-    async def search_project_issues(self, project, status):
+    async def search_project_issues(self, project, status, *, all_pages=False):
         return [SimpleNamespace(key=k) for k, s in self.status.items() if s == status]
 
     async def search_keys_entered_status(self, project, status, **_kw):

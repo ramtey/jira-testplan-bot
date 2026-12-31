@@ -25,12 +25,12 @@ from __future__ import annotations
 
 import logging
 import re
+import uuid
 from typing import Any
 
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from ..db.base import utcnow
-from ..db.models.case_result import CaseResult
 from ..db.models.uat_run import UatRun
 from ..repositories import case_result_repository, uat_run_repository
 from .uat_runs import (
@@ -508,58 +508,117 @@ async def _require_build_proof(run: UatRun, case_id: str, entry: dict, payload: 
 
 def signed_off(run: UatRun) -> bool:
     """Whether a ticket sign-off closed this run's review (nothing for the bot to post)."""
-    return bool((run.review or {}).get("signoff"))
+    return run.status == "approved" and bool((run.review or {}).get("signoff"))
 
 
 async def close_for_signoff(db: AsyncIOMotorDatabase, *, ticket_key: str, outcome: str,
                             source: str = "pass-ticket", notes: str | None = None,
-                            dry_run: bool = False) -> dict:
-    """Close every run awaiting review on `ticket_key` because the ticket was signed off.
+                            dry_run: bool = False, allow_no_marks: bool = False,
+                            expected_runs: dict[int, int] | None = None, action=None) -> dict:
+    """Preview or reserve a review, then commit only after ticket verification.
 
-    The review is recorded as approved by the person this app acts for
-    (``QA_ACTOR_EMAIL``), with ``review.signoff`` naming the source and the
-    outcome; its agent results then count like any approved run's. Nothing is
-    posted: the sign-off already wrote the QA note and moved the ticket.
-    Runs still active (queued, running, waiting for a build) are listed, not
-    touched. ``dry_run`` reports the same and writes nothing.
+    The standalone signoff endpoint records a move already verified by the
+    caller. The pass-ticket command supplies the ticket action and the exact
+    revisions it previewed. A pending action can only resume the same operation.
     """
+    from ..db.mongo import transaction
+    from . import results_slack, uat_review
+
     if outcome not in SIGNOFF_OUTCOMES:
         raise RunRefused("bad_outcome", f"outcome must be one of {', '.join(SIGNOFF_OUTCOMES)}",
                          status=422)
     source = (source or "").strip() or "pass-ticket"
     key = ticket_key.upper()
     runs = await runs_touching(db, key)
-    from .uat_review import _plan_live
-
+    # A run that already holds Jira receipts leads, even if a newer run landed
+    # since: resuming under another run's empty receipts would post twice.
+    runs.sort(key=lambda r: not (r.status == "signing_off" and (r.tracker or {}).get("receipts")))
     actor = await case_result_repository.human_actor(db)
-    closed, active = [], []
+    closed, active, pending = [], [], []
     for run in runs:
         if run.status in ("queued", "running", "waiting_for_build"):
             active.append({"run_id": run.id, "status": run.status})
             continue
-        if run.status != "awaiting_review":
+        if run.status not in ("awaiting_review", "signing_off"):
             continue
+        if not dry_run:
+            await uat_run_repository.flush_result(db, run.id)
         view = await run_view(db, run)
-        plan = await _plan_live(db, run)
-        entry = {"run_id": run.id, "ticket_key": run.ticket_key, "plan_version": run.plan_version,
-                 "plan_live": plan["live"], "counts": view["counts"]}
-        closed.append(entry)
-        if dry_run:
-            continue
-        now = utcnow().isoformat()
-        run.review = {
-            "decision": "approved", "actor": actor, "at": now, "next_step": None,
-            "notes": (notes or "").strip() or None,
-            "signoff": {"source": source, "outcome": outcome, "ticket_key": key,
-                        "plan_live": plan["live"], "counts": view["counts"]},
-        }
-        run.status = "approved"
-        run.status_reason = f"reviewed through {source} ({outcome})"
-        run.tracker = {"outcome": SIGNOFF_TRACKER_OUTCOME, "posted_by": source, "posted_at": now}
-        await uat_run_repository.save(db, run)
-        await db[CaseResult.__collection__].update_many(
-            {"run_id": run.id, "actor.kind": "agent"}, {"$set": {"review_approved": True}})
-        logger.info("UAT run %s on %s closed as reviewed via %s (%s)", run.id, key, source, outcome)
-    return {"ticket_key": key, "outcome": outcome, "source": source, "dry_run": dry_run,
-            "reviewer": {k: actor.get(k) for k in ("kind", "name", "email")},
-            "closed": closed, "left_active": active}
+        plan = await uat_review._plan_live(db, run)
+        closed.append({"run_id": run.id, "revision": run.revision, "ticket_key": run.ticket_key,
+                       "plan_version": run.plan_version, "plan_live": plan["live"], "counts": view["counts"]})
+        pending.append(run)
+    out = {"ticket_key": key, "outcome": outcome, "source": source, "dry_run": dry_run,
+           "reviewer": {k: actor.get(k) for k in ("kind", "name", "email")},
+           "closed": closed, "left_active": active}
+    if dry_run:
+        return out
+    revisions = {r.id: r.revision for r in pending}
+    if expected_runs is not None and revisions != expected_runs:
+        raise RunRefused("run_changed", "review changed since preview; refresh before retrying")
+    if not pending and action is None:
+        return out
+    if outcome == "pass" and not allow_no_marks:
+        tally, _, _ = await results_slack.checklist_counts(
+            db, key, approving=frozenset(r.id for r, e in zip(pending, closed) if e["plan_live"]))
+        if not tally["passed"]:
+            raise RunRefused("no_case_marks", "no cases would be marked passed on the live plan")
+
+    request = action.identity() if action else None
+    async with uat_review.posting_claim(db, key) as renew:
+        # Until something reached Jira, a corrected request may replace the old one.
+        reached_jira = any((r.tracker or {}).get("receipts") for r in pending if r.status == "signing_off")
+        for run, entry in zip(pending, closed):
+            previous = run.status
+            if previous == "signing_off":
+                prior = run.review["signoff"]
+                if (prior["source"], prior["outcome"], prior["ticket_key"], run.tracker.get("request")) != (
+                        source, outcome, key, request):
+                    if reached_jira:
+                        raise RunRefused("signoff_pending", f"resume the original sign-off for run {run.id}")
+                else:
+                    continue
+            run.status = "signing_off"
+            run.review = {
+                "decision": "pending", "actor": actor, "at": utcnow().isoformat(), "next_step": None,
+                "notes": (notes or "").strip() or None,
+                "signoff": {"source": source, "outcome": outcome, "ticket_key": key,
+                            "plan_live": entry["plan_live"], "counts": entry["counts"]},
+            }
+            run.tracker = {"outcome": "signoff_pending", "operation_id": uuid.uuid4().hex,
+                           "request": request, "receipts": {}}
+            await uat_run_repository.save(db, run, expected_status=previous)
+
+        if action:
+            tracker = pending[0].tracker if pending else {"receipts": {}}
+
+            async def checkpoint(**receipt):
+                tracker["receipts"].update(receipt)
+                if pending:
+                    await uat_run_repository.save(db, pending[0], expected_status="signing_off")
+                await renew()
+
+            async def check_plan():
+                for run, entry in zip(pending, closed):
+                    if entry["plan_live"]:
+                        await uat_review._require_live(db, run)
+
+            await check_plan()
+            out["ticket_result"] = await action.execute(
+                key, outcome, tracker.get("operation_id"), tracker["receipts"], checkpoint, check_plan)
+
+        # On standalone Mongo the reservation survives either failed write.
+        # Re-applying all flags is idempotent. Atlas commits both together.
+        async with transaction() as session:
+            for run in reversed(pending):
+                await uat_review.approve_marks(db, run, session=session)
+                now = utcnow().isoformat()
+                run.status = "approved"
+                run.review.update(decision="approved", at=now)
+                run.status_reason = f"reviewed through {source} ({outcome})"
+                receipts = run.tracker.get("receipts")
+                run.tracker = {"outcome": SIGNOFF_TRACKER_OUTCOME, "posted_by": source, "posted_at": now}
+                if receipts:
+                    run.tracker["receipts"] = receipts
+                await uat_run_repository.save(db, run, expected_status="signing_off", session=session)
+    return out

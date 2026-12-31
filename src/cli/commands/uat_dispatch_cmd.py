@@ -154,12 +154,12 @@ def _tick() -> tuple[str, int | None]:
         for name, leg in run["legs"].items():
             if leg.get("status") == "pending":
                 _post(f"/uat-runs/{run['run_id']}/legs/{name}/finalize",
-                      {"exit_code": -1, "missing_code": "blocked_environment", "detail": e.message})
+                      {"attempt_id": leg["attempt_id"], "exit_code": -1, "missing_code": "blocked_environment", "detail": e.message})
         raise
     try:
         view = run_pending_legs(run, profiles)
     finally:
-        _post(f"/uat-dispatch/release/{run['run_id']}", {})
+        _post(f"/uat-dispatch/release/{run['run_id']}", {"generation": answer["generation"]})
     _summary(view)
     _alert_for(view)
     return "ran", run["run_id"]

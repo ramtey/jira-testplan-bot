@@ -66,7 +66,7 @@ async def _runner_passes_all(db, run_id):
     for name, leg in run.legs.items():
         if leg.get("status") == "pending":
             for cid in uat_runs.owed_cases(run, name, latest):
-                await uat_runs.record_result(db, run, leg=name, payload=_pass(cid))
+                await uat_runs.record_result(db, run, leg=name, payload=_pass(cid, attempt_id=run.legs[name]["attempt_id"]))
     return await _finish_legs(db, run_id)
 
 
@@ -156,8 +156,9 @@ async def test_a_dead_dispatcher_is_recovered_and_its_cases_retried_once(db, mon
     _builds(monkeypatch, ALL_IN)
     run = await _queued(db)
     await _claim(db)
+    run = await uat_run_repository.get(db, run.id)
     async with api as c:
-        await c.post(f"/uat-runs/{run.id}/legs/mobile/results", json=_pass("happy_path:0"))
+        await c.post(f"/uat-runs/{run.id}/legs/mobile/results", json=_pass("happy_path:0", attempt_id=run.legs["mobile"]["attempt_id"]))
     run = await uat_run_repository.get(db, run.id)
     run.lease["expires_at"] = utcnow() - timedelta(minutes=1)
     await uat_run_repository.save(db, run)

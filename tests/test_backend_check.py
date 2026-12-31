@@ -381,21 +381,21 @@ async def test_the_run_view_carries_the_hint_and_the_service_enforces_it(db, mon
     assert hints["happy_path:1"] is None
 
     with pytest.raises(RunRefused) as e:
-        await uat_runs.record_result(db, run, leg="api", payload={
+        await uat_runs.record_result(db, run, leg="api", payload={"attempt_id": run.legs["api"]["attempt_id"],
             "case_id": "happy_path:0", "status": "passed", "evidence": [SHOT]})
     assert e.value.code == "backend_check" and e.value.status == 422
     with pytest.raises(RunRefused):
-        await uat_runs.record_result(db, run, leg="api", payload={
+        await uat_runs.record_result(db, run, leg="api", payload={"attempt_id": run.legs["api"]["attempt_id"],
             "case_id": "happy_path:0", "status": "failed", "evidence": [SHOT, _item("could_not_check")]})
-    ok = await uat_runs.record_result(db, run, leg="api", payload={
+    ok = await uat_runs.record_result(db, run, leg="api", payload={"attempt_id": run.legs["api"]["attempt_id"],
         "case_id": "happy_path:0", "status": "not_run", "evidence": [_item("could_not_check")],
         "not_run": {"code": "backend_unchecked", "detail": "Grafana answered 502"}})
     assert ok["recorded"]
-    ok = await uat_runs.record_result(db, run, leg="api", payload={
+    ok = await uat_runs.record_result(db, run, leg="api", payload={"attempt_id": run.legs["api"]["attempt_id"],
         "case_id": "happy_path:0", "status": "passed", "evidence": [SHOT, _item("confirmed")]})
     assert ok["recorded"]
     # A case without a backend effect is unchanged.
-    ok = await uat_runs.record_result(db, run, leg="api", payload={
+    ok = await uat_runs.record_result(db, run, leg="api", payload={"attempt_id": run.legs["api"]["attempt_id"],
         "case_id": "happy_path:1", "status": "passed", "evidence": [SHOT]})
     assert ok["recorded"]
 
@@ -521,10 +521,10 @@ async def _saves_gap_run(db, monkeypatch):
     """A run awaiting review whose backend case happy_path:0 was left uncovered."""
     from src.app.repositories import uat_run_repository
     run = await _saves_run(db, monkeypatch)
-    await uat_runs.record_result(db, run, leg="api", payload={
+    await uat_runs.record_result(db, run, leg="api", payload={"attempt_id": run.legs["api"]["attempt_id"],
         "case_id": "happy_path:0", "status": "not_run", "evidence": [_item("could_not_check")],
         "not_run": {"code": "backend_unchecked", "detail": "no log server on this leg"}})
-    await uat_runs.record_result(db, run, leg="api", payload={
+    await uat_runs.record_result(db, run, leg="api", payload={"attempt_id": run.legs["api"]["attempt_id"],
         "case_id": "happy_path:1", "status": "not_run",
         "not_run": {"code": "not_automatable", "detail": "needs a person"}})
     await db["uat_runs"].update_one({"_id": run.id}, {"$set": {"status": "awaiting_review"}})

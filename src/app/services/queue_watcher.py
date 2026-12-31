@@ -225,7 +225,7 @@ async def _find_queue(
     project_key: str, status_name: str, *, jira: JiraClient
 ) -> list[str]:
     """Ticket keys sitting in `status_name` for `project_key`, board order."""
-    rows = await jira.search_project_issues(project_key, status_name)
+    rows = await jira.search_project_issues(project_key, status_name, all_pages=True)
     return [row.key for row in rows]
 
 
@@ -870,7 +870,7 @@ async def _hold_for_pending_siblings(
                 await _release_holds(group.keys)
             continue
         if recent is None:
-            recent = await _recently_queued(projects, status_name, wait, jira=jira)
+            recent = await _recently_queued(projects, status_name, wait, jira=jira, result=result)
         if not any(k in recent for k in group.keys):
             kept.append(group)
             if not dry_run:
@@ -940,7 +940,7 @@ def _is_on_its_way(name: str | None, category: str | None, queue_status: str) ->
 
 
 async def _recently_queued(
-    projects: list[str], status_name: str, minutes: int, *, jira: JiraClient
+    projects: list[str], status_name: str, minutes: int, *, jira: JiraClient, result: SweepResult
 ) -> set[str]:
     """Keys that entered the queue within `minutes`. Empty when Jira cannot
     say, which makes nothing wait."""
@@ -950,7 +950,8 @@ async def _recently_queued(
             found = await jira.search_keys_entered_status(
                 project_key, status_name, within_hours=1, within_minutes=minutes
             )
-        except Exception:
+        except Exception as exc:
+            result.queue_error = result.queue_error or f"{type(exc).__name__}: {exc}"
             logger.warning("watcher: could not read recent %s queue entries", project_key,
                            exc_info=True)
             continue
