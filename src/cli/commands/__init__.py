@@ -17,6 +17,7 @@ from .quality_scorecard_cmd import quality_scorecard
 from .setup_cmd import setup
 from .smoke_flakes_cmd import app as smoke_flakes_app
 from .swarm_fix_brief_cmd import swarm_fix_brief_cmd
+from .swarm_radar_cmd import swarm_radar
 from .timings_cmd import timings
 from .uat_android_cmd import uat_android_check
 from .uat_dispatch_cmd import uat_dispatch
@@ -25,4 +26,4 @@ from .uat_preflight_cmd import uat_preflight
 from .uat_run_cmd import uat_run
 from .watch_cmd import watch
 
-__all__ = ["api_check", "auto_intake_cmd", "auto_post_status", "authz_check", "authz_setup_app", "config_app", "escaped_bugs", "health", "load_check", "qa_cleanup_cmd", "qa_fixtures_check", "quality_scorecard", "sentry_check_cmd", "fetch", "gap_ready_cmd", "generate", "setup", "smoke_flakes_app", "swarm_fix_brief_cmd", "timings", "uat_android_check", "uat_dispatch", "uat_gap_cmd", "uat_preflight", "uat_run", "uat_signoff_cmd", "watch"]
+__all__ = ["api_check", "auto_intake_cmd", "auto_post_status", "authz_check", "authz_setup_app", "config_app", "escaped_bugs", "health", "load_check", "qa_cleanup_cmd", "qa_fixtures_check", "quality_scorecard", "sentry_check_cmd", "fetch", "gap_ready_cmd", "generate", "setup", "smoke_flakes_app", "swarm_fix_brief_cmd", "swarm_radar", "timings", "uat_android_check", "uat_dispatch", "uat_gap_cmd", "uat_preflight", "uat_run", "uat_signoff_cmd", "watch"]
