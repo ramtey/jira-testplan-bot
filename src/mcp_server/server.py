@@ -17,6 +17,7 @@ from ..app.jira_client import JiraClient, JiraAuthError, JiraNotFoundError
 from ..app.llm_client import LLMError
 from ..app.case_disposition import render_out_of_uat_lines
 from ..app.evidence_checks import render_evidence_lines
+from ..app import code_ticket_disagreements
 from ..app.services import plan_service
 from ..app.services.plan_service import NonTestableIssueError
 from ..app.token_service import TokenHealthService
@@ -377,7 +378,9 @@ def _format_test_plan_for_jira(test_plan_dict: dict) -> str:
         return _no_source_text(test_plan_dict)
 
     evidence = "\n".join(render_evidence_lines(test_plan_dict, markdown=False)).strip()
-    jira = (evidence + "\n\n════════════════════════════════════════════\n\n" if evidence else "")
+    # Rule AV first, as formatTestPlanAsJira does; empty (no heading) when no rows.
+    jira = code_ticket_disagreements.jira_text(test_plan_dict)
+    jira += (evidence + "\n\n════════════════════════════════════════════\n\n" if evidence else "")
     jira += _provenance_text(test_plan_dict)
 
     if test_plan_dict.get("happy_path"):

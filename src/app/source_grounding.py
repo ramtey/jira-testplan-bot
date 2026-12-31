@@ -497,6 +497,7 @@ def no_source_result(ticket_key: str, provenance: dict) -> dict:
         "ac_coverage": None,
         "grounding_warnings": [],
         "risks_and_gaps": [],
+        "code_ticket_disagreements": [],
         "uat_complexity": None,
         "how_to_see_it": None,
     }

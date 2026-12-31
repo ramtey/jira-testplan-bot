@@ -400,6 +400,37 @@ const formatTopologyJira = (plan) => {
   return `🌐 IN FRONT OF THE SERVICE\n\n${lines.map((l) => `  • ${l}`).join('\n')}\n\n${TOPOLOGY_NOTE}\n\n`
 }
 
+// Rule AV: where the code the generator read contradicts or narrows the
+// ticket (src/app/code_ticket_disagreements.py). A table at the very top of
+// the plan, 0–4 rows; no heading at all when there are none. Outside every
+// case section, so never part of the progress key.
+export const DISAGREEMENT_HEADING = 'Where Code & Ticket Disagree'
+const DISAGREEMENT_FIELDS = ['jira_says', 'code_shows', 'code_source', 'qa_impact']
+export const codeTicketDisagreements = (plan) => {
+  const raw = Array.isArray(plan?.code_ticket_disagreements) ? plan.code_ticket_disagreements : []
+  return raw
+    .filter((r) => r && typeof r === 'object' && DISAGREEMENT_FIELDS.every((k) => typeof r[k] === 'string' && r[k].trim()))
+    .slice(0, 4)
+}
+const tableCell = (v) => str(v).replace(/\s+/g, ' ').replace(/\|/g, '\\|')
+const disagreementTable = (rows) => {
+  let t = '| Jira says | Code shows | QA impact |\n|---|---|---|\n'
+  rows.forEach((r) => {
+    t += `| ${tableCell(r.jira_says)} | ${tableCell(r.code_shows)} (\`${tableCell(r.code_source)}\`) | ${tableCell(r.qa_impact)} |\n`
+  })
+  return t
+}
+const formatDisagreementsMarkdown = (plan) => {
+  const rows = codeTicketDisagreements(plan)
+  if (rows.length === 0) return ''
+  return `## ⚖️ ${DISAGREEMENT_HEADING} (${rows.length})\n\n${disagreementTable(rows)}\n`
+}
+const formatDisagreementsJira = (plan) => {
+  const rows = codeTicketDisagreements(plan)
+  if (rows.length === 0) return ''
+  return `⚖️ ${DISAGREEMENT_HEADING.toUpperCase()} (${rows.length})\n\n${disagreementTable(rows)}\n════════════════════════════════════════════\n\n`
+}
+
 const formatSharedStepsMarkdown = (plan) => {
   const check = plan?.build_check
   const shared = sharedPreconditions(plan)
@@ -891,7 +922,8 @@ export const rereadDowngrades = (plan) => {
     const who = f.title ? `“${f.title}”` : (f.section || 'the plan')
     const fixedVerb = f.rule === 'AP' ? 'unit-test gap corrected' : f.rule === 'AU' ? 'corrected by a second review' : 'endpoint path corrected'
     const markedVerb = f.rule === 'AU' ? 'flagged by a second review' : 'downgraded'
-    const verb = f.action === 'moved' ? 'moved out of the graded cases' : f.action === 'fixed' ? fixedVerb : markedVerb
+    const verb = f.action === 'moved' ? 'moved out of the graded cases' : f.action === 'fixed' ? fixedVerb
+      : f.action === 'removed' ? 'removed from the code-vs-ticket table' : markedVerb
     out.push(`${who} — ${verb}: ${f.reason} (rule ${f.rule})`)
   })
   return out
@@ -915,7 +947,7 @@ export const groundingRereadLine = (plan) => {
   }
   if (hasR) {
     const findings = Array.isArray(r.findings) ? r.findings : []
-    const down = findings.filter((f) => f.action === 'downgraded' || f.action === 'marked').length
+    const down = findings.filter((f) => f.action === 'downgraded' || f.action === 'marked' || f.action === 'removed').length
     const moved = findings.filter((f) => f.action === 'moved').length
     const fixed = findings.filter((f) => f.action === 'fixed').length
     let s = `${hasV ? 'Re-check' : 'Grounding re-read'} against the code (rules Q–AL): ${down} downgraded or marked, ${moved} moved out of the graded cases, ${fixed} fixed in place.`
@@ -1163,6 +1195,7 @@ export const formatTestPlanAsMarkdown = (plan, ticketData, walkthrough = null) =
 
   const hasAcs = planHasAnyAcs(plan)
 
+  markdown += formatDisagreementsMarkdown(plan)
   markdown += formatPrStateRefreshMarkdown(plan)
   markdown += formatEvidenceMarkdown(plan)
   markdown += formatUatGuideMarkdown(plan, walkthrough)
@@ -1556,6 +1589,7 @@ export const formatTestPlanAsJira = (plan, walkthrough = null) => {
 
   let jira = ''
 
+  jira += formatDisagreementsJira(plan)
   jira += formatPrStateRefreshJira(plan)
   jira += formatEvidenceJira(plan)
   jira += formatUatGuideJira(plan, walkthrough)

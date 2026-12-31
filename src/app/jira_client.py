@@ -210,6 +210,54 @@ def _parse_inline_formatting(text: str) -> list:
     return nodes
 
 
+_TABLE_SEPARATOR_RE = re.compile(r'^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?\s*$')
+_UNESCAPED_PIPE_RE = re.compile(r'(?<!\\)\|')
+
+
+def _table_cells(line: str) -> list[str]:
+    """Cells of a markdown table row; ``\\|`` inside a cell is a literal pipe."""
+    text = line.strip()
+    if text.startswith('|'):
+        text = text[1:]
+    if text.endswith('|') and not text.endswith('\\|'):
+        text = text[:-1]
+    return [c.strip().replace('\\|', '|') for c in _UNESCAPED_PIPE_RE.split(text)]
+
+
+def _is_table_start(lines: list[str], i: int) -> bool:
+    return (lines[i].lstrip().startswith('|') and i + 1 < len(lines)
+            and bool(_TABLE_SEPARATOR_RE.match(lines[i + 1])) and '|' in lines[i + 1])
+
+
+def _table_cell_node(kind: str, text: str) -> dict:
+    content = _parse_inline_markdown(text) if text else []
+    return {"type": kind, "attrs": {}, "content": [{"type": "paragraph", "content": content}]}
+
+
+def _table_node(header: list[str], body: list[list[str]]) -> dict:
+    width = len(header)
+    rows = [{"type": "tableRow", "content": [_table_cell_node("tableHeader", c) for c in header]}]
+    for cells in body:
+        cells = (cells + [""] * width)[:width]
+        rows.append({"type": "tableRow", "content": [_table_cell_node("tableCell", c) for c in cells]})
+    return {"type": "table", "attrs": {"isNumberColumnEnabled": False, "layout": "default"}, "content": rows}
+
+
+def _table_as_paragraphs(table: dict) -> list:
+    """A table flattened to one paragraph per row, for containers that forbid
+    tables (an ADF ``nestedExpand`` accepts no table node)."""
+    out = []
+    for row in table.get("content", []):
+        content: list = []
+        for k, cell in enumerate(row.get("content", [])):
+            if k:
+                content.append({"type": "text", "text": " | "})
+            for para in cell.get("content", []):
+                content.extend(para.get("content", []))
+        out.append({"type": "paragraph", "content": content or [{"type": "text", "text": " "}]})
+    return out
+
+
 def markdown_to_adf(markdown_text: str) -> dict:
     """Convert markdown text to Atlassian Document Format (ADF)."""
     lines = markdown_text.split('\n')
@@ -246,6 +294,18 @@ def markdown_to_adf(markdown_text: str) -> dict:
                 "content": _parse_inline_markdown(text)
             })
             i += 1
+            continue
+
+        # Table: a header row, a `|---|` separator, then rows (rule AV's
+        # code-vs-ticket table is the producer that needs this).
+        if _is_table_start(lines, i):
+            header = _table_cells(line)
+            i += 2
+            body = []
+            while i < len(lines) and lines[i].lstrip().startswith('|'):
+                body.append(_table_cells(lines[i]))
+                i += 1
+            content.append(_table_node(header, body))
             continue
 
         # Horizontal rule
@@ -1506,7 +1566,8 @@ def _collect_until_next_section(nodes: list, start: int) -> tuple[list, int]:
             continue
         if _test_case_title(nxt) is not None or _is_section_heading(nxt):
             break
-        details.append(nxt)
+        # Details land in a nestedExpand, which accepts no table node.
+        details.extend(_table_as_paragraphs(nxt) if nxt.get("type") == "table" else [nxt])
         j += 1
     if not details:
         details = [{"type": "paragraph", "content": [{"type": "text", "text": ""}]}]

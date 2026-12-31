@@ -24,6 +24,7 @@ from ...app.jira_client import (
 from ...app.llm_client import LLMError
 from ...app.models import GenerateTestPlanRequest
 from ...app.evidence_checks import render_evidence_lines
+from ...app import code_ticket_disagreements
 from ...app.services import plan_service
 from ...app.services.plan_service import NonTestableIssueError
 
@@ -504,6 +505,13 @@ def _format_test_plan(test_plan: dict, format: str, ticket_key: str) -> str:
     else:
         # For Jira format, don't add marker here - jira_client.post_comment() adds it
         lines.append("=" * 60)
+        lines.append("")
+
+    # Rule AV: where the code and the ticket disagree, first. No heading when empty.
+    disagreements = (code_ticket_disagreements.markdown_table(test_plan) if format == "markdown"
+                     else code_ticket_disagreements.jira_text(test_plan))
+    if disagreements:
+        lines.append(disagreements.rstrip("\n"))
         lines.append("")
 
     # Evidence rules A–F: deployment, Acceptance gaps, Build & CI, notes.

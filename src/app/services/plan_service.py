@@ -111,6 +111,7 @@ from .test_plan_generator import (
 from src.app.citation_integrity import flag_unconfirmed_citations
 from src.app.data_provisioning import flag_unactionable_data_asks
 from src.app.step_grounding import check_step_grounding, readable_code_paths
+from src.app.code_ticket_disagreements import check_code_ticket_disagreements
 from src.app.source_facts import build_source_facts, read_source_index
 from src.app.grounding_verification import run_grounding_verification, shown_lines
 from src.app.plan_recheck import recheck_before_routing, recheck_before_save
@@ -1350,12 +1351,14 @@ async def generate_single(
         # needs_manual_verification the model should have set — which is what
         # lets quarantine move a case whose expected result is a guess too
         # (SK-2579's "again using Connect"). See src/app/step_grounding.py.
+        code_paths = readable_code_paths(
+            single_ticket_dev_info, index=None if isinstance(source_index, str) else source_index,
+            exploration=exploration)
         unbacked_steps = check_step_grounding(
-            test_plan, readable_code_paths(
-                single_ticket_dev_info, index=None if isinstance(source_index, str) else source_index,
-                exploration=exploration),
-            notes=note_texts(request.comments),
+            test_plan, code_paths, notes=note_texts(request.comments),
         )
+        # Rule AV: a code-vs-ticket row must cite a file the generator read.
+        _record_disagreements(provenance, check_code_ticket_disagreements(test_plan, code_paths))
         if unbacked_steps:
             provenance["unbacked_step_references"] = len(unbacked_steps)
             logger.info(
@@ -1505,6 +1508,8 @@ async def generate_single(
                 test_plan.regression_grounding_notes or []
             ),
             "risks_and_gaps": test_plan.risks_and_gaps or [],
+            # Rule AV: rendered as a table at the top; outside the progress key.
+            "code_ticket_disagreements": getattr(test_plan, "code_ticket_disagreements", None) or [],
             # Evidence rules A–F: rendered at the top of the plan.
             "deployment_status": evidence["deployment_status"],
             "acceptance_gaps": evidence["acceptance_gaps"],
@@ -1771,6 +1776,24 @@ def _record_deployment_targeting(provenance: dict, targeting: dict | None) -> No
         report.setdefault("findings", []).append({
             "section": d["where"].split(":")[0].split(" ")[0], "title": d.get("title") or "Build check",
             "rule": "AJ", "action": "downgraded", "reason": d["reason"]})
+
+
+def _record_disagreements(provenance: dict, dropped: list[dict]) -> None:
+    """Rule AV: rows removed before save, and why.
+
+    A row whose code source was not read also joins the ``plan_recheck``
+    findings, so the plan's "Grounding re-read" line says a row was removed.
+    """
+    if not dropped:
+        return
+    provenance["code_ticket_disagreements_dropped"] = dropped
+    report = provenance.setdefault("plan_recheck", {})
+    for d in dropped:
+        if d.get("reason") == "source_not_read":
+            report.setdefault("findings", []).append({
+                "section": "code_ticket_disagreements", "title": d.get("jira_says") or "Disagreement row",
+                "rule": "AV", "action": "removed",
+                "reason": f"cites {d.get('code_source')}, a file the generator did not read"})
 
 
 def _record_ci_claims(provenance: dict, flagged: list[dict]) -> None:
@@ -2157,11 +2180,13 @@ async def generate_multi(
         if variants:
             provenance["error_body_variants_added"] = variants
         # Step check before quarantine; see generate_single.
+        code_paths = readable_code_paths(
+            multi_ticket_dev_info, index=None if isinstance(batch_index, str) else batch_index)
         unbacked_steps = check_step_grounding(
-            test_plan, readable_code_paths(
-                multi_ticket_dev_info, index=None if isinstance(batch_index, str) else batch_index),
+            test_plan, code_paths,
             notes=note_texts([c for t in tickets_data for c in (t.get("comments") or [])]),
         )
+        _record_disagreements(provenance, check_code_ticket_disagreements(test_plan, code_paths))
         if unbacked_steps:
             provenance["unbacked_step_references"] = len(unbacked_steps)
             logger.info(
@@ -2273,6 +2298,8 @@ async def generate_multi(
                 test_plan.regression_grounding_notes or []
             ),
             "risks_and_gaps": test_plan.risks_and_gaps or [],
+            # Rule AV: rendered as a table at the top; outside the progress key.
+            "code_ticket_disagreements": getattr(test_plan, "code_ticket_disagreements", None) or [],
             "deployment_status": evidence["deployment_status"],
             "acceptance_gaps": evidence["acceptance_gaps"],
             "build_and_ci": evidence["build_and_ci"],

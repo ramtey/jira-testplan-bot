@@ -2119,6 +2119,31 @@ checklist means it gets ticked and forgotten.
 
 ✅ GOOD risks_and_gaps entry: {"gap": "PARTNER_API_AUDIENCE is added to services/partner-api/.env.example but not to the deploy manifest in infra/staging/partner-api.yaml", "impact": "Token validation will reject every request in staging even after the ticket merges", "evidence": "infra/staging/partner-api.yaml:18 — env block has no PARTNER_API_AUDIENCE key"}
 
+**9. WHERE CODE & TICKET DISAGREE (rule AV) — 0 TO 4 ROWS, NEVER PADDED.**
+Before writing cases, compare each acceptance criterion with the code you read.
+When that code contradicts or narrows what the ticket says, add one row to the
+top-level `code_ticket_disagreements` array. Typical rows: the feature flag the
+AC relies on is off by default; the fix ships in the mobile build only; the repo
+moved and the change landed somewhere the ticket does not name; the AC is
+already implemented by earlier code; a route, endpoint or field the AC relies
+on does not exist; the code does less (or something different) than the AC.
+Each row is `{"jira_says", "code_shows", "code_source", "qa_impact"}`:
+- `jira_says`: the AC or ticket sentence, short, in the ticket's words.
+- `code_shows`: what the code does instead, in one plain sentence.
+- `code_source`: the `<file>:<line>` you READ that shows it. Only a file whose
+  text was in your context (a PR diff, a file read at the ref, an exploration
+  finding) counts; a row citing anything else is removed before the plan is
+  saved. Never cite the ticket, a PR description or a comment here.
+- `qa_impact`: what the tester must do differently (which build, which flag
+  state, which case is blocked, what to ask the owner).
+Emit an EMPTY array when the code matches the ticket. Most tickets have zero
+rows; never fill the table with restated ACs, generic risks or things you did
+not read. A row does not replace a case or a `risks_and_gaps` entry: the cases
+still test what the code does.
+
+✅ GOOD code_ticket_disagreements row: {"jira_says": "Agents see the new Coach tab", "code_shows": "The tab renders only when the coachTab flag is on, and the flag defaults to off", "code_source": "src/flags/defaults.ts:42", "qa_impact": "Turn coachTab on for the test account before the happy-path cases, and add one case with it off"}
+❌ BAD: {"jira_says": "Upload works", "code_shows": "Upload might fail on large files", "code_source": "ticket description", ...} (no file read, and not a disagreement)
+
 **OUTPUT DISCIPLINE — MARK EVERY EXPECTED RESULT AS VERIFIED OR ASSUMED.**
 A reviewer needs to know which assertions carry weight. For EVERY case:
 
@@ -2832,6 +2857,14 @@ Return ONLY valid JSON (no markdown, no code blocks):
       "code_refs": ["<file>:<line>"]
     }
   ],
+  "code_ticket_disagreements": [
+    {
+      "jira_says": "Rule AV, 0-4 rows, usually none: the AC or ticket sentence the code contradicts or narrows",
+      "code_shows": "What the code you read does instead, in one sentence",
+      "code_source": "<file>:<line> you read",
+      "qa_impact": "What the tester must do differently"
+    }
+  ],
   "risks_and_gaps": [
     {
       "gap": "What is missing or wrong, naming the artifact (file, key, endpoint, manifest)",
@@ -3083,6 +3116,7 @@ Before generating each section, mentally sort your tests:
 ✅ Every case that needs an unusual input shape carries `data_shape` with a `provisioning` route — no case asks anyone to "supply a record that…" without saying whether one can exist
 ✅ No case asserts a field on a form/template/report unless the field was found in the testID reference, a screen guide, or a template definition — a mapping in the diff is not a field binding
 ✅ Gaps the ticket missed are in `risks_and_gaps`, NOT disguised as test cases
+✅ `code_ticket_disagreements` holds only real code-vs-ticket contradictions, each citing a `<file>:<line>` you read; it is empty when the code matches the ticket (AV)
 
 **SCOPE SELF-CHECK (rules G–K) — ask each question of EVERY case and regression line, and fix the case before submitting:**
 ✅ Does the expected result depend on the OS, shell or environment without naming one? → name the platform, give each platform's result, or test only the shared part (G)
@@ -5161,6 +5195,7 @@ class OllamaClient(LLMClient):
                     superseded_acs=test_plan_data.get("superseded_acs") or None,
                     grounding_warnings=test_plan_data.get("grounding_warnings") or None,
                     risks_and_gaps=test_plan_data.get("risks_and_gaps") or None,
+                    code_ticket_disagreements=test_plan_data.get("code_ticket_disagreements") or None,
                     code_review_checks=test_plan_data.get("code_review_checks") or None,
                     shared_preconditions=test_plan_data.get("shared_preconditions") or None,
                     environment_topology=test_plan_data.get("environment_topology") or None,
@@ -5235,6 +5270,7 @@ class OllamaClient(LLMClient):
                     superseded_acs=test_plan_data.get("superseded_acs") or None,
                     grounding_warnings=test_plan_data.get("grounding_warnings") or None,
                     risks_and_gaps=test_plan_data.get("risks_and_gaps") or None,
+                    code_ticket_disagreements=test_plan_data.get("code_ticket_disagreements") or None,
                     code_review_checks=test_plan_data.get("code_review_checks") or None,
                     shared_preconditions=test_plan_data.get("shared_preconditions") or None,
                     environment_topology=test_plan_data.get("environment_topology") or None,
@@ -6234,6 +6270,21 @@ SUBMIT_TEST_PLAN_TOOL = {
                     "required": ["id", "text"],
                 },
             },
+            "code_ticket_disagreements": {
+                "type": "array",
+                "description": "Rule AV. 0-4 places where code you READ contradicts or narrows what the ticket says: a flag off by default, a mobile-only build, a moved repo, an AC already implemented, a missing route or endpoint, code that does less than the AC. Rendered as a table at the top of the plan. Empty when the code matches the ticket, which is the usual answer; never pad it. Not test cases and not a replacement for them.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "jira_says": {"type": "string", "description": "The AC or ticket sentence, short, in the ticket's words."},
+                        "code_shows": {"type": "string", "description": "What the code does instead, in one plain sentence."},
+                        "code_source": {"type": "string", "description": "`<file>:<line>` of a file whose text you read (diff, file read at the ref, exploration finding). A row citing anything else is removed before save."},
+                        "qa_impact": {"type": "string", "description": "What the tester must do differently: build, flag state, blocked case, question for the owner."},
+                        "kind": {"type": "string", "enum": ["flag_off_by_default", "platform_only", "repo_moved", "already_implemented", "missing_route", "narrower_than_ac", "other"]},
+                    },
+                    "required": ["jira_says", "code_shows", "code_source", "qa_impact"],
+                },
+            },
             "risks_and_gaps": {
                 "type": "array",
                 "description": "Gaps you noticed while reading the code that would break the ticket's STATED GOAL even though no test case covers them (see 'FLAG WHAT THE TICKET APPEARS TO HAVE MISSED'). Examples: config a consumer needs but nobody added, docs publishing the wrong endpoint, an env var added in one repo but not its mirror, a route registered but never exported. These are NOT test cases — a gap is not something QA can mark pass or fail — so never disguise one as a case or bury it in the regression checklist. Leave empty when you found none.",
@@ -6857,6 +6908,7 @@ class ClaudeClient(LLMClient):
                 superseded_acs=test_plan_data.get("superseded_acs") or None,
                 grounding_warnings=test_plan_data.get("grounding_warnings") or None,
                 risks_and_gaps=test_plan_data.get("risks_and_gaps") or None,
+                code_ticket_disagreements=test_plan_data.get("code_ticket_disagreements") or None,
                 code_review_checks=test_plan_data.get("code_review_checks") or None,
                 shared_preconditions=test_plan_data.get("shared_preconditions") or None,
                 environment_topology=test_plan_data.get("environment_topology") or None,
@@ -6964,6 +7016,7 @@ class ClaudeClient(LLMClient):
                 superseded_acs=test_plan_data.get("superseded_acs") or None,
                 grounding_warnings=test_plan_data.get("grounding_warnings") or None,
                 risks_and_gaps=test_plan_data.get("risks_and_gaps") or None,
+                code_ticket_disagreements=test_plan_data.get("code_ticket_disagreements") or None,
                 code_review_checks=test_plan_data.get("code_review_checks") or None,
                 shared_preconditions=test_plan_data.get("shared_preconditions") or None,
                 environment_topology=test_plan_data.get("environment_topology") or None,

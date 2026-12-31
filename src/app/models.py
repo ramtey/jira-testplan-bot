@@ -456,6 +456,13 @@ class TestPlan:
     # something QA can mark pass or fail. Each entry:
     # {"gap": "...", "impact": "...", "evidence": "infra/staging/x.yaml:18"}
     risks_and_gaps: list[dict] | None = None
+    # Rule AV: 0-4 places where code the generator read contradicts or narrows
+    # what the ticket says (flag off by default, mobile-only build, missing
+    # route, AC already implemented). Rendered as a table at the top of the
+    # plan; outside every case section, so never part of the progress key.
+    # Each: {"jira_says", "code_shows", "code_source", "qa_impact", "kind"?}.
+    # See src/app/code_ticket_disagreements.py.
+    code_ticket_disagreements: list[dict] | None = None
     # Rule L: behaviour the generator concluded no tester can produce in the
     # product (a defensive branch, an input no caller sends). Not cases — a
     # tester cannot grade them — so case_disposition.route_out_of_uat merges
