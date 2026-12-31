@@ -773,6 +773,18 @@ class Settings(BaseSettings):
     # --workflow on the command line overrides it.
     quality_scorecard_workflows: list[str] = []
 
+    # Mission control (n82, `testplan mission-control`): the local files it
+    # reads, all read-only. Globs pick the newest file by modification time.
+    # The scorecard glob has no extension: .json is read first, .md is the
+    # fallback. Any path whose name contains "secret" is never opened.
+    mission_control_scorecard_glob: str = "~/uat-walkthroughs/n69-quality-scorecard-*"
+    mission_control_canary_state: str = "~/.agents/routines/integ-canary-state.json"
+    mission_control_fixtures_glob: str = "~/uat-walkthroughs/n75-qafix-live-*.txt"
+    mission_control_radar_glob: str = "~/uat-walkthroughs/n81-swarm-pr-radar/radar-*.json"
+    mission_control_registry: str = "~/.agents/director/registry.json"
+    mission_control_plan: str = "~/.agents/state/next-cycle-plan.json"
+    mission_control_slack_config: str = "~/.agents/state/personal-slack-bot-config.json"
+
     # Database (MongoDB)
     # Connection string for the QA bot's Mongo database. Point this at the NPE
     # Atlas cluster — never the prod one; this app writes on every ticket fetch.
