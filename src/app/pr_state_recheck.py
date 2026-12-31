@@ -177,10 +177,37 @@ def cited_paths(plan: dict) -> list[str]:
 # Reading GitHub
 # ---------------------------------------------------------------------------
 
-async def fetch_current(github, entries: list[dict]) -> dict[str, dict | None]:
+def unreadable_reason(label: str, repo: str | None, failure: dict | None) -> str:
+    """What to say about a grounding PR that could not be re-read (SK-3020).
+
+    A 404 names the repo as archived or inaccessible: a retry will not change
+    it. A 5xx, timeout or rate limit is said to be transient, never a fact
+    about the PR. Anything else claims neither.
+    """
+    kind = (failure or {}).get("kind")
+    status = (failure or {}).get("status")
+    message = ((failure or {}).get("message") or "").strip()
+    if kind == "not_found":
+        return f"{label} (repo {repo or 'unknown'} archived or inaccessible: GitHub returned 404)"
+    if kind == "rate_limited":
+        return f"{label} (GitHub rate limit, transient: retry later)"
+    if kind == "transient":
+        what = f"HTTP {status}" if status else (message or "no answer")
+        return f"{label} (GitHub did not answer: {what}, transient)"
+    if kind == "forbidden":
+        return f"{label} (GitHub refused access: HTTP {status}{': ' + message if message else ''})"
+    if kind == "no_token":
+        return f"{label} (no GitHub token is configured)"
+    return f"{label} (not re-read: {message or 'reason unknown'})"
+
+
+async def fetch_current(github, entries: list[dict],
+                        failures: dict[str, dict | None] | None = None) -> dict[str, dict | None]:
     """``{url: {"state", "head_sha", "merge_commit_sha", "merged_at", "files"}}``.
 
     None for a PR GitHub did not answer about: unread, never "unchanged".
+    ``failures``, when given, gets why each unread PR was not read
+    (``GitHubClient.pr_read_failures``), or None when the client did not say.
     """
     sem = asyncio.Semaphore(FETCH_CONCURRENCY)
 
@@ -188,8 +215,10 @@ async def fetch_current(github, entries: list[dict]) -> dict[str, dict | None]:
         async with sem:
             try:
                 return await github.fetch_pr_details(url, include_patch=False, include_comments=False)
-            except Exception:
+            except Exception as exc:
                 logger.warning("pr_state_recheck: could not re-read %s", url, exc_info=True)
+                if failures is not None:
+                    failures[url] = {"kind": "error", "status": None, "message": type(exc).__name__}
                 return None
 
     urls = [e["url"] for e in entries]
@@ -198,6 +227,10 @@ async def fetch_current(github, entries: list[dict]) -> dict[str, dict | None]:
     for url, d in zip(urls, details):
         if d is None:
             out[url] = None
+            if failures is not None and url not in failures:
+                known = getattr(github, "pr_read_failures", None)
+                why = known.get(url) if isinstance(known, dict) else None
+                failures[url] = why if isinstance(why, dict) else None
             continue
         if getattr(d, "merged", False):
             state = PR_STATE_MERGED
@@ -551,7 +584,8 @@ def _write_note(plan: dict, report: dict) -> None:
     shown_unreadable = report["unreadable"] if report["phase"] == PHASE_POST else []
     if not (any(report[k] for k in _DURABLE) or report["blockers_unverified"] or shown_unreadable or prev):
         return
-    note = {k: v for k, v in report.items() if k not in ("modified",) + _DURABLE + _TRANSIENT}
+    note = {k: v for k, v in report.items()
+            if k not in ("modified", "unreadable_why", "inaccessible") + _DURABLE + _TRANSIENT}
     for k in _DURABLE:
         note[k] = list((prev or {}).get(k) or []) + list(report[k])
     note["blockers_unverified"] = list(report["blockers_unverified"])
@@ -568,7 +602,8 @@ def _write_note(plan: dict, report: dict) -> None:
 def _empty_report(phase: str, when: str, created_at: Any) -> dict:
     return {
         "phase": phase, "checked_at": when, "plan_created_at": _fmt(created_at) or None,
-        "checked": 0, "changes": [], "unreadable": [], "refuse": [],
+        "checked": 0, "changes": [], "unreadable": [], "unreadable_why": {}, "inaccessible": [],
+        "refuse": [],
         "unverified": [], "retryable_refusals": [],
         "blockers_dropped": [], "blockers_unverified": [], "deployment_notes_replaced": [],
         "build_check_added": [], "stale_sentences_marked": [], "unmerged_flags_cleared": 0,
@@ -596,8 +631,9 @@ async def recheck_pr_states(plan: dict, *, phase: str, github=None, created_at: 
         from .github_client import GitHubClient
 
         github = GitHubClient()
+    failures: dict[str, dict | None] = {}
     try:
-        current = await fetch_current(github, entries)
+        current = await fetch_current(github, entries, failures)
     except Exception as exc:  # fetch_current catches per PR; this is a bug guard
         logger.exception("pr_state_recheck: re-read failed")
         current = {e["url"]: None for e in entries}
@@ -627,6 +663,10 @@ async def recheck_pr_states(plan: dict, *, phase: str, github=None, created_at: 
         label = _label(e)
         if kind == "unreadable":
             report["unreadable"].append(label)
+            failure = failures.get(e["url"])
+            report["unreadable_why"][label] = unreadable_reason(label, e.get("repository"), failure)
+            if (failure or {}).get("kind") == "not_found":
+                report["inaccessible"].append(label)
             # At save time the plan has just read it; its recorded state stands.
             states[e["url"]] = {"state": e.get("state"), "merge_commit_sha": e.get("merge_commit_sha"),
                                 "merged_at": e.get("merged_at"), "readable": phase != PHASE_POST}

@@ -322,6 +322,9 @@ class GitHubClient:
         # search per recheckable warning per repo). Memoize per (repo, query)
         # for the life of the client so a repeated query is free.
         self._code_search_cache: dict[tuple[str, str, int], list[dict]] = {}
+        # ``{pr_url: {"kind", "status", "message"}}``: why ``fetch_pr_details``
+        # last returned None for a URL (``_fetch_pr_details``).
+        self.pr_read_failures: dict[str, dict] = {}
 
     def _headers(self) -> dict:
         """Build headers for GitHub API requests."""
@@ -969,13 +972,36 @@ class GitHubClient:
         Returns:
             PRDetails object or None if fetch fails
         """
+        details, failure = await self._fetch_pr_details(pr_url, include_patch, include_comments)
+        # Why the last read of this URL failed (SK-3020), for callers that
+        # must say so. A later successful read clears it.
+        failures = self.__dict__.setdefault("pr_read_failures", {})
+        if failure is None:
+            failures.pop(pr_url, None)
+        else:
+            failures[pr_url] = failure
+        return details
+
+    async def _fetch_pr_details(
+        self, pr_url: str, include_patch: bool = False, include_comments: bool = True,
+    ) -> tuple[PRDetails | None, dict | None]:
+        """``(details, None)``, or ``(None, failure)`` saying why it was not read.
+
+        ``failure`` is ``{"kind", "status", "message"}``; ``kind`` is
+        ``not_found`` (404: the repo is archived, deleted or not visible to
+        the token), ``forbidden`` (401/403 that is not a rate limit),
+        ``rate_limited`` or ``transient`` (5xx, 408, timeouts, network: worth
+        a retry), ``no_token``, ``bad_url`` or ``error`` (anything else: no
+        claim either way). SK-3020: a bare None let an archived repo's PR read
+        as "check GitHub/Jira access", the same as a GitHub outage.
+        """
         if not self.token:
             logger.warning("GitHub token not configured - skipping PR details fetch")
-            return None
+            return None, {"kind": "no_token", "status": None, "message": "no GitHub token configured"}
 
         parsed = self._parse_github_url(pr_url)
         if not parsed:
-            return None
+            return None, {"kind": "bad_url", "status": None, "message": "not a GitHub PR URL"}
 
         owner, repo, pr_number = parsed
 
@@ -1038,25 +1064,39 @@ class GitHubClient:
                     head_sha=(pr_data.get("head") or {}).get("sha"),
                     merge_commit_sha=pr_data.get("merge_commit_sha"),
                     base_sha=(pr_data.get("base") or {}).get("sha"),
-                )
+                ), None
 
         except httpx.HTTPStatusError as e:
-            if e.response.status_code == 404:
+            code = e.response.status_code
+            try:
+                reason = (e.response.json().get("message") or "")[:160]
+            except (ValueError, AttributeError):
+                reason = ""
+            if code == 404:
                 logger.warning(f"PR not found or no access: {pr_url}")
-            elif e.response.status_code == 403:
+                return None, {"kind": "not_found", "status": 404, "message": reason or "Not Found"}
+            limited = (code == 429 or e.response.headers.get("x-ratelimit-remaining") == "0"
+                       or "rate limit" in reason.lower())
+            if code in (401, 403):
                 # GitHub's own message says which 403 this is; an org IP allow
                 # list (off the VPN) reads exactly like a rate limit otherwise.
-                try:
-                    reason = (e.response.json().get("message") or "")[:160]
-                except ValueError:
-                    reason = ""
-                logger.warning(f"GitHub refused {pr_url} (403): {reason or 'rate limit or insufficient permissions'}")
+                logger.warning(f"GitHub refused {pr_url} ({code}): "
+                               f"{reason or 'rate limit or insufficient permissions'}")
+                if not limited:
+                    return None, {"kind": "forbidden", "status": code, "message": reason}
             else:
                 logger.error(f"Failed to fetch PR details from {pr_url}: {e}")
-            return None
+            if limited:
+                return None, {"kind": "rate_limited", "status": code, "message": reason}
+            if code >= 500 or code == 408:
+                return None, {"kind": "transient", "status": code, "message": reason}
+            return None, {"kind": "error", "status": code, "message": reason}
+        except (httpx.TimeoutException, httpx.TransportError) as e:
+            logger.error(f"Unexpected error fetching PR from {pr_url}: {e}")
+            return None, {"kind": "transient", "status": None, "message": type(e).__name__}
         except Exception as e:
             logger.error(f"Unexpected error fetching PR from {pr_url}: {e}")
-            return None
+            return None, {"kind": "error", "status": None, "message": type(e).__name__}
 
     def format_pr_summary(self, pr_details: PRDetails) -> str:
         """

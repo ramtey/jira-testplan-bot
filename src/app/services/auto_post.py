@@ -344,6 +344,7 @@ async def _verify_plan(jira, members: list[str], original: dict, created_at, *, 
         return original, {}, (SKIPPED, SKIP_GROUNDING_MOVED,
                              "the replacement has no recorded grounding PRs; regenerate with source evidence before auto-replacing")
     problem = (FAILED, FAIL_FRESHNESS_UNKNOWN, "verification did not complete")
+    only_inaccessible = False
     # What was in flight, so a deadline says which read ran out the clock
     # instead of a bare "timed out" (SK-3346: 100 grounding PRs, read one by
     # one, timed out on every sweep for a day with nothing saying why).
@@ -370,14 +371,19 @@ async def _verify_plan(jira, members: list[str], original: dict, created_at, *, 
                     permanent = [r for r in report["refuse"] if r not in report.get("retryable_refusals", [])]
                     if permanent:
                         return body, report, (SKIPPED, SKIP_GROUNDING_MOVED, "; ".join(report["refuse"]))
-                    unconfirmed = (report.get("unreadable", []) + report.get("unverified", [])
-                                   + report.get("retryable_refusals", []))
+                    why = report.get("unreadable_why") or {}
+                    unconfirmed = ([why.get(label, label) for label in report.get("unreadable", [])]
+                                   + report.get("unverified", []) + report.get("retryable_refusals", []))
                     if unconfirmed:
                         problem = (FAILED, FAIL_FRESHNESS_UNKNOWN,
                                    "could not verify grounding PRs: " + ", ".join(unconfirmed))
+                        # SK-3020: a PR in an archived or inaccessible repo
+                        # stays unreadable however often it is retried.
+                        inaccessible = report.get("inaccessible") or []
+                        only_inaccessible = len(inaccessible) == len(unconfirmed)
                         continue
                     refreshed = {c["url"] for c in report["changes"]}
-                    problem = None
+                    problem, only_inaccessible = None, False
                     for member in members:
                         stage = f"reading {member}'s development panel from Jira {attempt_label}"
                         serialized = copy.deepcopy(plan_service.serialize_issue(await jira.get_issue(member)))
@@ -398,12 +404,19 @@ async def _verify_plan(jira, members: list[str], original: dict, created_at, *, 
                 except Exception as exc:
                     logger.warning("auto-post verification read failed (%s)", type(exc).__name__)
                     problem = (FAILED, FAIL_FRESHNESS_UNKNOWN, f"verification read failed ({type(exc).__name__})")
+                    only_inaccessible = False
     except TimeoutError:
+        only_inaccessible = False
         last = problem[2] if problem and problem[2] != "verification did not complete" else None
         problem = (FAILED, FAIL_FRESHNESS_UNKNOWN,
                    f"verification timed out after {VERIFICATION_TIMEOUT_S}s while {stage}"
                    + (f" (previous attempt: {last})" if last else ""))
     action, reason, detail = problem
+    if only_inaccessible:
+        return original, {}, (action, reason,
+            f"{detail}. The existing Jira plan was kept. Retrying will not help while the repo stays "
+            "archived or inaccessible: restore the token's access to it, or regenerate the plan "
+            "without that PR")
     return original, {}, (action, reason,
         f"{detail}. Automatic verification retries exhausted; the existing Jira plan was kept. "
         "Check GitHub/Jira access and retry. Eligible watcher sweeps will also recheck")
