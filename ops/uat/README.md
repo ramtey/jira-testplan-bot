@@ -119,7 +119,12 @@ boots or the build is pulled, the leg checks the Vault token (`vault-safe.sh <en
 check` at `QA_RUNNER_VAULT_SAFE`, else `vault token lookup`): an expired or missing
 login closes the leg `vault_expired` ("Vault npe login expired: run the Vault
 login, then re-run"); Vault unreachable stays `blocked_environment`, worded as
-Vault, not as a sign-in failure. Optional
+Vault, not as a sign-in failure. A sign-in that still ends unreachable (exit 4)
+asks `vault-safe.sh <env> check` again (`UAT_VAULT_RECHECK_TIMEOUT_S`, default
+15 s): exit 3 or 5 reports "Vault npe expired, <owner> must log in"
+(`UAT_VAULT_OWNER`), still `blocked_environment`; exit 0 keeps the sign-in
+message; no script, a timeout or any other exit keeps it and adds "Vault npe
+state unknown". Optional
 context: `android_home_markers` (texts the signed-in home shows),
 `android_signed_out_markers`, `android_main_activity`, `android_login_text`,
 `android_continue_text`. The runner settings must also deny `Bash(vault:*)` and

@@ -491,3 +491,36 @@ def test_android_preflight_signs_in_after_install_and_guards_the_hour(tmp_path, 
     order.clear()
     problem, _ = m._preflight_android(run, prof)
     assert "signin" not in order and "next try after" in problem["detail"] and len(runs) == 1
+
+
+def test_android_signin_unreachable_with_vault_expired_closes_blocked_environment_naming_vault(tmp_path, monkeypatch):
+    """The token expired after the pre-check: the leg still closes
+    blocked_environment (counts unchanged), but the detail names Vault."""
+    stub = tmp_path / "vault-safe.sh"
+    stub.write_text('#!/bin/sh\necho "vault $1: no valid token (expired or not logged in)"\nexit 3\n')
+    stub.chmod(0o755)
+    monkeypatch.setenv("QA_RUNNER_VAULT_SAFE", str(stub))
+    monkeypatch.delenv("UAT_VAULT_OWNER", raising=False)
+    prof = _profile(tmp_path)
+    monkeypatch.setattr(m.android, "boot", lambda *a, **k: {"serial": SERIAL, "booted_here": True})
+    monkeypatch.setattr(m.android, "reset_settings", lambda *a, **k: {})
+    monkeypatch.setattr(m.android, "install", lambda *a, **k: {"version_name": "2.2.2"})
+    monkeypatch.setattr(m, "android_health", lambda *a, **k: None)
+    monkeypatch.setattr(m, "_stop_android", lambda *a: None)
+
+    class Apk:
+        path = tmp_path / "a.apk"
+
+        def describe(self):
+            return "file"
+
+    async def pull(*a, **k):
+        return Apk()
+    from src.app import android_apk
+    monkeypatch.setattr(android_apk, "pull", pull)
+    monkeypatch.setattr(m, "_run_signin", lambda cmd, timeout: (4, "unreachable: still on the sign-in page"))
+    problem, ready = m._preflight_android({"evidence_dir": str(tmp_path / "ev"), "builds": []}, prof)
+    assert ready is None and problem["code"] == "blocked_environment"
+    assert problem["detail"].startswith("preflight: needs sign-in as forms-integ (android): "
+                                        "Vault npe expired, Ram must log in")
+    assert "automatic sign-in unreachable" not in problem["detail"]

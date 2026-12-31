@@ -45,7 +45,7 @@ class Box:
         self.plist.write_text(PLIST.format(env=""))
         self.home.mkdir()
 
-    def run(self, *args: str) -> subprocess.CompletedProcess:
+    def run(self, *args: str, script: Path = CHECK, repo: bool = True) -> subprocess.CompletedProcess:
         env = {
             # The test's own PATH must not leak in: the script resets it.
             "PATH": os.environ["PATH"],
@@ -53,10 +53,11 @@ class Box:
             "TPB_STATE_DIR": str(self.state),
             "TPB_DISPATCH_PLIST": str(self.plist),
             "TPB_RUNNER_TOOLS": self.tools,
-            "TPB_REPO": str(self.repo),
             "TPB_NOTIFY_LOG": str(self.alerts),
         }
-        return subprocess.run(["sh", str(CHECK), *args], env=env, capture_output=True, text=True, timeout=30)
+        if repo:
+            env["TPB_REPO"] = str(self.repo)
+        return subprocess.run(["sh", str(script), *args], env=env, capture_output=True, text=True, timeout=30)
 
     def alerts_sent(self) -> list[str]:
         return self.alerts.read_text().splitlines() if self.alerts.exists() else []
@@ -141,3 +142,51 @@ def test_the_dispatcher_and_the_check_share_one_path():
     assert '. "$(dirname "$0")/runner-path.sh"' in (ROOT / "ops/launchd/uat-dispatch.sh").read_text()
     assert '. "$HERE/runner-path.sh"' in CHECK.read_text()
     assert "runner-tools-check.sh" in (ROOT / "ops/launchd/healthcheck.sh").read_text()
+
+
+def test_print_is_a_dry_run_no_state_file_and_no_alert(tmp_path):
+    box = Box(tmp_path, "tpbfake-claude tpbfake-pnpm")
+    _stub(box.home / ".local/bin", "tpbfake-claude")
+    out = box.run("--print")
+    assert out.returncode == 1
+    assert "tpbfake-pnpm      MISSING" in out.stdout and "missing: tpbfake-pnpm" in out.stdout
+    assert "RUNNER TOOLS MISSING" not in out.stdout
+    assert box.alerts_sent() == [] and not box.state.exists()
+    # The real tick after it still alerts: --print swallowed nothing.
+    assert box.run().returncode == 1 and len(box.alerts_sent()) == 1
+    # And --print with the tool back neither clears the state nor alerts.
+    _stub(box.home / ".local/bin", "tpbfake-pnpm")
+    assert box.run("--print").returncode == 0
+    assert len(box.alerts_sent()) == 1 and (box.state / "health-runner-tools").read_text() == "tpbfake-pnpm"
+
+
+def _git(*args: str, cwd: Path) -> None:
+    subprocess.run(["git", "-c", "commit.gpgsign=false", *args], cwd=cwd, check=True, capture_output=True)
+
+
+@pytest.mark.skipif(not shutil.which("git"), reason="needs git")
+def test_from_a_worktree_the_venv_fallback_reads_the_main_checkout(tmp_path):
+    """A linked worktree has no .venv: without TPB_REPO the script finds the
+    main checkout through git's common dir, not its own (venv-less) tree."""
+    main = tmp_path / "main"
+    (main / "ops/launchd").mkdir(parents=True)
+    for name in ("runner-tools-check.sh", "notify.sh", "runner-path.sh"):
+        shutil.copy(ROOT / "ops/launchd" / name, main / "ops/launchd" / name)
+    _git("init", "-q", "-b", "main", cwd=main)
+    _git("add", "-A", cwd=main)
+    _git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "x", cwd=main)
+    wt = tmp_path / "wt"
+    _git("worktree", "add", "-q", str(wt), cwd=main)
+    _stub(main / ".venv/bin", "testplan-uat-mcp")
+    assert not (wt / ".venv").exists()
+
+    (tmp_path / "box").mkdir()
+    box = Box(tmp_path / "box", "testplan-uat-mcp")
+    if shutil.which("testplan-uat-mcp", path="/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"):
+        pytest.skip("testplan-uat-mcp is installed system-wide here")
+    out = box.run("--print", script=wt / "ops/launchd/runner-tools-check.sh", repo=False)
+    assert out.returncode == 0, out.stdout
+    assert f"testplan-uat-mcp  {main.resolve()}/.venv/bin/testplan-uat-mcp" in out.stdout
+    # TPB_REPO still wins over the lookup.
+    out = box.run("--print", script=wt / "ops/launchd/runner-tools-check.sh")
+    assert out.returncode == 1 and "MISSING" in out.stdout

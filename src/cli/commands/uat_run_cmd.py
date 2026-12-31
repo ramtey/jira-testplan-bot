@@ -415,6 +415,54 @@ def vault_problem(profile: dict) -> dict | None:
                     "detail": f"Vault {env} unreachable (VPN down?), not a sign-in problem: {line}"}
         return {"code": "blocked_environment", "detail": f"Vault {env} token check failed (exit {code}): {line}"}
     return None
+
+
+# A Vault-backed sign-in that ends "unreachable" (exit 4) asks Vault again
+# before saying so: the token can expire between the pre-check above and the
+# sign-in, and "sign-in unreachable" then sends someone after Okta or the
+# emulator. Only vault-safe.sh's own answer counts: 3 or 5 is "expired" (still
+# blocked_environment, so the counts do not move); 0 keeps the sign-in
+# message; a missing script, a timeout or any other exit says the Vault state
+# is unknown. Never "expired" unless the check said so.
+VAULT_RECHECK_TIMEOUT_S = 15
+
+
+def _vault_owner() -> str:
+    return os.environ.get("UAT_VAULT_OWNER") or "Ram"
+
+
+def _vault_recheck(env: str) -> tuple[int | None, str]:
+    """(exit code, line) from `vault-safe.sh <env> check`; (None, why) when it
+    could not give one. Non-interactive: stdin closed, short timeout."""
+    safe = _vault_safe()
+    if not (safe.is_file() and os.access(safe, os.X_OK)):
+        return None, f"{safe.name} not installed at {safe}"
+    timeout = float(os.environ.get("UAT_VAULT_RECHECK_TIMEOUT_S") or VAULT_RECHECK_TIMEOUT_S)
+    try:
+        r = subprocess.run([str(safe), env, "check"], capture_output=True, text=True,
+                           timeout=timeout, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return None, f"{safe.name} {env} check timed out after {timeout:g}s"
+    except OSError as e:
+        return None, f"{safe.name} could not run ({type(e).__name__})"
+    line = (r.stdout.strip().splitlines() or r.stderr.strip().splitlines() or [""])[-1]
+    return r.returncode, line[:300]
+
+
+def _vault_signin_failure(login: dict, message: str) -> str:
+    """The sign-in failure message for a Vault-backed login, after asking Vault."""
+    env = (login.get("vault") or {}).get("env") if isinstance(login.get("vault"), dict) else None
+    if not env:
+        return message
+    code, line = _vault_recheck(str(env))
+    if code == 0:
+        return message
+    who = f"{login['label']} ({login['surface']})"
+    if code in (3, 5):
+        return (f"needs sign-in as {who}: Vault {env} expired, {_vault_owner()} must log in "
+                f"(vault-safe.sh {env} login), then re-run ({line})")
+    why = f"exit {code}: {line}" if code is not None else line
+    return f"{message} (Vault {env} state unknown: {why})"
 UAT_BROWSER = "uat-browser"
 
 
@@ -606,7 +654,8 @@ def _sign_in_once(profile: dict, login: dict, evidence: Path | None = None) -> s
     code, line = _run_signin(_signin_cmd(profile, login, probe=False, evidence=evidence), timeout=300)
     _record_attempt(key, code, line)
     if code != 0:
-        return f"needs sign-in as {who}: automatic sign-in {SIGNIN_REASON.get(code, f'exit {code}')}: {line}"
+        message = f"needs sign-in as {who}: automatic sign-in {SIGNIN_REASON.get(code, f'exit {code}')}: {line}"
+        return _vault_signin_failure(login, message) if code == 4 else message
     console.print(f"  [dim]{who}: {line}[/dim]")
     return None
 

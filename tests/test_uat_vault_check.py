@@ -136,3 +136,72 @@ def test_the_leg_closes_vault_expired_before_the_emulator_or_build(tmp_path, mon
     assert path == "/uat-runs/9/legs/droid/finalize"
     assert body["missing_code"] == "vault_expired"
     assert body["detail"].startswith("preflight: Vault npe login expired: run the Vault login")
+
+
+# ---- a Vault-backed sign-in that ends "unreachable" asks Vault again first
+
+UNREACHABLE = "unreachable: still on the sign-in page 60 s after submitting the password"
+
+
+def _signin_unreachable(tmp_path, monkeypatch):
+    prof = _android(tmp_path)
+    monkeypatch.setattr(m, "_signin_cmd", lambda *a, **k: ["android-signin.sh"])
+    monkeypatch.setattr(m, "_run_signin", lambda cmd, timeout: (4, UNREACHABLE))
+    return prof
+
+
+def test_signin_unreachable_with_a_good_vault_token_keeps_the_signin_message(tmp_path, monkeypatch):
+    calls = _vault_safe(tmp_path, monkeypatch, 0, "vault npe: ok, ttl 7h59m (28740s)")
+    prof = _signin_unreachable(tmp_path, monkeypatch)
+    msg = m._sign_in_once(prof, prof["logins"][0])
+    assert msg == f"needs sign-in as forms-integ (android): automatic sign-in unreachable: {UNREACHABLE}"
+    assert calls.read_text().splitlines() == ["npe check"]
+
+
+@pytest.mark.parametrize("rc,line", [
+    (3, "vault npe: no valid token (expired or not logged in); run vault-safe.sh npe login"),
+    (5, "vault npe: token TTL 0h03m (180s) is not above 5m; run vault-safe.sh npe login"),
+])
+def test_signin_unreachable_with_an_expired_vault_token_says_vault_expired(tmp_path, monkeypatch, rc, line):
+    calls = _vault_safe(tmp_path, monkeypatch, rc, line)
+    monkeypatch.delenv("UAT_VAULT_OWNER", raising=False)
+    prof = _signin_unreachable(tmp_path, monkeypatch)
+    msg = m._sign_in_once(prof, prof["logins"][0])
+    assert msg.startswith("needs sign-in as forms-integ (android): Vault npe expired, Ram must log in")
+    assert "unreachable" not in msg.split("(vault-safe")[0] and line in msg
+    assert calls.read_text().splitlines() == ["npe check"]  # check only: never login, never exec
+
+
+@pytest.mark.parametrize("setup,unknown", [
+    ("missing", "not installed at"),
+    ("exit4", "exit 4: vault npe: Vault unreachable"),
+    ("hang", "timed out after 0.5s"),
+])
+def test_signin_unreachable_with_no_vault_answer_keeps_the_message_and_says_unknown(
+        tmp_path, monkeypatch, setup, unknown):
+    if setup == "missing":
+        monkeypatch.setenv("QA_RUNNER_VAULT_SAFE", str(tmp_path / "not-installed.sh"))
+    elif setup == "exit4":
+        _vault_safe(tmp_path, monkeypatch, 4, "vault npe: Vault unreachable (VPN down?)")
+    else:
+        stub = tmp_path / "vault-safe.sh"
+        stub.write_text("#!/bin/sh\nexec sleep 5\n")
+        stub.chmod(0o755)
+        monkeypatch.setenv("QA_RUNNER_VAULT_SAFE", str(stub))
+        monkeypatch.setenv("UAT_VAULT_RECHECK_TIMEOUT_S", "0.5")
+    prof = _signin_unreachable(tmp_path, monkeypatch)
+    msg = m._sign_in_once(prof, prof["logins"][0])
+    assert msg.startswith(f"needs sign-in as forms-integ (android): automatic sign-in unreachable: {UNREACHABLE}")
+    assert "(Vault npe state unknown: " in msg and unknown in msg
+    assert "expired" not in msg
+
+
+def test_other_signin_failures_and_non_vault_logins_never_ask_vault(tmp_path, monkeypatch):
+    calls = _vault_safe(tmp_path, monkeypatch, 3, "vault npe: no valid token")
+    prof = _android(tmp_path)
+    monkeypatch.setattr(m, "_signin_cmd", lambda *a, **k: ["x"])
+    monkeypatch.setattr(m, "_run_signin", lambda cmd, timeout: (3, "rejected"))
+    assert "rejected" in m._sign_in_once(prof, prof["logins"][0])
+    web = {"label": "forms-integ", "surface": "web"}
+    assert m._vault_signin_failure(web, "msg") == "msg"
+    assert not calls.exists()

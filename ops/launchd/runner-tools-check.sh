@@ -13,7 +13,12 @@
 # when everything is back; a tick with the same state says nothing.
 #
 #   runner-tools-check.sh            # check, alert on a change
-#   runner-tools-check.sh --print    # also print where each tool resolves
+#   runner-tools-check.sh --print    # dry run: print where each tool resolves;
+#                                    # no state file, no notification
+#
+# The repo (for the testplan-uat-mcp .venv fallback) is the main checkout,
+# found through git's common dir, so a run from a linked worktree, which has
+# no .venv of its own, does not report a tool as missing that the legs have.
 #
 # Android legs (n33): when a runner profile names an android_avd, adb and the
 # emulator are checked too, and that AVD must exist (`emulator -list-avds`).
@@ -22,7 +27,17 @@
 # TPB_REPO, TPB_PROFILES, TPB_NOTIFY_LOG (see notify.sh).
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
-REPO="${TPB_REPO:-$(cd "$HERE/../.." && pwd)}"
+# The main checkout: the parent of git's common dir (a linked worktree's
+# .git points into the main checkout's). Outside git, the script's own repo.
+main_checkout() {
+  common=$(git -C "$HERE" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || common=""
+  if [ -n "$common" ] && [ -d "$common" ]; then
+    dirname "$common"
+  else
+    (cd "$HERE/../.." && pwd)
+  fi
+}
+REPO="${TPB_REPO:-$(main_checkout)}"
 STATE_DIR="${TPB_STATE_DIR:-$HOME/Library/Application Support/jira-testplan-bot}"
 PLIST="${TPB_DISPATCH_PLIST:-$HOME/Library/LaunchAgents/com.jira-testplan-bot.uat-dispatch.plist}"
 TOOLS="${TPB_RUNNER_TOOLS:-claude node npx pnpm idb testplan-uat-mcp}"
@@ -36,7 +51,6 @@ fi
 STATE="$STATE_DIR/health-runner-tools"
 PRINT=0
 [ "${1:-}" = "--print" ] && PRINT=1
-mkdir -p "$STATE_DIR"
 # shellcheck source=ops/launchd/notify.sh
 . "$HERE/notify.sh"
 now() { date '+%Y-%m-%d %H:%M:%S'; }
@@ -81,6 +95,15 @@ if [ -n "$AVDS" ] && [ -n "${EMULATOR:-}" ]; then
 fi
 [ "$PRINT" = 1 ] && printf 'PATH %s\n' "$PATH"
 
+# --print is a dry run: the alert state and the notifier are the health
+# agent's, so a check by hand never sends or swallows an alert.
+if [ "$PRINT" = 1 ]; then
+  [ -n "$missing" ] && echo "missing: $missing"
+  [ -z "$missing" ]
+  exit
+fi
+
+mkdir -p "$STATE_DIR"
 prev=$(cat "$STATE" 2>/dev/null || true)
 if [ "$missing" != "$prev" ]; then
   if [ -n "$missing" ]; then

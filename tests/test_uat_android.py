@@ -439,7 +439,7 @@ def _sdk(tmp_path: Path, avds: str) -> Path:
     return sdk
 
 
-def _check(tmp_path: Path, sdk: Path, profiles: dict) -> subprocess.CompletedProcess:
+def _check(tmp_path: Path, sdk: Path, profiles: dict, *, dry: bool = True) -> subprocess.CompletedProcess:
     (tmp_path / "home").mkdir(exist_ok=True)
     pf = tmp_path / "profiles.json"
     pf.write_text(json.dumps(profiles, indent=2))
@@ -447,7 +447,7 @@ def _check(tmp_path: Path, sdk: Path, profiles: dict) -> subprocess.CompletedPro
            "TPB_DISPATCH_PLIST": str(tmp_path / "none.plist"), "TPB_RUNNER_TOOLS": "sh",
            "TPB_REPO": str(tmp_path), "TPB_PROFILES": str(pf), "TPB_ANDROID_SDKS": str(sdk),
            "TPB_NOTIFY_LOG": str(tmp_path / "alerts.log")}
-    return subprocess.run(["sh", str(CHECK), "--print"], env=env, capture_output=True, text=True, timeout=30)
+    return subprocess.run(["sh", str(CHECK), *(["--print"] if dry else [])], env=env, capture_output=True, text=True, timeout=30)
 
 
 def test_health_checks_android_tools_only_when_a_profile_names_an_avd(tmp_path):
@@ -462,5 +462,10 @@ def test_health_checks_android_tools_only_when_a_profile_names_an_avd(tmp_path):
 
 def test_health_alerts_on_a_missing_avd(tmp_path):
     sdk = _sdk(tmp_path, "someone_elses\\n")
-    out = _check(tmp_path, sdk, {"android": {"context": {"android_avd": OWN}}})
+    profiles = {"android": {"context": {"android_avd": OWN}}}
+    printed = _check(tmp_path, sdk, profiles)  # --print: a dry run, no alert
+    assert printed.returncode == 1 and f"avd:{OWN}" in printed.stdout and "MISSING" in printed.stdout
+    assert not (tmp_path / "alerts.log").exists()
+    out = _check(tmp_path, sdk, profiles, dry=False)
     assert out.returncode == 1 and f"MISSING on the launchd PATH: avd:{OWN}" in out.stdout
+    assert f"avd:{OWN}" in (tmp_path / "alerts.log").read_text()
