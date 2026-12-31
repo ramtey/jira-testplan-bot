@@ -296,3 +296,11 @@ def test_bad_flag_is_usage_error(env):
     r = _run(env, "--pull-harder")
     assert r.returncode == 2
     assert _restarted(env) == []
+
+
+def test_health_probes_use_localhost_not_ipv4_literal():
+    # Vite binds [::1]:5173 only; probing 127.0.0.1 called a healthy frontend "not healthy" (2026-12-31 live restart).
+    text = (Path(__file__).resolve().parents[1] / "ops/launchd/restart-servers.sh").read_text()
+    assert "healthy http://localhost:5173/" in text
+    assert "healthy http://localhost:8000/health" in text
+    assert "127.0.0.1:5173" not in text

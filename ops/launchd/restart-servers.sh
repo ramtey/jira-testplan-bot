@@ -171,12 +171,13 @@ for l in backend frontend; do
 done
 
 TIMEOUT=${RESTART_SERVERS_HEALTH_TIMEOUT:-90}
+# localhost, not 127.0.0.1: Vite listens on [::1] only, so an IPv4 probe reports a healthy frontend as down.
 healthy() { [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$1" 2>/dev/null)" = "200" ]; }
 start=$(date +%s); bad=""
 while :; do
   bad=""
-  healthy http://127.0.0.1:8000/health || bad="backend (:8000/health)"
-  healthy http://127.0.0.1:5173/ || bad="${bad:+$bad, }frontend (:5173)"
+  healthy http://localhost:8000/health || bad="backend (:8000/health)"
+  healthy http://localhost:5173/ || bad="${bad:+$bad, }frontend (:5173)"
   [ -n "$bad" ] || break
   [ $(( $(date +%s) - start )) -lt "$TIMEOUT" ] || break
   sleep 2
