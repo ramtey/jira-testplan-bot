@@ -2,10 +2,10 @@
 
 Zero-LLM, zero network. It reads five local sources and nothing else:
 
-1. the n69 quality scorecard (newest .json, the .md as fallback),
+1. the newest n69 quality scorecard, .json or .md (date in the name, else mtime),
 2. the morning integ canary state,
 3. the newest n75 seeded-fixture board (`qa-fixtures-check` output),
-4. the newest n81 Swarm PR radar run,
+4. the n81 Swarm PR radar: the newest org-wide run while fresh, else the newest scoped one,
 5. the Director registry, the next-cycle plan, and two allow-listed fields
    of the personal Slack bot config.
 
@@ -26,7 +26,7 @@ import re
 import urllib.parse
 from collections import Counter
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from glob import glob
 from pathlib import Path
 from typing import Any
@@ -229,7 +229,7 @@ def _fmt(value: Any, unit: str) -> str:
     if not isinstance(value, (int, float)) or isinstance(value, bool):
         return "n/a"
     if unit == "pct":
-        return f"{value:g}%"
+        return f"{value:.1f}%"
     if unit == "minutes":
         return f"{value:g} min"
     if unit == "hours":
@@ -321,37 +321,75 @@ def _scorecard_from_md(text: str) -> tuple[dict, datetime | None]:
     return data, parse_time(gen.group(1)) if gen else None
 
 
+_NAME_DATE = re.compile(r"(\d{4})-(\d{2})-(\d{2})")
+
+
+def _name_date(p: Path) -> datetime | None:
+    m = _NAME_DATE.search(p.name)
+    if not m:
+        return None
+    try:
+        return datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)), tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _recency(p: Path) -> tuple[str, date]:
+    """The day a scorecard file stands for: the date in its name, else its
+    mtime's local calendar day (the names are local days too)."""
+    d = _name_date(p)
+    if d is not None:
+        return "date in the file name", d.date()
+    return "file modified time", datetime.fromtimestamp(p.stat().st_mtime).date()
+
+
+def scorecard_candidates(pattern: str) -> list[Path]:
+    """Every .json and .md scorecard, newest first.
+
+    Newest = the date in the file name (2026-12-30), else mtime, compared by
+    calendar day. On the same day a JSON beats a markdown file (a run writes
+    both, and the JSON is the structured one); then mtime, then name.
+    """
+    base = pattern[: -len(Path(pattern).suffix)] if pattern.endswith((".json", ".md")) else pattern
+    hits = {Path(x) for suf in (".json", ".md") for x in glob(os.path.expanduser(base + suf))
+            if not is_secret_path(x) and Path(x).is_file()}
+
+    def key(x: Path):
+        return (_recency(x)[1], x.suffix == ".json", x.stat().st_mtime, x.name)
+
+    return sorted(hits, key=key, reverse=True)
+
+
 def scorecard_panel(pattern: str, now: datetime) -> Panel:
+    """The newest scorecard only. Fail closed: if the newest file is unreadable
+    the panel is UNKNOWN and names the older file it did not fall back to, so
+    an old month never passes as the current one."""
     panel = Panel("scorecard", "Quality scorecard")
-    js = newest(pattern + ".json") if not pattern.endswith((".json", ".md")) else newest(pattern, suffix=".json")
-    md = newest(pattern + ".md") if not pattern.endswith((".json", ".md")) else newest(pattern, suffix=".md")
-    if not js and not md:
+    cands = scorecard_candidates(pattern)
+    if not cands:
         return _unknown(panel, f"no file matches {_short(pattern)}.json or .md")
-    data = ts = used = None
-    failures = []
-    if js:
-        try:
-            data, ts = _scorecard_from_json(_load_json_file(js))
-            used = js
-        except (OSError, ValueError, KeyError, TypeError, AttributeError, SecretPathRefused) as e:
-            failures.append(f"{js.name} unreadable: {type(e).__name__}: {str(e)[:120]}")
-    if data is None and md:
-        try:
-            data, ts = _scorecard_from_md(read_text(md))
-            used = md
-        except (OSError, ValueError, SecretPathRefused) as e:
-            failures.append(f"{md.name} unreadable: {type(e).__name__}: {str(e)[:120]}")
-    if data is None:
-        return _unknown(panel, "; ".join(failures), path=js or md)
-    panel.notes.extend(failures and [f"fell back to markdown: {f}" for f in failures] or [])
+    used, older = cands[0], cands[1:]
+    picked_by = _recency(used)[0]
+    older_note = (f"; older {older[0].name} not shown in its place (it would be last-known numbers)"
+                  if older else "")
+    try:
+        if used.suffix == ".json":
+            data, ts = _scorecard_from_json(_load_json_file(used))
+        else:
+            data, ts = _scorecard_from_md(read_text(used))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, UnicodeDecodeError, SecretPathRefused) as e:
+        return _unknown(panel, f"newest scorecard {used.name} unreadable: {type(e).__name__}: {str(e)[:120]}"
+                               f"{older_note}", path=used)
     ts_field = "meta.generated_at" if data["format"] == "json" else "Generated line"
     if ts is None:
         ts, ts_field = _mtime(used), "file modified time"
     panel.source = _source(used, kind=data["format"], ts=ts, ts_field=ts_field, now=now, stale_key="scorecard")
-    if data["format"] == "json" and md and _mtime(md) > _mtime(used):
-        panel.notes.append(f"a newer markdown scorecard exists ({md.name}); this panel reads the JSON")
+    panel.source["picked_by"] = picked_by
+    if older:
+        panel.notes.append(f"newest of {len(cands)} scorecard files (by {picked_by}); "
+                           f"next older: {older[0].name}")
     if not data["metrics"]:
-        return _unknown(panel, f"no known metrics in {used.name}")
+        return _unknown(panel, f"no known metrics in newest scorecard {used.name}{older_note}")
     panel.data = data
     if _stale_check(panel, "scorecard"):
         return panel
@@ -496,22 +534,94 @@ def _hotspot(prs: list) -> dict | None:
     return {"repo": repo, "path": path, "prs": len(urls)}
 
 
+# `swarm-radar --json DIR` names its file radar-YYYY-MM-DD.json; anything after
+# the date (radar-2026-12-31-kyle-morgan.json) was renamed by hand for a scoped run.
+_RADAR_ORG_NAME = re.compile(r"radar-\d{4}-\d{2}-\d{2}\.json")
+
+
+def _load_radar(p: Path) -> tuple[dict, datetime, str]:
+    run = _load_json_file(p)
+    if not isinstance(run, dict):
+        raise ValueError("top level is not an object")
+    ts = parse_time(run.get("generated_at"))
+    if ts is None:
+        return run, _mtime(p), "file modified time"
+    return run, ts, "generated_at"
+
+
+def _radar_filter(run: dict) -> list[str]:
+    """The author/repo filters a run recorded in params (empty = org-wide)."""
+    params = run.get("params") if isinstance(run.get("params"), dict) else {}
+    out = []
+    for k in ("authors", "repos"):
+        v = params.get(k)
+        if v:
+            out.append(f"{k} " + ", ".join(str(x) for x in (v if isinstance(v, list) else [v])))
+    return out
+
+
+def _pick_radar(pattern: str, now: datetime) -> tuple[Path, dict | None, datetime | None, str | None, list[str]] | str:
+    """Prefer the newest org-wide snapshot while it is fresh; else the newest
+    scoped one; else the stale org-wide one (shown STALE). Org-wide = the
+    plain radar-YYYY-MM-DD.json name AND no author/repo filter in params.
+
+    Returns (path, run, ts, ts_field, notes) or an UNKNOWN reason. run is None
+    when the chosen file is unreadable (the caller fails closed on it)."""
+    hits = [Path(x) for x in glob(os.path.expanduser(pattern)) if not is_secret_path(x) and Path(x).is_file()]
+    if not hits:
+        return f"no file matches {_short(pattern)}"
+    hits.sort(key=lambda x: (x.stat().st_mtime, x.name), reverse=True)
+    org_named = [h for h in hits if _RADAR_ORG_NAME.fullmatch(h.name)]
+    notes: list[str] = []
+    org = None
+    if org_named:
+        o = org_named[0]
+        try:
+            run, ts, tsf = _load_radar(o)
+        except (OSError, ValueError, SecretPathRefused) as e:
+            return f"newest org-wide radar {o.name} unparsable: {type(e).__name__}: {str(e)[:120]}"
+        filt = _radar_filter(run)
+        if filt:
+            notes.append(f"{o.name} has an org-wide name but records a filter ({'; '.join(filt)}); "
+                         "treated as scoped")
+        else:
+            org = (o, run, ts, tsf)
+            age = (now - ts).total_seconds() / 3600
+            if age <= STALE_HOURS["radar"]:
+                return o, run, ts, tsf, notes
+            notes.append(f"org-wide {o.name} is stale ({age_text(age)}); showing the newest scoped snapshot")
+    # Older plain-named files are older org-wide runs, never a scoped view.
+    scoped = [h for h in hits if not _RADAR_ORG_NAME.fullmatch(h.name)]
+    if org_named and org is None:
+        scoped = sorted(scoped + [org_named[0]], key=lambda x: (x.stat().st_mtime, x.name), reverse=True)
+    if scoped:
+        s = scoped[0]
+        try:
+            run, ts, tsf = _load_radar(s)
+        except (OSError, ValueError, SecretPathRefused) as e:
+            return f"newest scoped radar {s.name} unparsable: {type(e).__name__}: {str(e)[:120]}"
+        if not org_named:
+            notes.append("no org-wide radar snapshot found; showing the newest scoped one")
+        return s, run, ts, tsf, notes
+    o, run, ts, tsf = org  # type: ignore[misc]
+    return o, run, ts, tsf, []  # stale org-wide, no scoped one: the panel shows STALE
+
+
 def radar_panel(pattern: str, now: datetime) -> Panel:
     panel = Panel("radar", "Swarm PR radar")
-    p = newest(pattern)
-    if not p:
-        return _unknown(panel, f"no file matches {_short(pattern)}")
-    try:
-        run = _load_json_file(p)
-        if not isinstance(run, dict):
-            raise ValueError("top level is not an object")
-    except (OSError, ValueError, SecretPathRefused) as e:
-        return _unknown(panel, f"unparsable: {type(e).__name__}: {str(e)[:120]}", path=p)
-    ts = parse_time(run.get("generated_at"))
-    ts_field = "generated_at"
-    if ts is None:
-        ts, ts_field = _mtime(p), "file modified time"
+    picked = _pick_radar(pattern, now)
+    if isinstance(picked, str):
+        return _unknown(panel, picked)
+    p, run, ts, ts_field, pick_notes = picked
     panel.source = _source(p, kind="json", ts=ts, ts_field=ts_field, now=now, stale_key="radar")
+    filt = _radar_filter(run)
+    scoped = bool(filt) or not _RADAR_ORG_NAME.fullmatch(p.name)
+    panel.source["scope"] = "scoped" if scoped else "org-wide"
+    if scoped:
+        label = "; ".join(filt) or f"file name {p.name}"
+        panel.title = f"Swarm PR radar (scoped: {label})"
+        pick_notes.append(f"SCOPED snapshot ({label}): counts cover only this filter, not the whole org")
+    panel.notes.extend(pick_notes)
     html_file = p.with_suffix(".html")
     panel.source["html"] = str(html_file) if html_file.is_file() and not is_secret_path(html_file) else None
     status = run.get("status")
@@ -521,7 +631,8 @@ def radar_panel(pattern: str, now: datetime) -> Panel:
     try:
         risk, routing = s["risk"], s["routing"]
         params = run.get("params") or {}
-        data = {"run_status": status, "scope": {"orgs": list(params.get("orgs") or []),
+        data = {"run_status": status, "scope": {"kind": panel.source["scope"],
+                                                 "orgs": list(params.get("orgs") or []),
                                                  "repos": list(params.get("repos") or []),
                                                  "authors": list(params.get("authors") or []),
                                                  "days": params.get("days"), "since": params.get("since")},
@@ -742,7 +853,8 @@ def _kpis(panels: dict[str, Panel]) -> list[dict]:
     if rd.data and rd.status not in (UNKNOWN, STALE):
         out.append(_kpi("radar_high", "Swarm PRs HIGH risk", rd, rd.data["risk"]["HIGH"],
                         str(rd.data["risk"]["HIGH"]), status=OK,
-                        sub=f"of {rd.data['found']:g} found · {rd.data['scored']:g} scored"))
+                        sub=("SCOPED · " if rd.data["scope"].get("kind") == "scoped" else "org-wide · ")
+                        + f"of {rd.data['found']:g} found · {rd.data['scored']:g} scored"))
     else:
         out.append(_kpi("radar_high", "Swarm PRs HIGH risk", rd, None, None))
     plan = (oc.parts or {}).get("plan") or {}
@@ -930,7 +1042,8 @@ def _fixtures_body(d: dict) -> str:
 
 def _radar_body(d: dict, html_link: str | None) -> str:
     sc = d["scope"]
-    scope = ", ".join(sc["repos"]) or ", ".join(sc["orgs"]) or "?"
+    scope = ("SCOPED · " if sc.get("kind") == "scoped" else "org-wide · ") + (
+        ", ".join(sc["repos"]) or ", ".join(sc["orgs"]) or "?")
     if sc["authors"]:
         scope += " · authors " + ", ".join(sc["authors"])
     r = d["risk"]

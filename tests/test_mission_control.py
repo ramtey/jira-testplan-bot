@@ -232,19 +232,62 @@ def test_scorecard_missing(home):
     _assert_closed(build(home), "scorecard", "unknown", "no file matches")
 
 
-def test_scorecard_corrupt_json_falls_back_to_markdown(home):
-    sc = home["uat"] / "n69-quality-scorecard-2026-q4.json"
-    sc.write_text("{not json")
+def test_scorecard_md_newer_than_json_wins(home):
     md = home["uat"] / "n69-quality-scorecard-2026-12-30.md"
     md.write_text(SCORECARD_MD)
+    _touch(md, NOW - timedelta(days=5))  # the date in the name beats an older mtime
     panel = build(home)["panels"]["scorecard"]
     assert panel["status"] == "ok" and panel["data"]["format"] == "markdown"
+    assert panel["source"]["path"].endswith("n69-quality-scorecard-2026-12-30.md")
+    assert panel["source"]["picked_by"] == "date in the file name"
     m = panel["data"]["metrics"]
-    assert m["pass_rate"]["value"] == 14.3 and m["pass_rate"]["prev"] == 1.4
-    assert m["pass_rate"]["num"] == 286 and m["cycle_to_review_min"]["value"] == 11
+    assert m["pass_rate"]["display"] == "14.3%" and m["pass_rate"]["prev"] == 1.4
+    assert m["pass_rate"]["num"] == 286 and m["pass_rate"]["den"] == 2002
+    assert m["shared_env_not_run"]["display"] == "19.0%" and m["hands_off"]["display"] == "81.2%"
+    assert m["cycle_to_review_min"]["value"] == 11
     assert panel["data"]["month"] == {"key": None, "label": "Dec 2026", "partial": True}
     assert panel["source"]["timestamp"] == "2026-12-30T18:10:00+00:00"
-    assert any("fell back to markdown" in n for n in panel["notes"])
+    assert any("next older: n69-quality-scorecard-2026-q4.json" in n for n in panel["notes"])
+    kpis = {k["key"]: k for k in build(home)["kpis"]}
+    assert kpis["pass_rate"]["display"] == "14.3%" and kpis["shared_env_not_run"]["display"] == "19.0%"
+
+
+def test_scorecard_json_newer_than_md_wins(home):
+    dated = home["uat"] / "n69-quality-scorecard-2026-12-20.md"  # dated before the JSON's mtime day
+    dated.write_text(SCORECARD_MD)
+    undated = home["uat"] / "n69-quality-scorecard-2026-q4.md"  # same mtime day as the JSON
+    undated.write_text(SCORECARD_MD)
+    _touch(undated, NOW - timedelta(days=3, minutes=1))
+    panel = build(home)["panels"]["scorecard"]
+    assert panel["status"] == "ok" and panel["data"]["format"] == "json"
+    assert panel["source"]["path"].endswith("n69-quality-scorecard-2026-q4.json")
+    assert panel["source"]["picked_by"] == "file modified time"
+    assert panel["data"]["metrics"]["pass_rate"]["display"] == "11.9%"
+    assert [c.name for c in mc.scorecard_candidates(str(home["uat"] / "n69-quality-scorecard-*"))] == [
+        "n69-quality-scorecard-2026-q4.json", "n69-quality-scorecard-2026-q4.md",
+        "n69-quality-scorecard-2026-12-20.md"]
+
+
+@pytest.mark.parametrize("body", [b"# Quality scorecard\n\nno table here\n", b"\xff\xfe\x00 not utf-8 \x80"])
+def test_scorecard_unparsable_newest_md_fails_closed(home, body):
+    md = home["uat"] / "n69-quality-scorecard-2026-12-30.md"
+    md.write_bytes(body)
+    agg = build(home)
+    _assert_closed(agg, "scorecard", "unknown", "n69-quality-scorecard-2026-12-30.md")
+    reason = agg["panels"]["scorecard"]["reason"]
+    # It says which older file it did not fall back to, and shows none of its numbers.
+    assert "older n69-quality-scorecard-2026-q4.json not shown" in reason
+    assert agg["panels"]["scorecard"]["source"]["path"].endswith("2026-12-30.md")
+
+
+def test_scorecard_corrupt_newest_json_does_not_fall_back(home):
+    (home["uat"] / "n69-quality-scorecard-2026-q4.json").write_text("{not json")
+    md = home["uat"] / "n69-quality-scorecard-2026-q4.md"
+    md.write_text(SCORECARD_MD)
+    _touch(md, NOW - timedelta(days=4))
+    agg = build(home)
+    _assert_closed(agg, "scorecard", "unknown", "newest scorecard n69-quality-scorecard-2026-q4.json unreadable")
+    assert "older n69-quality-scorecard-2026-q4.md not shown" in agg["panels"]["scorecard"]["reason"]
 
 
 def test_scorecard_corrupt_everything(home):
@@ -327,6 +370,67 @@ def test_radar_missing_corrupt_stale_partial_not_checked(home):
     _assert_closed(build(home), "radar", "stale", "stale (8d")
     rj.unlink()
     _assert_closed(build(home), "radar", "unknown", "no file matches")
+
+
+def _scoped_run(generated=NOW - timedelta(minutes=10)) -> dict:
+    run = radar_run(generated=generated)
+    run["params"]["authors"] = ["kyle", "morgan"]
+    run["summary"]["prs_found"] = 4
+    run["summary"]["risk"]["HIGH"] = 1
+    return run
+
+
+def test_radar_org_wide_preferred_over_newer_scoped(home):
+    org = home["uat"] / "radar" / "radar-2026-12-31.json"
+    _touch(org, NOW - timedelta(hours=1))
+    scoped = home["uat"] / "radar" / "radar-2026-12-31-kyle-morgan.json"
+    scoped.write_text(json.dumps(_scoped_run()))
+    _touch(scoped, NOW - timedelta(minutes=10))
+    agg = build(home)
+    rd = agg["panels"]["radar"]
+    assert rd["status"] == "ok" and rd["source"]["path"].endswith("radar-2026-12-31.json")
+    assert rd["source"]["scope"] == "org-wide" and rd["title"] == "Swarm PR radar"
+    assert rd["data"]["found"] == 12 and rd["data"]["scope"]["kind"] == "org-wide"
+    assert {k["key"]: k for k in agg["kpis"]}["radar_high"]["sub"].startswith("org-wide · ")
+
+
+@pytest.mark.parametrize("org_state", ["stale", "missing", "filter_recorded"])
+def test_radar_scoped_fallback_is_labelled(home, org_state):
+    org = home["uat"] / "radar" / "radar-2026-12-31.json"
+    if org_state == "stale":
+        org.write_text(json.dumps(radar_run(generated=NOW - timedelta(days=8))))
+        _touch(org, NOW - timedelta(days=8))
+    elif org_state == "missing":
+        org.unlink()
+    else:  # an org-wide name, but the JSON records an author filter
+        org.write_text(json.dumps(_scoped_run(generated=NOW - timedelta(days=9))))
+        _touch(org, NOW - timedelta(days=9))
+    scoped = home["uat"] / "radar" / "radar-2026-12-31-kyle-morgan.json"
+    scoped.write_text(json.dumps(_scoped_run()))
+    _touch(scoped, NOW - timedelta(minutes=10))
+    agg = build(home)
+    rd = agg["panels"]["radar"]
+    assert rd["status"] == "ok" and rd["source"]["path"].endswith("radar-2026-12-31-kyle-morgan.json")
+    assert rd["source"]["scope"] == "scoped" and rd["data"]["scope"]["kind"] == "scoped"
+    assert rd["title"] == "Swarm PR radar (scoped: authors kyle, morgan)"
+    assert any(n.startswith("SCOPED snapshot (authors kyle, morgan)") for n in rd["notes"])
+    want = {"stale": "org-wide radar-2026-12-31.json is stale (8d", "missing": "no org-wide radar snapshot found",
+            "filter_recorded": "records a filter (authors kyle, morgan); treated as scoped"}[org_state]
+    assert any(want in n for n in rd["notes"]), rd["notes"]
+    assert rd["data"]["found"] == 4
+    assert {k["key"]: k for k in agg["kpis"]}["radar_high"]["sub"].startswith("SCOPED · ")
+    html = mc.render_html(agg)
+    assert "Swarm PR radar (scoped: authors kyle, morgan)" in html and "SCOPED · acme" in html
+
+
+def test_radar_stale_org_wide_without_scoped_shows_stale(home):
+    org = home["uat"] / "radar" / "radar-2026-12-31.json"
+    org.write_text(json.dumps(radar_run(generated=NOW - timedelta(days=8))))
+    older = home["uat"] / "radar" / "radar-2026-12-20.json"  # an older org-wide run is never a "scoped" fallback
+    older.write_text(json.dumps(radar_run(generated=NOW - timedelta(days=11))))
+    _touch(older, NOW - timedelta(days=11))
+    _assert_closed(build(home), "radar", "stale", "stale (8d")
+    assert build(home)["panels"]["radar"]["source"]["path"].endswith("radar-2026-12-31.json")
 
 
 def test_orchestration_parts_fail_closed(home):
